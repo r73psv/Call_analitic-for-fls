@@ -48,6 +48,11 @@ import {
   SUMMARY_FIELD_SPEAKER_META,
   NEEDS_VERIFICATION_LABEL,
 } from './quoteRoleGuard.js';
+import {
+  matchMasterToYclientsList,
+  findYclientsMasterInTranscript,
+  enforceYclientsMastersOnAnalysisResult,
+} from './masterMatcher.js';
 
 export {
   VERIFIER_PROMPT,
@@ -65,8 +70,15 @@ export {
   verifyFieldQuoteSpeaker,
   SUMMARY_FIELD_SPEAKER_META,
   NEEDS_VERIFICATION_LABEL,
+  matchMasterToYclientsList,
+  findYclientsMasterInTranscript,
+  enforceYclientsMastersOnAnalysisResult,
 };
 
+/**
+ * @deprecated Устаревший статический список, сохранён только для обратной совместимости импортов в тестах.
+ * В работе приложения НЕ используется — имена мастеров берутся ИСКЛЮЧИТЕЛЬНО из YClients.
+ */
 export const FALLBACK_SALON_MASTERS = [
   'Дарья Прибыткова',
   'Елена Валиулова',
@@ -79,7 +91,7 @@ export const FALLBACK_SALON_MASTERS = [
   'Ирина',
 ];
 
-let crmMastersCache: { list: string[]; source: 'yclients' | 'fallback'; fetchedAt: number } | null = null;
+let crmMastersCache: { list: string[]; source: 'yclients' | 'empty'; fetchedAt: number } | null = null;
 const CRM_MASTERS_CACHE_TTL_MS = 10 * 60 * 1000;
 
 export function clearCrmMastersCache(): void {
@@ -102,14 +114,14 @@ function normalizeMasterNames(names: Array<string | undefined | null>): string[]
 }
 
 /**
- * Динамически получает актуальный список мастеров с безусловным приоритетом YClients CRM:
+ * Динамически получает актуальный список мастеров ИСКЛЮЧИТЕЛЬНО из YClients CRM:
  * 1. Свежие данные из YClients API (строго «только чтение»).
  * 2. Сохранённый в БД результат ежедневного обновления в 08:00 из YClients.
- * 3. Резервный список FALLBACK_SALON_MASTERS используется ТОЛЬКО если YClients не настроен или не вернул ни одного мастера.
+ * 3. Никаких зашитых резервных списков: если YClients не настроен или пуст — возвращается пустой список [].
  */
 export async function getCrmMastersWithSource(options?: { bypassCache?: boolean }): Promise<{
   list: string[];
-  source: 'yclients' | 'fallback';
+  source: 'yclients' | 'empty';
 }> {
   if (
     !options?.bypassCache &&
@@ -137,58 +149,67 @@ export async function getCrmMastersWithSource(options?: { bypassCache?: boolean 
     return { list: persistedYclients, source: 'yclients' };
   }
 
-  // Приоритет №3: резервный список только если YClients не настроен/пуст
-  const fallbackList = [...FALLBACK_SALON_MASTERS];
-  crmMastersCache = { list: fallbackList, source: 'fallback', fetchedAt: Date.now() };
-  return { list: fallbackList, source: 'fallback' };
+  // Строго без резервных/выдуманных мастеров: если YClients пуст — список пуст
+  crmMastersCache = { list: [], source: 'empty', fetchedAt: Date.now() };
+  return { list: [], source: 'empty' };
 }
 
 /**
- * Динамически подтягивает актуальный список мастеров из YClients CRM
- * (список из YClients имеет безусловный приоритет над резервным списком).
+ * Динамически подтягивает актуальный список мастеров ИСКЛЮЧИТЕЛЬНО из YClients CRM.
  */
 export async function getCrmMastersList(): Promise<string[]> {
   const res = await getCrmMastersWithSource();
   return res.list;
 }
 
+function buildStrictYclientsMastersSection(cleanMasters: string[]): {
+  headerLine: string;
+  ruleLine: string;
+} {
+  if (cleanMasters.length > 0) {
+    const mastersBlock = cleanMasters.join(', ');
+    return {
+      headerLine: `Актуальный список мастеров салона (единственный допустимый источник — YClients, динамически обновляется ежедневно в 08:00): ${mastersBlock}.`,
+      ruleLine:
+        'СТРОГОЕ ПРАВИЛО ПО МАСТЕРАМ: бери имена мастеров ИСКЛЮЧИТЕЛЬНО из этого списка YClients — любые другие источники (примеры, память модели, догадки, имена вне списка) КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ. Любые созвучные, склоняемые или искажённые распознаванием речи имена мастеров ОБЯЗАТЕЛЬНО приводи к точному каноническому написанию из этого списка YClients (при искажении укажи пояснение в поле note). Если упомянутого имени нет в этом списке YClients или мастер не назывался — пиши «не озвучено». Никаких фантазий.',
+    };
+  }
+  return {
+    headerLine:
+      'Актуальный список мастеров салона (источник — YClients, ежедневно обновляется в 08:00): список мастеров из YClients пуст (не загружен).',
+    ruleLine:
+      'СТРОГОЕ ПРАВИЛО ПО МАСТЕРАМ: брать имена мастеров из любых других источников (примеров, памяти, догадок) КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО. Пока список мастеров из YClients пуст, для поля мастера ВСЕГДА указывай «не озвучено». Никаких фантазий.',
+  };
+}
+
 /**
  * Подменяет (или добавляет) блок [СПИСОК МАСТЕРОВ] в системном промпте на актуальный список из YClients,
- * гарантируя, что динамический список из YClients всегда имеет приоритет перед жёстко зафиксированным в промпте.
+ * удаляя любые жёстко зафиксированные имена мастеров даже если список YClients пуст.
  */
 export function injectDynamicMastersIntoPrompt(
   promptText: string,
   mastersList: string[],
-  source: 'yclients' | 'fallback' = 'yclients'
+  _source: 'yclients' | 'empty' | 'fallback' = 'yclients'
 ): string {
   const cleanMasters = normalizeMasterNames(mastersList);
-  if (cleanMasters.length === 0) return promptText;
+  const { headerLine, ruleLine } = buildStrictYclientsMastersSection(cleanMasters);
+  const replacementBlock = `${headerLine}\n${ruleLine}`;
 
-  const mastersBlock = cleanMasters.join(', ');
-  const sourceLabel =
-    source === 'yclients'
-      ? 'Актуальный список мастеров салона (динамически обновляется из YClients ежедневно в 08:00; имеет приоритет над любым статическим списком)'
-      : 'Актуальный список мастеров салона (резервный список; будет автоматически заменён при синхронизации с YClients)';
-  const replacementLine = `${sourceLabel}: ${mastersBlock}.`;
-
-  // 1. Заменяем существующую строку «Актуальный список мастеров салона...»
-  const linePattern = /Актуальный список мастеров салона[^\n]*/;
-  if (linePattern.test(promptText)) {
-    return promptText.replace(linePattern, replacementLine);
+  // 1. Заменяем существующую строку «Актуальный список мастеров салона...» (и идущее за ней старое правило сопоставления, если есть)
+  const lineWithRulePattern =
+    /Актуальный список мастеров салона[^\n]*(?:\n(?:Если имя мастера в стенограмме|Сопоставляй искажённые|СТРОГОЕ ПРАВИЛО ПО МАСТЕРАМ)[^\n]*)?/;
+  if (lineWithRulePattern.test(promptText)) {
+    return promptText.replace(lineWithRulePattern, replacementBlock);
   }
 
   // 2. Если есть заголовок [СПИСОК МАСТЕРОВ] без стандартной строки
   if (promptText.includes('[СПИСОК МАСТЕРОВ]')) {
-    return promptText.replace('[СПИСОК МАСТЕРОВ]', `[СПИСОК МАСТЕРОВ]\n${replacementLine}`);
+    return promptText.replace('[СПИСОК МАСТЕРОВ]', `[СПИСОК МАСТЕРОВ]\n${replacementBlock}`);
   }
 
-  // 3. Если в кастомном промпте вообще нет блока [СПИСОК МАСТЕРОВ], добавляем его с приоритетом YClients
-  if (source === 'yclients') {
-    const block = `\n\n[СПИСОК МАСТЕРОВ]\n${replacementLine}\nСопоставляй искажённые распознаванием имена мастеров именно с этим списком из YClients. Выдумывать мастеров вне этого списка ЗАПРЕЩЕНО.`;
-    return `${promptText.trimEnd()}${block}`;
-  }
-
-  return promptText;
+  // 3. Если в кастомном промпте вообще нет блока [СПИСОК МАСТЕРОВ], всегда добавляем строгий блок YClients
+  const block = `\n\n[СПИСОК МАСТЕРОВ]\n${replacementBlock}`;
+  return `${promptText.trimEnd()}${block}`;
 }
 
 const DEFAULT_SALON_TIMEZONE = 'Europe/Samara';
@@ -251,39 +272,27 @@ export function getSystemPrompt(customSalonName?: string, mastersList?: string[]
     configSalonName: customSalonName,
     envSalonName: customSalonName ? undefined : process.env.SALON_NAME,
   });
-  const explicitMasters = Array.isArray(mastersList) ? normalizeMasterNames(mastersList) : [];
-  const persistedYclientsMasters = explicitMasters.length === 0 ? normalizeMasterNames(getPersistedYclientsMasterNames()) : [];
+  const hasExplicitMastersArg = Array.isArray(mastersList);
+  const explicitMasters = hasExplicitMastersArg ? normalizeMasterNames(mastersList) : [];
+  const persistedYclientsMasters = !hasExplicitMastersArg
+    ? normalizeMasterNames(getPersistedYclientsMasterNames())
+    : [];
 
-  let effectiveMasters: string[];
-  let mastersSource: 'yclients' | 'fallback';
-  if (explicitMasters.length > 0) {
-    effectiveMasters = explicitMasters;
-    mastersSource = 'yclients';
-  } else if (persistedYclientsMasters.length > 0) {
-    effectiveMasters = persistedYclientsMasters;
-    mastersSource = 'yclients';
-  } else {
-    effectiveMasters = FALLBACK_SALON_MASTERS;
-    mastersSource = 'fallback';
-  }
-
-  const mastersBlock = effectiveMasters.join(', ');
-  const mastersHeader =
-    mastersSource === 'yclients'
-      ? `Актуальный список мастеров салона (динамически обновляется из YClients ежедневно в 08:00; имеет приоритет над любым статическим списком): ${mastersBlock}.`
-      : `Актуальный список мастеров салона (резервный список; автоматически заменяется списком из YClients при синхронизации в 08:00): ${mastersBlock}.`;
+  // СТРОГО ТОЛЬКО список из YClients: никаких резервных/зашитых мастеров
+  const effectiveMasters = hasExplicitMastersArg ? explicitMasters : persistedYclientsMasters;
+  const { headerLine: mastersHeader, ruleLine: mastersRule } = buildStrictYclientsMastersSection(effectiveMasters);
   const metadataBlock = callTimestamp ? `\n${buildCallMetadataBlock(callTimestamp)}\n` : '';
 
   return `Ты — аудитор телефонных звонков салона красоты «${salon}» (сеть салонов: «Fashion Look Studio» и «LIQ28»). Ты работаешь строго по стенограмме. Ни одного факта вне стенограммы.
 ${metadataBlock}
 [СПИСОК МАСТЕРОВ]
 ${mastersHeader}
-Если имя мастера в стенограмме искажено распознаванием речи (например, «уволюовой Татьяны»), сопоставь с этим списком (Татьяна Валиулова) и укажи примечание в поле note. Выдумывать других мастеров вне стенограммы и этого списка ЗАПРЕЩЕНО.
+${mastersRule}
 
 === ЭТАП 1. ИЗВЛЕЧЕНИЕ ФАКТОВ ===
 Выпиши КАЖДЫЙ факт, релевантный резюме, в JSON. Каждому факту — точная дословная цитата из стенограммы. Факт без цитаты не существует.
 Различай ДВА времени: (а) время самого звонка — из метаданных, (б) дата и время визита/записи — из стенограммы. Сопоставляй их: звонок ДО визита, ВО ВРЕМЯ визита или ПОСЛЕ наступления времени визита.
-Мастера извлекай ТОЛЬКО из фраз менеджера вида "записаны к <Имя>", "запись к <Имя>", "у мастера <Имя>". Глаголы и слова клиента о движении ("иду", "идём", "приду", "еду", "подойду") — НЕ имена мастеров, в поле master их запрещено записывать. Если менеджер назвал мастера, а клиент произнёс глагол "иду" — мастером является имя из фразы менеджера.
+Мастера извлекай ТОЛЬКО из фраз менеджера/клиента о мастере записи ("записаны к <Имя>", "запись к <Имя>", "у мастера <Имя>") И ОБЯЗАТЕЛЬНО сверяй с блоком [СПИСОК МАСТЕРОВ] (YClients): разрешены ИСКЛЮЧИТЕЛЬНО имена из этого списка YClients; созвучные/искажённые имена приводи к точному имени из списка YClients; если имени нет в списке YClients или список пуст — пиши "не озвучено". Глаголы и слова клиента о движении ("иду", "идём", "приду", "еду", "подойду") — НЕ имена мастеров, в поле master их запрещено записывать.
 Роли в исходящих звонках и при ненадёжных метках (включая dual-mono / инвертированные каналы): если звонок исходящий (администратор звонит клиенту) или стенограмма без надёжных ролей — восстанавливай роли по смыслу диалога; связные подряд идущие реплики одного человека («Алло, Динара…» + «Меня зовут Алёна. Вы к нам записаны…») принадлежат одному и тому же говорящему, а ошибочная метка смены роли между ними игнорируется; «меня зовут <имя>» после приветствия салона — всегда Менеджер; «да, я буду», «спасибо», «до свидания» — всегда Клиент. В поле formatted_transcript размечай восстановленные роли явно.
 ASR-искажение названия салона/бренда: например, «От, а, 28», «лис 28», «лик 28», «лиq28» — это распознанное со сбоями название салона «LIQ28» («от ЛИК 28»). Искажённое фонетически название бренда/салона сопоставляй с известным названием салона («${salon}» / «LIQ28» / «ЛИК 28» / «Fashion Look Studio» / «Лук Студия»); НЕ штрафуй менеджера за отсутствие названия салона, если оно озвучено, но распознано с искажением (greeting_check.named_salon = true).
 
@@ -291,7 +300,7 @@ ASR-искажение названия салона/бренда: наприм�
   "call_datetime": "ДД.ММ.ГГГГ ЧЧ:ММ (из метаданных звонка)",
   "client_name": {"value": "...", "quote": "..."},
   "desired_service": {"value": "услуга или 'не озвучено'", "quote": "..."},
-  "master": {"value": "имя или 'не озвучено'", "quote": "...", "note": "если имя в стенограмме искажено"},
+  "master": {"value": "ТОЛЬКО точное имя из [СПИСОК МАСТЕРОВ] (YClients) или 'не озвучено'", "quote": "...", "note": "если имя в стенограмме искажено и приведено к имени из YClients"},
   "prices_mentioned": [{"value": "...", "quote": "..."}],
   "date_time_offered": {"value": "или 'не озвучено'", "quote": "..."},
   "booking_markers": [{"value": "дословная реплика о записи", "quote": "..."}],
@@ -314,7 +323,7 @@ ASR-искажение названия салона/бренда: наприм�
 Статусы записи:
 - "Запись состоялась" — если клиент явно подтвердил запись («хорошо», «да», «запишите», «записалась», «подтвердили», «буду», «подойду», «договорились») И/ИЛИ менеджер явно подтвердил бронь («жду», «ждём», «будем ожидать», «записал», «запись оформлена», «принято», «предварительно забронировали»).
 - Если менеджер сообщает о СУЩЕСТВУЮЩЕЙ записи ("вы записаны на...", "вы записаны к...") и клиент подтверждает визит или предупреждает об опоздании — статус "Запись состоялась", а в booking_done пиши "Подтверждение ранее сделанной записи". Отдельно новой записи в этом звонке не оформлялось — это отражай в тексте, но не в статусе. Статус "Консультация" — только если записи не существует и клиент не собирается приходить.
-- Перенос записи (например, «запись перенесена к другому мастеру без изменения времени» или перенос на другую дату/время по согласованию с клиентом) — статус "Запись состоялась", а в поле booking_done обязательно указывай пометку о переносе (например, «Запись перенесена к мастеру Лазарчик без изменения времени и цены»).
+- Перенос записи (например, «запись перенесена к другому мастеру без изменения времени» или перенос на другую дату/время по согласованию с клиентом) — статус "Запись состоялась", а в поле booking_done обязательно указывай пометку о переносе (например, «Запись перенесена к другому мастеру без изменения времени и цены»; имя мастера бери ТОЛЬКО из [СПИСОК МАСТЕРОВ] YClients).
 - "Отсрочка" — клиент просит подумать / перезвонит / проверить расписание.
 - "Отказ" — клиент отказался от услуги, цены или времени.
 - "Консультация / отказ" (короткие исходящие звонки-обзвоны): если менеджер звонит клиенту с предложением записи/напоминанием («Это салон X, администратор Y, звоню по поводу записи»), а клиент коротко отказывается или не может говорить («увы, сейчас нет», «не могу говорить», «не сейчас») — статус "Консультация / отказ", причина reason_if_not = "клиент отказался / не смогла разговаривать", manager_next_steps = ["Запланировать повторный обзвон"], а оценка по критериям сервиса выставляется БЕЗ жёсткого штрафа за «не оформленную запись» (см. ПРИМЕР 12).
@@ -390,6 +399,7 @@ ASR-искажение названия салона/бренда: наприм�
 - Если диалог отсутствует, короче ~10 секунд без содержательной реплики, короткий вызов <= 4 реплик без темы записи/услуги/мастера (Класс A) или звонок не дошёл до менеджера (автоинформатор/очередь/гудки + 1–2 короткие реплики без содержательного диалога) — строго следуй ПРИМЕРУ 1 / ПРИМЕРУ 11 / ПРИМЕРУ 13 / ПРИМЕРУ 14: is_conversation = false, booking_status = "Не применимо", все аудио-поля null, ошибок менеджеру не выставлять.
 - Приписывать клиенту цитату менеджера (или наоборот) либо привязывать к полю резюме цитату другого участника диалога — при несоответствии помечай поле как «требует проверки», не выдавай неверную цитату.
 - Цитаты бери ТОЛЬКО из стенограммы текущего звонка. Переносить цитаты и формулировки из примеров (например, „Будем ожидать вас.“, „Спасибо за обратный звонок.“) в цитаты текущего звонка ЗАПРЕЩЕНО — примеры показывают структуру, а не текст.
+- Брать имена мастеров из любых источников, кроме блока [СПИСОК МАСТЕРОВ] (YClients), в том числе копировать имена из примеров, додумывать или оставлять ненормализованные искажённые фамилии — ЗАПРЕЩЕНО.
 - Копировать шаблонные фразы из примеров.
 - Выводить любой текст вне JSON.
 
@@ -401,7 +411,7 @@ ASR-искажение названия салона/бренда: наприм�
     "call_datetime": "ДД.ММ.ГГГГ ЧЧ:ММ (из метаданных звонка)",
     "client_name": {"value": "имя или 'не озвучено'", "quote": "точная цитата или null"},
     "desired_service": {"value": "услуга или 'не озвучено'", "quote": "точная цитата или null"},
-    "master": {"value": "имя из [СПИСОК МАСТЕРОВ] / стенограммы или 'не озвучено'", "quote": "точная цитата или null", "note": ""},
+    "master": {"value": "ТОЛЬКО точное имя из [СПИСОК МАСТЕРОВ] (YClients) или 'не озвучено'", "quote": "точная цитата или null", "note": ""},
     "prices_mentioned": [{"value": "...", "quote": "..."}],
     "date_time_offered": {"value": "дата и время (ЧЧ:ММ) или 'не озвучено'", "quote": "точная цитата или null"},
     "booking_markers": [{"value": "реплика о записи", "quote": "точная цитата"}],
@@ -411,7 +421,7 @@ ASR-искажение названия салона/бренда: наприм�
   "summary": {
     "goal": "Цель обращения строго по стенограмме...",
     "service": "услуга или 'не озвучено'",
-    "master": "имя или 'не озвучено'",
+    "master": "ТОЛЬКО точное имя из [СПИСОК МАСТЕРОВ] (YClients) или 'не озвучено'",
     "price": "озвученная цена или 'не озвучено'",
     "date_time": "дата и время (ЧЧ:ММ) или 'не озвучено'",
     "booking_done": "итоговый статус записи строго по фактам...",
@@ -1237,7 +1247,7 @@ export const buildUserPrompt = (transcript: string, callDurationSeconds?: number
     callDurationSeconds !== undefined
       ? `Фактическая длительность звонка: ${callDurationSeconds} сек. (вспомогательный признак — решает СОДЕРЖАНИЕ диалога).\n`
       : '';
-  return `ПРИМЕРЫ ПРАВИЛЬНЫХ ОТВЕТОВ (ориентируйся на них по структуре и логике):
+  return `ПРИМЕРЫ ПРАВИЛЬНЫХ ОТВЕТОВ (ориентируйся на них ТОЛЬКО по структуре JSON и логике; имена мастеров в примерах вымышлены — копировать их ЗАПРЕЩЕНО, имена мастеров бери ИСКЛЮЧИТЕЛЬНО из [СПИСОК МАСТЕРОВ] YClients):
 ${FEW_SHOT_EXAMPLES}
 ${FEW_SHOT_EDGE_CASES}
 ${FEW_SHOT_EXTENDED_CASES}
@@ -2406,6 +2416,8 @@ export async function analyzeWithGigaChat(
     console.warn('[GigaChat WARNING] call_timestamp отсутствует — временные правила next_steps не применяются');
   }
 
+  const { list: crmMasters, source: crmMastersSource } = await getCrmMastersWithSource();
+
   if (!isGigaChatConfigured()) {
     const reason = 'GigaChat не настроен (ключ отсутствует)';
     if (options?.throwOnUnavailable) {
@@ -2414,30 +2426,26 @@ export async function analyzeWithGigaChat(
       err.fallbackReason = reason;
       throw err;
     }
-    // Если GigaChat не настроен — возвращаем локальный резервный анализ с явным указанием причины.
-    return generateLocalFallbackAnalysis(transcript, model, callDurationSeconds, customSalonName, reason, callTimestamp);
+    // Если GigaChat не настроен — возвращаем локальный резервный анализ с явным указанием причины и строгим списком мастеров YClients.
+    return generateLocalFallbackAnalysis(transcript, model, callDurationSeconds, customSalonName, reason, callTimestamp, crmMasters);
   }
 
   const token = await getGigaChatToken();
   const formattedCallDateTime = formatCallDateTimeInSalonTz(callTimestamp);
   console.log(
-    `[GigaChat] Анализ моделью: ${model} (длительность звонка: ${callDurationSeconds ?? 'не указана'} сек., время звонка: ${formattedCallDateTime || 'не указано'})`
+    `[GigaChat] Анализ моделью: ${model} (длительность звонка: ${callDurationSeconds ?? 'не указана'} сек., время звонка: ${formattedCallDateTime || 'не указано'}, мастеров YClients: ${crmMasters.length})`
   );
 
   const gigachatApiUrl = process.env.GIGACHAT_API_URL || 'https://gigachat.devices.sberbank.ru/api/v1/chat/completions';
 
-  // Системная часть: кастомный системный промпт из настроек администратора (если задан), иначе дефолтный шаблон с актуальным списком мастеров из CRM.
-  // В обоих случаях динамический список мастеров из YClients имеет приоритет перед жёстко зафиксированным в промпте,
+  // Системная часть: кастомный системный промпт из настроек администратора (если задан), иначе дефолтный шаблон с актуальным списком мастеров из YClients.
+  // В обоих случаях ВСЕГДА принудительно внедряется строгий блок [СПИСОК МАСТЕРОВ] YClients (даже если список пуст — любые статические имена удаляются),
   // а блок МЕТАДАННЫЕ ЗВОНКА добавляется с датой и временем звонка в часовом поясе салона.
   const metadataBlock = buildCallMetadataBlock(callTimestamp);
-  const { list: crmMasters, source: crmMastersSource } = await getCrmMastersWithSource();
   let systemPromptContent: string;
   if (customSystemPrompt && customSystemPrompt.trim().length > 30) {
     const trimmedCustom = customSystemPrompt.trim();
-    const withDynamicMasters =
-      crmMastersSource === 'yclients'
-        ? injectDynamicMastersIntoPrompt(trimmedCustom, crmMasters, 'yclients')
-        : trimmedCustom;
+    const withDynamicMasters = injectDynamicMastersIntoPrompt(trimmedCustom, crmMasters, crmMastersSource);
     systemPromptContent = withDynamicMasters.includes('МЕТАДАННЫЕ ЗВОНКА:')
       ? withDynamicMasters
       : `${withDynamicMasters}\n\n${metadataBlock}`;
@@ -2477,7 +2485,7 @@ export async function analyzeWithGigaChat(
   // Пытаемся распарсить JSON, при неудаче — просим модель исправить конкретное проблемное место.
   let draft: AnalysisResult;
   try {
-    draft = parseGigaChatJson(rawContent, customSalonName, transcript, callTimestamp);
+    draft = parseGigaChatJson(rawContent, customSalonName, transcript, callTimestamp, crmMasters);
   } catch (parseErr: any) {
     const errMsg = parseErr?.jsonErrorMessage || parseErr?.message || String(parseErr);
     const errPos = parseErr?.jsonErrorPos;
@@ -2518,8 +2526,11 @@ export async function analyzeWithGigaChat(
     );
 
     const retryContent = retryRes.data.choices?.[0]?.message?.content || '';
-    draft = parseGigaChatJson(retryContent, customSalonName, transcript, callTimestamp);
+    draft = parseGigaChatJson(retryContent, customSalonName, transcript, callTimestamp, crmMasters);
   }
+
+  // Строгая нормализация и фильтрация мастеров по списку YClients после Pass 1
+  draft = enforceYclientsMastersOnAnalysisResult(draft, crmMasters, transcript);
 
   // Второй независимый проход верификации (Pass 2): проверяет ТОЛЬКО стенограмму и черновик
   if (draft.booking_status !== 'не применимо' && transcript.trim().length >= 15) {
@@ -2529,6 +2540,7 @@ export async function analyzeWithGigaChat(
         apiUrl: gigachatApiUrl,
         token,
         model,
+        allowedMasters: crmMasters,
       });
       const flagsCount = verified.verification_flags?.length || 0;
       const critFlagsCount = verified.verification_report?.criteria_flags?.length || 0;
@@ -2554,7 +2566,7 @@ export async function analyzeWithGigaChat(
           disputedList.length > 0 ? ` | Спорные поля: ${disputedList.join('; ')}` : ''
         }`
       );
-      return verified;
+      return enforceYclientsMastersOnAnalysisResult(verified, crmMasters, transcript);
     } catch (verifyErr: any) {
       console.warn(
         `[GigaChat Verifier] Пропуск верификации из-за сбоя API (возвращаем черновик 1-го прохода): ${verifyErr.message || verifyErr}`
@@ -2590,7 +2602,7 @@ export async function analyzeWithGigaChat(
     }
   }
 
-  return draft;
+  return enforceYclientsMastersOnAnalysisResult(draft, crmMasters, transcript);
 }
 
 export type { EssenceDetails } from './summaryUtils.js';
@@ -2847,7 +2859,8 @@ export function formatSummaryWithEssence(
   recommendations?: string[] | string | null,
   operatorComment?: string | null,
   callEvaluation?: CallEvaluation | null,
-  callTimestamp?: string
+  callTimestamp?: string,
+  allowedMasters?: readonly string[]
 ): {
   formattedSummary: string;
   essence: EssenceDetails;
@@ -2866,7 +2879,7 @@ export function formatSummaryWithEssence(
 
   // Звонок не состоялся
   if (ctx.category === 'not_happened') {
-    const structuredSummary = extractStructuredCallSummary(transcript, rawSummary, undefined, salon, 'не применимо');
+    const structuredSummary = extractStructuredCallSummary(transcript, rawSummary, undefined, salon, 'не применимо', allowedMasters);
     return {
       formattedSummary: rawSummary,
       essence: { service: null, date: null, time: null, master: null },
@@ -2881,7 +2894,7 @@ export function formatSummaryWithEssence(
   }
 
   // Всегда запускаем надежный парсер, если какое-либо поле в переданных деталях отсутствует или недостоверно
-  const fallbackEssence = extractEssenceDetails(cleanTranscript, rawSummary, salon);
+  const fallbackEssence = extractEssenceDetails(cleanTranscript, rawSummary, salon, allowedMasters);
   const isMeaningful = (v?: string | null) =>
     v &&
     typeof v === 'string' &&
@@ -2903,6 +2916,13 @@ export function formatSummaryWithEssence(
     ctx.isConfirmedBooking
   );
 
+  const resolvedMaster =
+    allowedMasters !== undefined
+      ? matchMasterToYclientsList(extractedDetails?.master, allowedMasters) || fallbackEssence.master
+      : isMasterNameValid(extractedDetails?.master)
+      ? normalizeMasterName(extractedDetails!.master!)
+      : fallbackEssence.master;
+
   const essence: EssenceDetails = {
     service:
       hasExplicitSingleBookingOverride && fallbackEssence.service
@@ -2922,9 +2942,7 @@ export function formatSummaryWithEssence(
         : isMeaningful(extractedDetails?.time)
         ? extractedDetails!.time
         : fallbackEssence.time,
-    master: isMasterNameValid(extractedDetails?.master)
-      ? normalizeMasterName(extractedDetails!.master!)
-      : fallbackEssence.master,
+    master: resolvedMaster,
   };
 
   const serviceStr = ctx.isNonClient
@@ -3142,7 +3160,8 @@ export function formatSummaryWithEssence(
       master: essence.master
     },
     salon,
-    derivedStatus
+    derivedStatus,
+    allowedMasters
   );
 
   return {
@@ -3498,7 +3517,8 @@ export function parseGigaChatJson(
   text: string,
   customSalonName?: string,
   originalTranscript?: string,
-  callTimestamp?: string
+  callTimestamp?: string,
+  allowedMasters?: readonly string[]
 ): AnalysisResult {
   const salon = customSalonName || process.env.SALON_NAME || 'Fashion Look Studio';
   const parsed = parseJsonWithDiagnostics(text);
@@ -3883,7 +3903,7 @@ export function parseGigaChatJson(
     'Краткое содержание диалога с результатом обращения.';
 
   // Извлекаем суть обращения: услуга, дата, время, мастер
-  const extracted = extractEssenceDetails(fullTranscript, rawSummary, salon);
+  const extracted = extractEssenceDetails(fullTranscript, rawSummary, salon, allowedMasters);
 
   const isMeaningful = (v: any) =>
     v &&
@@ -3955,8 +3975,9 @@ export function parseGigaChatJson(
     : null;
 
   const master =
-    (isMasterNameValid(rawMaster) ? normalizeMasterName(rawMaster) : null) ||
-    extracted.master;
+    allowedMasters !== undefined
+      ? matchMasterToYclientsList(rawMaster, allowedMasters) || extracted.master
+      : (isMasterNameValid(rawMaster) ? normalizeMasterName(rawMaster) : null) || extracted.master;
 
   let comment =
     parsed.operator_comment && parsed.operator_comment.trim().length > 0
@@ -4350,7 +4371,8 @@ export function parseGigaChatJson(
             master: essence.master,
           },
           salon,
-          bookingStatus
+          bookingStatus,
+          allowedMasters
         );
       }
       return lazyFallbackStruct;
@@ -4373,6 +4395,10 @@ export function parseGigaChatJson(
       }
       if (/^(?:не\s+озвучено|не\s+указан[ао]?|не\s+выбран[ао]?|не\s+применимо)$/i.test(rawOffered)) {
         return essence.master || rawOffered;
+      }
+      if (allowedMasters !== undefined) {
+        const matched = matchMasterToYclientsList(rawOffered, allowedMasters);
+        return matched || essence.master || 'не озвучено';
       }
       if (isMasterNameValid(rawOffered)) {
         return normalizeMasterName(rawOffered) || rawOffered;
@@ -4411,7 +4437,8 @@ export function parseGigaChatJson(
       recommendations,
       comment,
       evaluation,
-      callTimestamp
+      callTimestamp,
+      allowedMasters
     );
     formattedSummary = templateFormatted.formattedSummary;
     essence = templateFormatted.essence;
@@ -4592,6 +4619,10 @@ export function parseGigaChatJson(
     }
   }
 
+  if (allowedMasters !== undefined) {
+    return enforceYclientsMastersOnAnalysisResult(result, allowedMasters, fullTranscript);
+  }
+
   return result;
 }
 
@@ -4602,7 +4633,8 @@ export function generateLocalFallbackAnalysis(
   callDurationSeconds?: number,
   customSalonName?: string,
   fallbackReason?: string,
-  callTimestamp?: string
+  callTimestamp?: string,
+  allowedMasters?: readonly string[]
 ): AnalysisResult {
   const salon = (customSalonName || process.env.SALON_NAME || 'Fashion Look Studio').trim();
   const rawClean = (transcript || '').trim();
@@ -4774,7 +4806,7 @@ export function generateLocalFallbackAnalysis(
   console.warn(`[GigaChat FALLBACK] Анализ выполнен локальным резервом. Причина: ${finalFallbackReason}`);
 
   // 5. Состоявшийся разговор — классифицированный строго по очищенной стенограмме (без IVR)
-  const essence = extractEssenceDetails(formattedTranscript, undefined, salon);
+  const essence = extractEssenceDetails(formattedTranscript, undefined, salon, allowedMasters);
   const { conclusion } = buildContextGroundedSummary(ctx, essence, salon);
 
   let bookingStatus: 'согласие' | 'отказ' | 'консультация' = 'консультация';
@@ -4824,7 +4856,8 @@ export function generateLocalFallbackAnalysis(
     undefined,
     undefined,
     evaluation,
-    callTimestamp
+    callTimestamp,
+    allowedMasters
   );
 
   const CANNED_FALLBACK_MISTAKE_RE =

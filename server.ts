@@ -37,7 +37,8 @@ import {
 } from './src/services/gigaam-asr.js';
 import { savePendingTranscriptionAudio, loadPendingTranscriptionAudio, deletePendingTranscriptionAudio } from './src/services/s3-archive.js';
 import { analyzeWithRetry, getGigaChatQueueStatus, extractEssenceDetails, formatSummaryWithEssence, generateNextStepsWithAI, isMasterNameValid, clarifyCallContextWithGigaChat, extractStructuredCallSummary, extractCallEvaluation, harmonizeMistakesAndEvaluation, filterOutdatedReminderMistakes, reconcileMistakesWithCriteria, generateLocalFallbackAnalysis, clearCrmMastersCache } from './src/services/gigachat.js';
-import { clearYclientsCache, fetchYclientsMasters, isYclientsDailySyncDue, normalizeYclientsSyncTime, getYclientsMastersSyncStatus, getEffectiveYclientsConfig } from './src/services/yclients.js';
+import { clearYclientsCache, fetchYclientsMasters, isYclientsDailySyncDue, normalizeYclientsSyncTime, getYclientsMastersSyncStatus, getEffectiveYclientsConfig, getPersistedYclientsMasterNames } from './src/services/yclients.js';
+import { matchMasterToYclientsList } from './src/services/masterMatcher.js';
 import { detectSalonTheme, resolveSalonName, LOGIN_FORM_TITLE } from './src/services/salonBranding.js';
 import {
   validateWcgpWebhookOrigin,
@@ -1566,7 +1567,8 @@ async function analyzeCallTextOrAudio(
       callDurationSeconds,
       currentSalon,
       fallbackReason,
-      callTimestamp
+      callTimestamp,
+      getPersistedYclientsMasterNames()
     );
     return {
       transcript: fallbackRes.formatted_transcript || cleanTranscript,
@@ -1642,7 +1644,15 @@ function getFallbackAnalysis(transcript: string, errorReason?: string, callDurat
   }
 
   const reason = 'вызов резервного генератора getFallbackAnalysis';
-  const fallbackRes = generateLocalFallbackAnalysis(transcript, 'GigaChat:Ultra', callDurationSeconds, currentSalon, reason);
+  const fallbackRes = generateLocalFallbackAnalysis(
+    transcript,
+    'GigaChat:Ultra',
+    callDurationSeconds,
+    currentSalon,
+    reason,
+    undefined,
+    getPersistedYclientsMasterNames()
+  );
   appendLog('info', 'gigachat', `[GigaChat FALLBACK] Анализ выполнен локальным резервом. Причина: ${fallbackRes.fallback_reason || reason}`);
   return {
     transcript: fallbackRes.formatted_transcript || transcript,
@@ -4540,7 +4550,8 @@ function repairCallCopyIfNeeded(callCopy: any, salonName: string): boolean {
     (!ctx.isConfirmedBooking && !ctx.isRescheduleOrCheck && /запись оформлена|записан/i.test(bookedStatusStr)) ||
     (ctx.isConfirmedBooking && /не оформлял|не состоял|консультац/i.test(bookedStatusStr));
 
-  const transcriptEssence = extractEssenceDetails(callCopy.transcript || '', undefined, salonName);
+  const yclientsMasters = getPersistedYclientsMasterNames();
+  const transcriptEssence = extractEssenceDetails(callCopy.transcript || '', undefined, salonName, yclientsMasters);
   const hasEssenceMismatch = Boolean(
     (transcriptEssence.date && callCopy.key_facts?.date && transcriptEssence.date.toLowerCase() !== String(callCopy.key_facts.date).toLowerCase() && ctx.isConfirmedBooking) ||
     (transcriptEssence.service && callCopy.key_facts?.service && /(?:необходимо|нужно)\s+будет\s+только/iu.test(callCopy.transcript || '') && transcriptEssence.service.toLowerCase() !== String(callCopy.key_facts.service).toLowerCase())
@@ -4565,13 +4576,14 @@ function repairCallCopyIfNeeded(callCopy: any, salonName: string): boolean {
       hasBadBookedText ||
       !/пересказ диалога|краткий пересказ/i.test(rawSummary) ||
       /мастер\s*[—–:\-]\s*Студио|к мастеру Студио|Меня\s+Вот|Записались/i.test(rawSummary) ||
-      (!isMasterNameValid(callCopy.key_facts?.master) && /(?:к|у)\s+[А-ЯЁ][а-яё]+/u.test(callCopy.transcript)) ||
+      (yclientsMasters.length > 0 && !matchMasterToYclientsList(callCopy.key_facts?.master, yclientsMasters) && Boolean(transcriptEssence.master)) ||
       (/дата\s*[—–:\-]\s*не указан/i.test(rawSummary) && /\d{1,2}\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)|сегодня|завтра|суббот|воскресень/iu.test(callCopy.transcript)) ||
       (/время\s*[—–:\-]\s*не указан/i.test(rawSummary) && /\b\d{1,2}\s+[0-5]\d|\b\d{1,2}:[0-5]\d/i.test(callCopy.transcript))
     )
   );
 
   if (needsSummaryFormat || !callCopy.structured_summary || !callCopy.key_facts?.structured_summary || hasBadStructuredSteps || hasBadBookedText || hasEssenceMismatch) {
+    const validatedMaster = matchMasterToYclientsList(callCopy.key_facts?.master, yclientsMasters);
     const formatted = formatSummaryWithEssence(
       rawSummary,
       callCopy.transcript || '',
@@ -4579,14 +4591,16 @@ function repairCallCopyIfNeeded(callCopy: any, salonName: string): boolean {
         service: hasEssenceMismatch ? null : (callCopy.key_facts?.service || null),
         date: hasEssenceMismatch ? null : (callCopy.key_facts?.date || null),
         time: hasEssenceMismatch ? null : (callCopy.key_facts?.time || null),
-        master: isMasterNameValid(callCopy.key_facts?.master) ? callCopy.key_facts.master : null,
+        master: validatedMaster,
       },
       salonName,
       callCopy.operator_score,
       callCopy.operator_mistakes,
       callCopy.recommendations,
       callCopy.operator_comment,
-      evalObj
+      evalObj,
+      callCopy.timestamp,
+      yclientsMasters
     );
 
     if (formatted.formattedSummary && formatted.formattedSummary !== callCopy.summary) {
@@ -4619,7 +4633,7 @@ function repairCallCopyIfNeeded(callCopy: any, salonName: string): boolean {
       callCopy.key_facts.time = formatted.essence.time;
       changed = true;
     }
-    if (formatted.essence.master && (!callCopy.key_facts?.master || String(callCopy.key_facts.master).includes('не выбран') || String(callCopy.key_facts.master).includes('Студио') || !isMasterNameValid(callCopy.key_facts.master))) {
+    if (formatted.essence.master !== (callCopy.key_facts?.master || null)) {
       if (!callCopy.key_facts) callCopy.key_facts = {};
       callCopy.key_facts.master = formatted.essence.master;
       changed = true;

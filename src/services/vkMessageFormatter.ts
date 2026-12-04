@@ -165,6 +165,9 @@ function buildFallbackFromTranscript(transcript?: string): string {
   return joined;
 }
 
+const EXPLICIT_RETELLING_SECTION_RE =
+  /(?:^|[ \t\n])(?:краткий\s+)?пересказ(?:\s+(?:диалога|разговора))?\s*:\s*[\s\S]+?(?=(?:\s*Вывод\s*:|\n\s*(?:Оценка и\s+)?Разбор работы (?:менеджера|оператора)|\n\s*-\s*Ошибки и недочеты|\n\s*-\s*Советы по оптимизации|$))/gi;
+
 /**
  * Извлекает или формирует обязательный краткий пересказ диалога для отправки в VK.
  * Гарантирует непустой, читаемый и обезличенный (без номеров телефонов по 152-ФЗ) пересказ.
@@ -173,9 +176,9 @@ export function extractBriefDialogueRetelling(call: CallRecord): string {
   const rawSummary = cleanWhitespace(String(call.summary || ''));
 
   if (rawSummary) {
-    // 1. Приоритет: явная секция «Пересказ диалога: ...» / «Краткий пересказ диалога: ...»
+    // 1. Приоритет: явная секция «Пересказ диалога: ...» / «Краткий пересказ разговора: ...»
     const explicitMatch = rawSummary.match(
-      /(?:краткий\s+)?пересказ(?:\s+диалога)?\s*:\s*([\s\S]+?)(?=(?:\s*Вывод\s*:|\n\s*Разбор работы менеджера|\n\s*-\s*Ошибки и недочеты|\n\s*-\s*Советы по оптимизации|$))/i
+      /(?:краткий\s+)?пересказ(?:\s+(?:диалога|разговора))?\s*:\s*([\s\S]+?)(?=(?:\s*Вывод\s*:|\n\s*(?:Оценка и\s+)?Разбор работы (?:менеджера|оператора)|\n\s*-\s*Ошибки и недочеты|\n\s*-\s*Советы по оптимизации|$))/i
     );
     if (explicitMatch && explicitMatch[1]) {
       const extracted = cleanWhitespace(explicitMatch[1]);
@@ -186,7 +189,7 @@ export function extractBriefDialogueRetelling(call: CallRecord): string {
 
     // 2. Берём описательную часть summary без служебного блока «Разбор работы менеджера» и без дублирующего «Суть обращения»
     let narrative = rawSummary
-      .replace(/\n?\s*Разбор работы менеджера[\s\S]*$/i, '')
+      .replace(/\n?\s*(?:Оценка и\s+)?Разбор работы (?:менеджера|оператора)[\s\S]*$/i, '')
       .replace(/^Суть обращения\s*:[^.\n]*\.\s*/i, '')
       .replace(/\s*Вывод\s*:\s*/gi, ' ')
       .trim();
@@ -217,6 +220,66 @@ export function extractBriefDialogueRetelling(call: CallRecord): string {
   }
 
   return 'Диалог не состоялся или краткий пересказ отсутствует.';
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Удаляет блок «Пересказ диалога: ...» / «Краткий пересказ разговора: ...» и дублирующий текст пересказа
+ * из поля {summary}, чтобы в уведомлении VK не дублировался краткий пересказ.
+ */
+export function stripRetellingFromSummary(rawSummary: string, briefRetelling?: string): string {
+  const cleaned = cleanWhitespace(String(rawSummary || ''));
+  if (!cleaned) return '';
+
+  // 1. Удаляем явную секцию «Пересказ диалога: ...» / «Краткий пересказ разговора: ...»
+  let withoutRetelling = cleaned.replace(EXPLICIT_RETELLING_SECTION_RE, (match) =>
+    match.startsWith('\n') ? '\n' : ' '
+  );
+
+  // 2. Если явной метки «Пересказ...» не было, но сам текст краткого пересказа дословно входит в резюме — убираем дубль
+  const hadExplicitSection = withoutRetelling !== cleaned;
+  const cleanBrief = cleanWhitespace(String(briefRetelling || ''));
+  if (!hadExplicitSection && cleanBrief.length >= 12) {
+    const briefCore = cleanBrief.endsWith('...') ? cleanBrief.slice(0, -3).trim() : cleanBrief;
+    const maskedCurrent = stripRawPhones(withoutRetelling);
+    if (briefCore.length >= 12) {
+      const exactRe = new RegExp(escapeRegExp(briefCore).replace(/\s+/g, '\\s+'), 'i');
+      if (exactRe.test(maskedCurrent)) {
+        withoutRetelling = maskedCurrent.replace(exactRe, ' ');
+      } else {
+        // Проверяем, не совпадает ли целиком текстовый блок до «Разбор работы менеджера» с briefRetelling
+        const bodyWithoutManager = cleanWhitespace(
+          maskedCurrent
+            .replace(/\n?\s*(?:Оценка и\s+)?Разбор работы (?:менеджера|оператора)[\s\S]*$/i, '')
+            .replace(/^Суть обращения\s*:[^.\n]*\.\s*/i, '')
+            .replace(/\s*Вывод\s*:\s*/gi, ' ')
+        );
+        if (
+          bodyWithoutManager.length >= 12 &&
+          (bodyWithoutManager.toLowerCase() === briefCore.toLowerCase() ||
+            bodyWithoutManager.toLowerCase().startsWith(briefCore.toLowerCase()))
+        ) {
+          const essenceMatch = maskedCurrent.match(/^Суть обращения\s*:[^.\n]*\./i);
+          const managerMatch = maskedCurrent.match(
+            /(?:Оценка и\s+)?Разбор работы (?:менеджера|оператора)[\s\S]*$/i
+          );
+          withoutRetelling = [essenceMatch ? essenceMatch[0].trim() : '', managerMatch ? managerMatch[0].trim() : '']
+            .filter(Boolean)
+            .join('\n');
+        }
+      }
+    }
+  }
+
+  return withoutRetelling
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 export interface VkMessageFormatHelpers {
@@ -259,7 +322,9 @@ export function formatVkCallMessage(
       : 'н/д';
 
   const briefRetelling = extractBriefDialogueRetelling(call);
-  const safeSummaryText = stripRawPhones(cleanWhitespace(String(call.summary || '')) || briefRetelling);
+  const safeSummaryText = stripRawPhones(
+    stripRetellingFromSummary(String(call.summary || ''), briefRetelling)
+  );
 
   let templateToUse = (config.template || '').trim() || DEFAULT_VK_CALL_TEMPLATE;
 
@@ -330,6 +395,15 @@ export function formatVkCallMessage(
     } else {
       templateToUse = `${templateToUse}\n${retellingLine}`;
     }
+  }
+
+  // Если после удаления пересказа из {summary} резюме оказалось пустым, убираем пустую строку с {summary},
+  // чтобы не дублировать краткий пересказ и не выводить пустой заголовок «💬 *Резюме:*»
+  if (!safeSummaryText) {
+    templateToUse = templateToUse
+      .replace(/^[^\n]*\{summary\}[^\n]*(?:\n|$)/gm, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
   }
 
   const scoreText =

@@ -5,6 +5,7 @@
 
 import { StructuredCallSummary, KeyFacts } from '../types.js';
 import { stripIvrFromTranscript, isCallWithoutLiveManager } from './transcriptUtils.js';
+import { matchMasterToYclientsList, findYclientsMasterInTranscript } from './masterMatcher.js';
 
 export type CallIntentCategory =
   | 'not_happened'
@@ -420,7 +421,8 @@ export function classifyCallContext(
 export function extractEssenceDetails(
   transcript: string,
   existingSummary?: string,
-  customSalonName?: string
+  customSalonName?: string,
+  allowedMasters?: readonly string[]
 ): EssenceDetails {
   const cleanTranscript = stripIvrFromTranscript(transcript || '');
   const cleanExisting = existingSummary && !/Клиент обратился в салон красоты по вопросам обслуживания и записи/i.test(existingSummary)
@@ -620,73 +622,86 @@ export function extractEssenceDetails(
   }
 
   // 4. Мастер (приоритет: мастер, связанный с записью/расписанием, а не случайные упоминания из прошлого визита)
+  // Если передан список мастеров из YClients (allowedMasters !== undefined), действуют СТРОГИЕ правила:
+  // разрешены ТОЛЬКО имена из списка YClients, созвучные и искажённые ASR формы приводятся к канону YClients,
+  // при пустом списке YClients или отсутствии совпадения возвращается null.
   let master: string | null = null;
-  const cleanTranscriptForMaster = cleanTranscript
-    .replace(/(?:салон[а-яё\s]*)?(?:фэшн\s+лук\s+студио|fashion\s+look\s+studio)/gi, '')
-    .replace(/фэшн\s+лук\s+студио/gi, '');
-
-  const masterCandidates: { name: string; score: number; index: number }[] = [];
-  const pushMasterCandidate = (rawName: string, score: number, index: number) => {
-    const norm = normalizeMasterName(rawName);
-    if (norm && isMasterNameValid(norm)) {
-      masterCandidates.push({ name: norm, score, index });
+  if (allowedMasters !== undefined) {
+    master = findYclientsMasterInTranscript(cleanTranscript, allowedMasters);
+    if (!master && existingSummary) {
+      const masterSummaryMatch = existingSummary.match(/мастер\s*[—–:\-]\s*([^,\n;.]+)/iu);
+      if (masterSummaryMatch) {
+        master = matchMasterToYclientsList(masterSummaryMatch[1].trim(), allowedMasters);
+      }
     }
-  };
-
-  // а) ФИО из 2 слов с «к / у» (допускаем строчную фамилию в STT: «к кожевниковой Екатерине»)
-  for (const match of cleanTranscriptForMaster.matchAll(/(?:^|[^\p{L}\d])(?:к|у)\s+(?:мастеру\s+)?([А-ЯЁа-яё]{2,})\s+([А-ЯЁа-яё]{2,})(?=[^\p{L}\d]|$)/gu)) {
-    const candidate = `${match[1]} ${match[2]}`;
-    const idx = match.index ?? 0;
-    const around = cleanTranscriptForMaster.slice(Math.max(0, idx - 50), idx + match[0].length + 50).toLowerCase();
-    let s = 5;
-    if (/записа|хотели бы|работает|свободн/i.test(around)) s += 10;
-    if (/делал[аи]?|приехал/i.test(around)) s -= 4;
-    pushMasterCandidate(candidate, s, idx);
-  }
-
-  // б) ФИО перед/после статуса расписания («Екатерина Кожевникова не работает» / «Кожевникова Екатерина ... работает»)
-  for (const match of cleanTranscriptForMaster.matchAll(/([А-ЯЁ][а-яё]+(?:\s+[А-ЯЁ][а-яё]+))\s+(?:не\s+работает|работает\s+ещ[её]|свободн)/gu)) {
-    pushMasterCandidate(match[1], 14, match.index ?? 0);
-  }
-
-  // в) Искаженные SpeechKit фамилии
-  const distortedMatch = cleanTranscriptForMaster.match(/(?:будете\s+у|будете|к|у)\s*(у?[а-яё]*[ое]вой)\s+([А-ЯЁ][а-яё]+)/iu);
-  if (distortedMatch) {
-    pushMasterCandidate(`${distortedMatch[1]} ${distortedMatch[2]}`, 12, distortedMatch.index ?? 0);
-  }
-
-  // г) Явное «мастер X» / «специалист X»
-  for (const match of cleanTranscriptForMaster.matchAll(/(?:^|[^\p{L}\d])(?:мастер(?:у|а)?|специалист(?:у|а)?)\s+([А-ЯЁ][а-яё]+(?:\s+[А-ЯЁ][а-яё]+)?)/gu)) {
-    pushMasterCandidate(match[1].trim(), 8, match.index ?? 0);
-  }
-
-  // д) Одиночные имена с «к / у / перед слотами / по стоимости»
-  for (const match of cleanTranscriptForMaster.matchAll(/(?:запись(?:\s+[^.\n!?]+?)?\s+)?(?:к|у)\s+([А-ЯЁ][а-яё]+)(?=[^а-яё]|$)/gu)) {
-    pushMasterCandidate(match[1].trim(), 4, match.index ?? 0);
-  }
-  const scheduleMatch = cleanTranscriptForMaster.match(/(?:^|[.!?\n])\s*(?:У|у)\s+([А-ЯЁ][а-яё]+(?:\s+[А-ЯЁ][а-яё]+)?)\s+(?:уже\s+)?(?:перед\s+этим\s+)?(?:все\s+)?(?:забронировано|занято|свободно|есть)/u);
-  if (scheduleMatch) {
-    pushMasterCandidate(scheduleMatch[1], 7, scheduleMatch.index ?? 0);
-  }
-  const priceOfferMatch = cleanTranscriptForMaster.match(/(?:^|[^\p{L}\d])(?:у)\s+([А-ЯЁ][а-яё]+)\s+по\s+стоимости/iu);
-  if (priceOfferMatch) {
-    pushMasterCandidate(priceOfferMatch[1], 7, priceOfferMatch.index ?? 0);
-  }
-
-  if (masterCandidates.length > 0) {
-    // Отдаем приоритет 2-словному ФИО над одиночным именем и более высокому баллу контекста
-    masterCandidates.sort((a, b) => {
-      const aFull = a.name.includes(' ') ? 3 : 0;
-      const bFull = b.name.includes(' ') ? 3 : 0;
-      const totalB = b.score + bFull;
-      const totalA = a.score + aFull;
-      return totalB !== totalA ? totalB - totalA : b.index - a.index;
-    });
-    master = masterCandidates[0].name;
   } else {
-    const masterSummaryMatch = existingSummary?.match(/мастер\s*[—–:\-]\s*([^,\n;.]+)/iu);
-    if (masterSummaryMatch && isMasterNameValid(masterSummaryMatch[1].trim())) {
-      master = normalizeMasterName(masterSummaryMatch[1].trim());
+    const cleanTranscriptForMaster = cleanTranscript
+      .replace(/(?:салон[а-яё\s]*)?(?:фэшн\s+лук\s+студио|fashion\s+look\s+studio)/gi, '')
+      .replace(/фэшн\s+лук\s+студио/gi, '');
+
+    const masterCandidates: { name: string; score: number; index: number }[] = [];
+    const pushMasterCandidate = (rawName: string, score: number, index: number) => {
+      const norm = normalizeMasterName(rawName);
+      if (norm && isMasterNameValid(norm)) {
+        masterCandidates.push({ name: norm, score, index });
+      }
+    };
+
+    // а) ФИО из 2 слов с «к / у» (допускаем строчную фамилию в STT: «к кожевниковой Екатерине»)
+    for (const match of cleanTranscriptForMaster.matchAll(/(?:^|[^\p{L}\d])(?:к|у)\s+(?:мастеру\s+)?([А-ЯЁа-яё]{2,})\s+([А-ЯЁа-яё]{2,})(?=[^\p{L}\d]|$)/gu)) {
+      const candidate = `${match[1]} ${match[2]}`;
+      const idx = match.index ?? 0;
+      const around = cleanTranscriptForMaster.slice(Math.max(0, idx - 50), idx + match[0].length + 50).toLowerCase();
+      let s = 5;
+      if (/записа|хотели бы|работает|свободн/i.test(around)) s += 10;
+      if (/делал[аи]?|приехал/i.test(around)) s -= 4;
+      pushMasterCandidate(candidate, s, idx);
+    }
+
+    // б) ФИО перед/после статуса расписания («Екатерина Кожевникова не работает» / «Кожевникова Екатерина ... работает»)
+    for (const match of cleanTranscriptForMaster.matchAll(/([А-ЯЁ][а-яё]+(?:\s+[А-ЯЁ][а-яё]+))\s+(?:не\s+работает|работает\s+ещ[её]|свободн)/gu)) {
+      pushMasterCandidate(match[1], 14, match.index ?? 0);
+    }
+
+    // в) Искаженные SpeechKit фамилии
+    const distortedMatch = cleanTranscriptForMaster.match(/(?:будете\s+у|будете|к|у)\s*(у?[а-яё]*[ое]вой)\s+([А-ЯЁ][а-яё]+)/iu);
+    if (distortedMatch) {
+      pushMasterCandidate(`${distortedMatch[1]} ${distortedMatch[2]}`, 12, distortedMatch.index ?? 0);
+    }
+
+    // г) Явное «мастер X» / «специалист X»
+    for (const match of cleanTranscriptForMaster.matchAll(/(?:^|[^\p{L}\d])(?:мастер(?:у|а)?|специалист(?:у|а)?)\s+([А-ЯЁ][а-яё]+(?:\s+[А-ЯЁ][а-яё]+)?)/gu)) {
+      pushMasterCandidate(match[1].trim(), 8, match.index ?? 0);
+    }
+
+    // д) Одиночные имена с «к / у / перед слотами / по стоимости»
+    for (const match of cleanTranscriptForMaster.matchAll(/(?:запись(?:\s+[^.\n!?]+?)?\s+)?(?:к|у)\s+([А-ЯЁ][а-яё]+)(?=[^а-яё]|$)/gu)) {
+      pushMasterCandidate(match[1].trim(), 4, match.index ?? 0);
+    }
+    const scheduleMatch = cleanTranscriptForMaster.match(/(?:^|[.!?\n])\s*(?:У|у)\s+([А-ЯЁ][а-яё]+(?:\s+[А-ЯЁ][а-яё]+)?)\s+(?:уже\s+)?(?:перед\s+этим\s+)?(?:все\s+)?(?:забронировано|занято|свободно|есть)/u);
+    if (scheduleMatch) {
+      pushMasterCandidate(scheduleMatch[1], 7, scheduleMatch.index ?? 0);
+    }
+    const priceOfferMatch = cleanTranscriptForMaster.match(/(?:^|[^\p{L}\d])(?:у)\s+([А-ЯЁ][а-яё]+)\s+по\s+стоимости/iu);
+    if (priceOfferMatch) {
+      pushMasterCandidate(priceOfferMatch[1], 7, priceOfferMatch.index ?? 0);
+    }
+
+    if (masterCandidates.length > 0) {
+      // Отдаем приоритет 2-словному ФИО над одиночным именем и более высокому баллу контекста
+      masterCandidates.sort((a, b) => {
+        const aFull = a.name.includes(' ') ? 3 : 0;
+        const bFull = b.name.includes(' ') ? 3 : 0;
+        const totalB = b.score + bFull;
+        const totalA = a.score + aFull;
+        return totalB !== totalA ? totalB - totalA : b.index - a.index;
+      });
+      master = masterCandidates[0].name;
+    } else {
+      const masterSummaryMatch = existingSummary?.match(/мастер\s*[—–:\-]\s*([^,\n;.]+)/iu);
+      if (masterSummaryMatch && isMasterNameValid(masterSummaryMatch[1].trim())) {
+        master = normalizeMasterName(masterSummaryMatch[1].trim());
+      }
     }
   }
 
@@ -709,7 +724,8 @@ export function extractStructuredCallSummary(
   rawSummary?: string,
   existingKeyFacts?: Partial<KeyFacts>,
   customSalonName?: string,
-  existingBookingStatus?: string
+  existingBookingStatus?: string,
+  allowedMasters?: readonly string[]
 ): StructuredCallSummary {
   const salon = (customSalonName || process.env.SALON_NAME || 'Fashion Look Studio').trim();
   const ctx = classifyCallContext(transcript, rawSummary, existingKeyFacts, existingBookingStatus);
@@ -735,7 +751,7 @@ export function extractStructuredCallSummary(
 
   // 2. Извлекаем базовые 4 параметра (услуга, дата, время, мастер)
   // Приоритет имеют факты, извлеченные напрямую из стенограммы, чтобы устаревший кэш (например, дата прошлого визита) не блокировал обновление
-  const essence = extractEssenceDetails(cleanTranscript, rawSummary, salon);
+  const essence = extractEssenceDetails(cleanTranscript, rawSummary, salon, allowedMasters);
   const service =
     essence.service ||
     ((existingKeyFacts?.service && !/не указан|не применим/i.test(existingKeyFacts.service))
@@ -743,7 +759,9 @@ export function extractStructuredCallSummary(
       : null);
   const master =
     essence.master ||
-    ((existingKeyFacts?.master && isMasterNameValid(existingKeyFacts.master))
+    (allowedMasters !== undefined
+      ? matchMasterToYclientsList(existingKeyFacts?.master, allowedMasters)
+      : existingKeyFacts?.master && isMasterNameValid(existingKeyFacts.master)
       ? normalizeMasterName(existingKeyFacts.master)
       : null);
   const date =

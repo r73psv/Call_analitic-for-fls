@@ -129,5 +129,11 @@ describe('YClients ежедневная синхронизация мастер�
     const appended = injectDynamicMastersIntoPrompt(customWithoutBlock, yclientsMasters, 'yclients');
     assert.ok(appended.includes('[СПИСОК МАСТЕРОВ]'));
     assert.ok(appended.includes('Виктория Орлова, Полина Лебедева'));
+
+    // Если список YClients пуст, зашитые мастера удаляются и никаких резервных имён не подставляется
+    const strippedWhenEmpty = injectDynamicMastersIntoPrompt(customPromptWithHardcoded, [], 'empty');
+    assert.equal(strippedWhenEmpty.includes('Арина Егорова'), false);
+    assert.equal(strippedWhenEmpty.includes('Дарья Прибыткова'), false);
+    assert.match(strippedWhenEmpty, /список мастеров из YClients пуст/i);
   });
 });

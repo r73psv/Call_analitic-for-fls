@@ -14,6 +14,7 @@ import {
   VerifierVerdict,
 } from '../types.js';
 import { calculateOverallScore, reconcileMistakesWithCriteria } from './evaluationUtils.js';
+import { enforceYclientsMastersOnAnalysisResult } from './masterMatcher.js';
 
 export const VERIFIER_PROMPT = `Ты — строгий проверяющий фактчекер. Тебе даны стенограмма телефонного звонка и черновик резюме звонка.
 
@@ -71,6 +72,7 @@ export interface VerifierCallOptions {
   apiUrl: string;
   token: string;
   model: string;
+  allowedMasters?: string[];
 }
 
 export const UNCONFIRMED_VALUE_PLACEHOLDER = 'не подтверждено стенограммой';
@@ -589,7 +591,13 @@ export async function verifySummary(
   summary_verdict: string;
   hallucinatedQuotesCaught: number;
 }> {
-  const userContent = `СТЕНОГРАММА:\n${transcript}\n\nЧЕРНОВИК РЕЗЮМЕ (JSON):\n${JSON.stringify(draftSummary, null, 2)}`;
+  const yclientsMastersNote =
+    opts.allowedMasters !== undefined
+      ? opts.allowedMasters.length > 0
+        ? `\n\n[СПИСОК МАСТЕРОВ YCLIENTS]\nЕдинственный допустимый список мастеров: ${opts.allowedMasters.join(', ')}.\nЕсли в черновике имя мастера приведено к каноническому имени из этого списка по созвучию со стенограммой — подтверждай его (не заменяй на искажённый вариант). В corrected_value для полей master / offered_master ЗАПРЕЩЕНО указывать имена вне этого списка (иначе используй «не озвучено»).`
+        : `\n\n[СПИСОК МАСТЕРОВ YCLIENTS]\nСписок мастеров из YClients пуст. В corrected_value для полей master / offered_master ЗАПРЕЩЕНО указывать произвольные имена (только «не озвучено»).`
+      : '';
+  const userContent = `СТЕНОГРАММА:\n${transcript}${yclientsMastersNote}\n\nЧЕРНОВИК РЕЗЮМЕ (JSON):\n${JSON.stringify(draftSummary, null, 2)}`;
 
   const parsed = parseSummaryVerifierFields(
     await callVerifierModel(VERIFIER_PROMPT, userContent, opts, 4000)
@@ -1318,11 +1326,15 @@ export async function runTwoPassVerification(
     }
   }
 
-  return applyVerdicts(
+  const verifiedResult = applyVerdicts(
     draft,
     summaryRes.report,
     criteriaItems,
     summaryRes.hallucinatedQuotesCaught + criteriaHallucinations,
     transcript
   );
+  if (opts.allowedMasters !== undefined) {
+    return enforceYclientsMastersOnAnalysisResult(verifiedResult, opts.allowedMasters, transcript);
+  }
+  return verifiedResult;
 }
