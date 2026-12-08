@@ -125,7 +125,7 @@ app.use('/api/auth', authRouter);
 app.use('/api/admin/users', adminUsersRouter);
 app.use('/api/admin', adminRouter);
 
-// 152-ФЗ Consents and Settings Routers
+// 152-ФЗ Consents & Settings Routers
 app.use('/api/consents', consentsRouter);
 app.use('/api/settings', settingsRouter);
 
@@ -981,9 +981,9 @@ async function notifyAdminAsrModelNotFound(
 }
 
 /**
- * Отправляет алерт администратору в VK-чат при первых двух подряд HTTP 404:
- * «ASR недоступен: /v1/audio/transcriptions возвращает 404 для всех моделей. Тикет в поддержку Cloud.ru отправлен.
- *  Звонки накапливаются, будут расшифрованы автоматически после восстановления» + последний x-request-id.
+ * Отправляет алерт администратору в VK-чат при двух подряд HTTP 404 на всех моделях:
+ * «ASR недоступен: /v1/audio/transcriptions возвращает 404 для всех моделей.
+ *  Звонки накапливаются, будут расшифрованы после восстановления» + последний x-request-id.
  */
 async function notifyAdminAsr404Threshold(details: {
   endpointPath?: string;
@@ -1032,6 +1032,7 @@ async function notifyAdminAsr404Threshold(details: {
       endpointPath,
       requestId: effectiveRequestId,
       modelName: details.modelName,
+      fallbackModels: details.fallbackModels,
       consecutiveFailures: details.consecutiveFailures,
       catalogSummary: details.catalogSummary,
       salonName: getEffectiveSalonName(db.config),
@@ -1185,7 +1186,12 @@ async function analyzeCallTextOrAudio(
       sttCatalogVerdict = sttResult.catalogVerdict;
       sttCatalogSummary = sttResult.catalogSummary;
       if (sttResult.text && sttResult.text.trim()) {
-        markAsrServiceRecovered('transcription_success');
+        const recoveredFromOutage = markAsrServiceRecovered('transcription_success');
+        if (recoveredFromOutage) {
+          setTimeout(() => {
+            void processPendingAsrQueue({ forceImmediateServiceUnavailable: true });
+          }, 500);
+        }
         cleanTranscript = fixDuplicatedTranscript(sttResult.text.trim());
         usedTranscriptionEngine = sttResult.engine;
         appendLog('success', 'speechkit', `Аудиозапись успешно расшифрована (${getSttProviderLabel(attemptedSttProvider)}, ${cleanTranscript.length} симв.)`);
@@ -7079,7 +7085,10 @@ app.get('/api/vk/daily-report/preview', requireRole(['admin', 'manager']), (req,
   const targetDate = rawDate || getLocalDateParts(new Date(), timeZone).dateStr;
   const db = readDb();
   const salonName = getEffectiveSalonName(db.config);
-  const metrics = aggregateDailyCallsReport(db.calls || [], targetDate, { timeZone, salonName });
+  const metrics = aggregateDailyCallsReport(db.calls || [], targetDate, {
+    timeZone,
+    salonName,
+  });
   const message = formatVkDailyReportMessage(metrics);
   const vkCfg = db.config?.vk;
 

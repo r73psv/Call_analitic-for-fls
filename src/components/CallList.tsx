@@ -793,7 +793,7 @@ export function CallList({
         <div className="flex justify-between items-center gap-2">
           <div className="flex items-center gap-2">
             <h2 className="text-sm font-bold text-slate-800 tracking-tight">Журнал звонков</h2>
-            <span className="text-xs bg-slate-200/70 text-slate-700 font-semibold px-2 py-0.5 rounded-full">
+            <span className="text-xs bg-slate-200/70 text-slate-700 font-semibold px-2 py-0.5 rounded-full tabular-nums">
               {filteredCalls.length} из {calls.length}
             </span>
           </div>

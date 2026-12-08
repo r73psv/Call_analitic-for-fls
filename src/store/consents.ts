@@ -242,7 +242,7 @@ export async function syncConsentsFromCalls(calls: any[]): Promise<number> {
         status: targetStatus,
         revoked_date: null,
         retention_period_days: 90,
-        updated_at: new Date().toISOString()
+        updated_at: new Date().toISOString(),
       };
 
       store.consents.push(newConsent);

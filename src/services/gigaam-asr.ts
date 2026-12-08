@@ -89,7 +89,11 @@ export interface AsrHealthCheckResult {
 export interface Asr404CatalogProbeResult {
   status: number;
   modelsUrl: string;
+  requestId?: string;
   modelVisibleInCatalog: boolean | null;
+  exactCaseMatch?: string;
+  caseMismatchMatch?: string;
+  closestMatch?: string;
   fallbackVisibleModels: string[];
   availableAudioModels: string[];
   totalModels: number;
@@ -415,14 +419,15 @@ export function formatAsr404ConsecutiveVkAlert(details: {
 }
 
 /**
- * Формирует алерт в VK-чат при первых двух подряд HTTP 404 от эндпоинта транскрибации:
- * «ASR недоступен: /v1/audio/transcriptions возвращает 404 для всех моделей. Тикет в поддержку Cloud.ru отправлен.
- *  Звонки накапливаются, будут расшифрованы автоматически после восстановления» + последний x-request-id.
+ * Формирует алерт в VK-чат при двух подряд HTTP 404 на всех моделях от эндпоинта транскрибации:
+ * «ASR недоступен: /v1/audio/transcriptions возвращает 404 для всех моделей.
+ *  Звонки накапливаются, будут расшифрованы после восстановления» + последний x-request-id.
  */
 export function formatAsrServiceUnavailableVkAlert(details: {
   endpointPath?: string;
   requestId?: string;
   modelName?: string;
+  fallbackModels?: string[];
   consecutiveFailures?: number;
   catalogSummary?: string;
   salonName?: string;
@@ -430,7 +435,7 @@ export function formatAsrServiceUnavailableVkAlert(details: {
   const endpointPath = (details.endpointPath || '/v1/audio/transcriptions').trim();
   const reqIdLabel = (details.requestId || '').trim() || 'отсутствует';
   const lines: string[] = [
-    `ASR недоступен: ${endpointPath} возвращает 404 для всех моделей. Тикет в поддержку Cloud.ru отправлен. Звонки накапливаются, будут расшифрованы автоматически после восстановления.`,
+    `ASR недоступен: ${endpointPath} возвращает 404 для всех моделей. Звонки накапливаются, будут расшифрованы после восстановления.`,
     `Последний x-request-id: ${reqIdLabel}`,
   ];
   if (details.salonName) {
@@ -441,6 +446,9 @@ export function formatAsrServiceUnavailableVkAlert(details: {
   }
   if (details.modelName) {
     lines.push(`Модель ASR_MODEL: ${details.modelName}`);
+  }
+  if (details.fallbackModels && details.fallbackModels.length > 0) {
+    lines.push(`Проверенные фолбэк-модели: ${details.fallbackModels.join(', ')}`);
   }
   if (details.catalogSummary) {
     lines.push(`Диагностика GET /v1/models: ${details.catalogSummary}`);
@@ -1285,10 +1293,77 @@ function getAlternateCloudRuAudioModels(
   return Array.from(candidates) as GigaamModelVariant[];
 }
 
+function computeLevenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = new Array<number>(n + 1);
+  let curr = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    const chA = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = chA === b.charCodeAt(j - 1) ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    [prev, curr] = [curr, prev];
+  }
+  return prev[n];
+}
+
+function findClosestCatalogModelMatch(
+  targetModel: string,
+  catalogModels: string[],
+  audioModels: string[]
+): { caseMismatchMatch?: string; closestMatch?: string } {
+  const targetTrimmed = targetModel.trim();
+  const targetLower = targetTrimmed.toLowerCase();
+  if (!targetTrimmed || catalogModels.length === 0) {
+    return {};
+  }
+
+  // 1. Точное совпадение без учёта регистра (выявляет ошибку регистра)
+  const caseMismatchMatch = catalogModels.find(
+    (id) => id !== targetTrimmed && id.toLowerCase() === targetLower
+  );
+  if (caseMismatchMatch) {
+    return { caseMismatchMatch, closestMatch: caseMismatchMatch };
+  }
+
+  // 2. Поиск ближайшего совпадения (сначала среди аудио-моделей, затем среди всего каталога)
+  const pool = audioModels.length > 0 ? audioModels : catalogModels;
+  const targetTokens = targetLower.split(/[\/_\-.\s]+/).filter(Boolean);
+  let bestId: string | undefined;
+  let bestScore = -Infinity;
+
+  for (const candidate of pool) {
+    const candLower = candidate.toLowerCase();
+    const maxLen = Math.max(targetLower.length, candLower.length, 1);
+    const dist = computeLevenshteinDistance(targetLower, candLower);
+    const normSim = 1 - dist / maxLen;
+    const candTokens = candLower.split(/[\/_\-.\s]+/).filter(Boolean);
+    const sharedTokens = targetTokens.filter((t) =>
+      candTokens.some((ct) => ct === t || ct.includes(t) || t.includes(ct))
+    ).length;
+    const tokenBonus = targetTokens.length > 0 ? (sharedTokens / targetTokens.length) * 0.45 : 0;
+    const substringBonus = candLower.includes(targetLower) || targetLower.includes(candLower) ? 0.25 : 0;
+    const score = normSim + tokenBonus + substringBonus;
+    if (score > bestScore) {
+      bestScore = score;
+      bestId = candidate;
+    }
+  }
+
+  return { closestMatch: bestId };
+}
+
 /**
- * Одиночный быстрый запрос GET /v1/models при HTTP 404 (без ретраев),
- * чтобы получить готовый диагностический сниппет:
- * «модель есть → проблема в эндпоинте» или «модель исчезла → проблема в каталоге».
+ * Одиночный быстрый запрос GET /v1/models при HTTP 404 (без ретраев):
+ * - сверяет наличие основной и фолбэк-моделей с ТОЧНЫМ РЕГИСТРОМ (===);
+ * - определяет и логирует ближайшее совпадение (включая несовпадение регистра);
+ * - формирует диагностический вердикт: «модель есть → проблема в эндпоинте» или «модель исчезла → проблема в каталоге».
  */
 export async function probeCloudRuCatalogOn404(
   apiUrl: string,
@@ -1319,6 +1394,20 @@ export async function probeCloudRuCatalogOn404(
       headers,
       signal: AbortSignal.timeout(8000),
     });
+    const catalogRequestId = extractRequestIdFromHeaders(res.headers);
+    const catalogReqIdLog = formatAsrResponseRequestIdLog({
+      method: 'GET',
+      endpointPath: '/v1/models',
+      status: res.status,
+      model: primaryModel.trim() || 'catalog',
+      requestId: catalogRequestId,
+    });
+    if (res.ok) {
+      console.log(catalogReqIdLog);
+    } else {
+      console.warn(catalogReqIdLog);
+    }
+
     if (!res.ok) {
       const bodyPreview = (await res.text().catch(() => '')).slice(0, 200);
       const diagnosticSummary = `GET ${modelsUrl} вернул HTTP ${res.status}${bodyPreview ? `: ${bodyPreview}` : ''}`;
@@ -1326,6 +1415,7 @@ export async function probeCloudRuCatalogOn404(
       return {
         status: res.status,
         modelsUrl,
+        requestId: catalogRequestId,
         modelVisibleInCatalog: null,
         fallbackVisibleModels: [],
         availableAudioModels: [],
@@ -1356,35 +1446,61 @@ export async function probeCloudRuCatalogOn404(
       }
     }
 
-    const primaryLower = primaryModel.trim().toLowerCase();
-    const primaryExact = models.find((id) => id.toLowerCase() === primaryLower);
+    // Сверяем наличие основной и резервных моделей СТРОГО С ТОЧНЫМ РЕГИСТРОМ (===)
+    const primaryTrimmed = primaryModel.trim();
+    const primaryExact = models.find((id) => id === primaryTrimmed);
     const modelVisibleInCatalog = Boolean(primaryExact);
+    const { caseMismatchMatch, closestMatch } = modelVisibleInCatalog
+      ? { caseMismatchMatch: undefined, closestMatch: primaryExact }
+      : findClosestCatalogModelMatch(primaryTrimmed, models, availableAudioModels);
+
     const fallbackVisibleModels = fallbackModels
-      .map((fb) => models.find((id) => id.toLowerCase() === fb.trim().toLowerCase()))
+      .map((fb) => models.find((id) => id === fb.trim()))
       .filter((id): id is string => Boolean(id));
+
+    const fallbackCaseMismatches = fallbackModels
+      .map((fb) => {
+        const cleanFb = fb.trim();
+        if (!cleanFb || models.includes(cleanFb)) return null;
+        const ci = models.find((id) => id.toLowerCase() === cleanFb.toLowerCase());
+        return ci ? `${cleanFb} → ${ci}` : null;
+      })
+      .filter((x): x is string => Boolean(x));
 
     const audioListLabel = availableAudioModels.length > 0 ? availableAudioModels.join(', ') : 'не найдены';
     const fallbackNote =
       fallbackModels.length > 0
-        ? `; фолбэк в каталоге: ${fallbackVisibleModels.length > 0 ? fallbackVisibleModels.join(', ') : 'нет'}`
+        ? `; фолбэк в каталоге (точный регистр): ${fallbackVisibleModels.length > 0 ? fallbackVisibleModels.join(', ') : 'нет'}${
+            fallbackCaseMismatches.length > 0 ? ` [несовпадение регистра фолбэка: ${fallbackCaseMismatches.join(', ')}]` : ''
+          }`
         : '';
 
     const verdict: AsrCatalogVerdict = modelVisibleInCatalog
       ? 'model_present_endpoint_issue'
       : 'model_missing_catalog_issue';
 
+    const closestNote = !modelVisibleInCatalog
+      ? caseMismatchMatch
+        ? ` (несовпадение регистра! ближайшее совпадение: ${caseMismatchMatch})`
+        : ` (ближайшее совпадение: ${closestMatch || 'нет'})`
+      : '';
+
     const diagnosticSummary = modelVisibleInCatalog
-      ? `модель ${primaryExact} ЕСТЬ в каталоге → проблема в эндпоинте (${endpointPath})${fallbackNote}. Аудио-модели: ${audioListLabel}`
-      : `модель ${primaryModel} ИСЧЕЗЛА из каталога → проблема в каталоге${fallbackNote}. Доступные аудио-модели: ${audioListLabel}`;
+      ? `модель ${primaryExact} ЕСТЬ в каталоге (точный регистр) → проблема в эндпоинте (${endpointPath})${fallbackNote}. Аудио-модели: ${audioListLabel}`
+      : `модель ${primaryModel} ИСЧЕЗЛА из каталога${closestNote} → проблема в каталоге${fallbackNote}. Доступные аудио-модели: ${audioListLabel}`;
 
     console.warn(
-      `[GigaASR] Проверка каталога GET ${modelsUrl} (HTTP 200, моделей: ${models.length}): ${diagnosticSummary}`
+      `[GigaASR] Проверка каталога GET ${modelsUrl} (HTTP 200, моделей: ${models.length}, x-request-id=${catalogRequestId || 'none'}): ${diagnosticSummary}`
     );
 
     return {
       status: 200,
       modelsUrl,
+      requestId: catalogRequestId,
       modelVisibleInCatalog,
+      exactCaseMatch: primaryExact,
+      caseMismatchMatch,
+      closestMatch,
       fallbackVisibleModels,
       availableAudioModels,
       totalModels: models.length,
@@ -2002,14 +2118,14 @@ async function postAudioToGigaAm(
     }
 
     // Если /v1/audio/transcriptions вернул HTTP 404:
-    // Авто-фолбэк на вторую модель при 404 убран (бессмыслен при недоступности всего эндпоинта).
-    // 1) Полное тело ответа, x-request-id и развёрнутая диагностика уже залогированы.
-    // 2) Выполняем одиночный диагностический GET /v1/models («модель есть → проблема в эндпоинте» / «модель исчезла → проблема в каталоге»).
-    // 3) Классифицируем как service_unavailable (внутренняя ошибка провайдера, не ошибка звонка), без немедленных ретраев.
+    // 1) Не переключаемся на фолбэк вслепую: сначала выполняем GET /v1/models, сверяем наличие модели с точным регистром и логируем ближайшее совпадение.
+    // 2) Фолбэк применяем ТОЛЬКО если основная модель реально есть в каталоге (с точным регистром), но недоступна точечно,
+    //    и резервная модель из ASR_MODEL_FALLBACK также подтверждена в каталоге с точным регистром.
+    // 3) Если все проверенные модели вернули 404 (или фолбэк неприменим) — классифицируем как service_unavailable (внутренняя ошибка провайдера, не ошибка звонка), без немедленных ретраев.
     if (lastRes && lastRes.status === 404) {
       const configuredFallbacks =
         effectiveTxConfig.fallbackModels && effectiveTxConfig.fallbackModels.length > 0
-          ? effectiveTxConfig.fallbackModels.filter((m) => m.toLowerCase() !== String(effectiveTxConfig.variant).toLowerCase())
+          ? effectiveTxConfig.fallbackModels.filter((m) => m.trim() !== String(effectiveTxConfig.variant).trim())
           : getConfiguredAsrFallbackModels(effectiveTxConfig.variant);
 
       const catalogProbe = await probeCloudRuCatalogOn404(
@@ -2020,24 +2136,77 @@ async function postAudioToGigaAm(
         ctx?.fetchImpl
       );
 
-      const effectiveRequestId = lastRes.requestId;
+      let latestRequestId = lastRes.requestId;
+      let latestRawBody = lastRes.rawBody;
+      let latestStatusText = lastRes.statusText;
+      const fallbackModelsTried: string[] = [];
+
+      // Фолбэк применяем только если основная модель реально присутствует в каталоге (точный регистр)
+      // — то есть недоступна точечно, — и резервные модели также подтверждены в каталоге с точным регистром.
+      if (
+        catalogProbe.status === 200 &&
+        catalogProbe.modelVisibleInCatalog === true &&
+        catalogProbe.fallbackVisibleModels.length > 0
+      ) {
+        for (const fbModel of catalogProbe.fallbackVisibleModels) {
+          fallbackModelsTried.push(fbModel);
+          console.warn(
+            `[${label}] Модель ${effectiveTxConfig.variant} подтверждена в GET /v1/models (точный регистр), но вернула HTTP 404 (точечная недоступность). Пробуем подтверждённый в каталоге фолбэк ${fbModel}...`
+          );
+          const fbConfig: GigaAmConfig = { ...effectiveTxConfig, variant: fbModel as GigaamModelVariant };
+          const fbRes = await sendMultipartOnce(
+            cloudBuffer,
+            cloudMeta,
+            fbConfig,
+            fieldName,
+            paramProfiles[0],
+            ctx
+          );
+          if (fbRes.requestId) {
+            latestRequestId = fbRes.requestId;
+          }
+          if (fbRes.ok) {
+            const parsedText = parseTranscriptionBody(fbRes.rawBody, label);
+            if (parsedText) {
+              cloudRuWorkingModelOverrides.set(overrideKey, {
+                model: fbModel as GigaamModelVariant,
+                expiresAt: Date.now() + 10 * 60 * 1000,
+              });
+              console.log(
+                `[${label}] Точечный фолбэк ${fbModel} успешно расшифровал аудио (основная модель ${effectiveTxConfig.variant} вернула 404, x-request-id=${fbRes.requestId || 'none'}).`
+              );
+              if (onRawSegments) {
+                onRawSegments(extractSegmentsFromGigaAmResponse(fbRes.rawBody));
+              }
+              return parsedText;
+            }
+          }
+          latestRawBody = fbRes.rawBody || latestRawBody;
+          latestStatusText = fbRes.statusText || latestStatusText;
+        }
+      } else if (configuredFallbacks.length > 0) {
+        console.warn(
+          `[${label}] Слепой фолбэк отменён после GET /v1/models (modelVisibleInCatalog=${String(catalogProbe.modelVisibleInCatalog)}, fallbackVisible=${catalogProbe.fallbackVisibleModels.join(', ') || 'none'}${catalogProbe.closestMatch ? `, ближайшее совпадение: ${catalogProbe.closestMatch}` : ''}).`
+        );
+      }
+
       const endpointPath = lastRes.endpointPath || extractEndpointPath(effectiveTxConfig.apiUrl);
-      const reqIdSuffix = effectiveRequestId ? ` [x-request-id: ${effectiveRequestId}]` : '';
+      const reqIdSuffix = latestRequestId ? ` [x-request-id: ${latestRequestId}]` : '';
       const err: any = new Error(
         `${label}: сервис транскрибации ${endpointPath} временно недоступен (HTTP 404, service_unavailable, модель ${effectiveTxConfig.variant})${reqIdSuffix}: ${
-          (lastRes.rawBody || '').slice(0, 300) || lastRes.statusText
+          (latestRawBody || '').slice(0, 300) || latestStatusText
         }`
       );
       err.status = 404;
       err.asrFailReason = 'service_unavailable' satisfies AsrFailReason;
       err.asrModel = effectiveTxConfig.variant;
-      err.asrFallbackModelsTried = [];
-      err.asrRequestId = effectiveRequestId;
+      err.asrFallbackModelsTried = fallbackModelsTried;
+      err.asrRequestId = latestRequestId;
       err.asrEndpointPath = endpointPath;
       err.asrCatalogVerdict = catalogProbe.verdict;
       err.asrCatalogSummary = catalogProbe.diagnosticSummary;
       err.asrCatalogCheck = catalogProbe;
-      err.http404Body = lastRes.rawBody;
+      err.http404Body = latestRawBody;
       err.noRetry = true;
       err.asrAttemptsExhausted = true;
       throw err;

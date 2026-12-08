@@ -324,7 +324,7 @@ export const ConsentsTable: React.FC<ConsentsTableProps> = ({ userRole = 'admin'
                       {getMethodBadge(c.consent_method)}
                     </td>
                     <td className="p-3.5">
-                      <div className="flex flex-col">
+                      <div className="flex flex-col gap-0.5">
                         <span className="capitalize text-slate-700 font-medium">
                           {c.consent_source === 'auto' ? 'Авто (АТС)' : 'Ручное (админ)'}
                         </span>

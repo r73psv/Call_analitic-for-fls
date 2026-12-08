@@ -249,11 +249,10 @@ describe('GigaASR Global FIFO Semaphore, 429 Backoff & Incident Summary', () => 
     );
   });
 
-  it('HTTP 404 классифицируется как service_unavailable без авто-фолбэка на вторую модель, логирует x-request-id, тело, диагностику и делает одиночный GET /v1/models', async () => {
+  it('при HTTP 404 сначала вызывает GET /v1/models (точный регистр), при наличии основной и фолбэк-модели пробует фолбэк и при 404 на всех моделях классифицирует как service_unavailable с последним x-request-id', async () => {
     process.env.GIGAAM_API_URL = 'https://foundation-models.api.cloud.ru/v1/audio/transcriptions';
     process.env.GIGAAM_API_KEY = 'test-key';
     process.env.ASR_MODEL = 'GigaChat/RenamedModel-404';
-    // Даже при заданной ASR_MODEL_FALLBACK при 404 фолбэк на вторую модель не выполняется
     process.env.ASR_MODEL_FALLBACK = 'openai/whisper-large-v3';
 
     const full404Body = JSON.stringify({
@@ -266,6 +265,7 @@ describe('GigaASR Global FIFO Semaphore, 429 Backoff & Incident Summary', () => 
 
     const postModels: string[] = [];
     const catalogGetUrls: string[] = [];
+    const callSequence: string[] = [];
     const loggedErrors: string[] = [];
     const loggedWarns: string[] = [];
     const origConsoleError = console.error;
@@ -281,6 +281,7 @@ describe('GigaASR Global FIFO Semaphore, 429 Backoff & Incident Summary', () => 
       const urlStr = String(url);
       if ((init?.method || 'GET').toUpperCase() === 'GET' && urlStr.endsWith('/v1/models')) {
         catalogGetUrls.push(urlStr);
+        callSequence.push('GET:/v1/models');
         return new Response(
           JSON.stringify({
             data: [
@@ -288,17 +289,20 @@ describe('GigaASR Global FIFO Semaphore, 429 Backoff & Incident Summary', () => 
               { id: 'openai/whisper-large-v3', metadata: { type: 'audio-to-text' } },
             ],
           }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
+          { status: 200, headers: { 'Content-Type': 'application/json', 'x-request-id': 'req-models-001' } }
         );
       }
       const form = init?.body as FormData;
-      postModels.push(String(form?.get('model') || ''));
+      const model = String(form?.get('model') || '');
+      postModels.push(model);
+      callSequence.push(`POST:${model}`);
+      const reqId = model === 'GigaChat/RenamedModel-404' ? 'req-cloudru-998877' : 'req-cloudru-fb-404';
       return new Response(full404Body, {
         status: 404,
         statusText: 'Not Found',
         headers: {
           'content-type': 'application/json',
-          'x-request-id': 'req-cloudru-998877',
+          'x-request-id': reqId,
           server: 'cloudru-gateway',
         },
       });
@@ -320,16 +324,19 @@ describe('GigaASR Global FIFO Semaphore, 429 Backoff & Incident Summary', () => 
       }
 
       assert.ok(caughtErr, 'Ожидалась ошибка при HTTP 404');
-      assert.equal(postModels.length, 1, `HTTP 404 не должен тратить ретраи или пробовать вторую модель, но выполнено POST: ${postModels.length}`);
-      assert.equal(postModels[0], 'GigaChat/RenamedModel-404');
+      assert.deepEqual(callSequence, [
+        'POST:GigaChat/RenamedModel-404',
+        'GET:/v1/models',
+        'POST:openai/whisper-large-v3',
+      ]);
       assert.equal(catalogGetUrls.length, 1, 'При 404 должен выполняться ровно один GET /v1/models');
       assert.equal(caughtErr.status, 404);
       assert.equal(caughtErr.asrFailReason, 'service_unavailable');
       assert.equal(caughtErr.asrModel, 'GigaChat/RenamedModel-404');
-      assert.equal(caughtErr.asrRequestId, 'req-cloudru-998877');
+      assert.equal(caughtErr.asrRequestId, 'req-cloudru-fb-404');
       assert.equal(caughtErr.asrEndpointPath, '/v1/audio/transcriptions');
       assert.equal(caughtErr.asrCatalogVerdict, 'model_present_endpoint_issue');
-      assert.deepEqual(caughtErr.asrFallbackModelsTried, []);
+      assert.deepEqual(caughtErr.asrFallbackModelsTried, ['openai/whisper-large-v3']);
       assert.equal(caughtErr.noRetry, true);
       assert.doesNotMatch(caughtErr.message, /после 2 попыток/);
       assert.ok(
@@ -338,7 +345,11 @@ describe('GigaASR Global FIFO Semaphore, 429 Backoff & Incident Summary', () => 
       );
       assert.ok(
         loggedWarns.some((line) => line.includes('[GigaASR] HTTP 404') && line.includes('x-request-id=req-cloudru-998877')),
-        `Ожидался лог x-request-id для ответа 404, получено: ${JSON.stringify(loggedWarns)}`
+        `Ожидался лог x-request-id для первичного 404, получено: ${JSON.stringify(loggedWarns)}`
+      );
+      assert.ok(
+        loggedWarns.some((line) => line.includes('[GigaASR] HTTP 404') && line.includes('x-request-id=req-cloudru-fb-404')),
+        `Ожидался лог x-request-id для фолбэк 404, получено: ${JSON.stringify(loggedWarns)}`
       );
       const diagLine = loggedErrors.find((line) => line.includes('[GigaASR] HTTP 404 диагностика:'));
       assert.ok(diagLine, 'Ожидалась развёрнутая диагностическая строка 404');
@@ -350,12 +361,132 @@ describe('GigaASR Global FIFO Semaphore, 429 Backoff & Incident Summary', () => 
       assert.match(diagLine, /x-request-id=req-cloudru-998877/);
       assert.match(diagLine, /server=cloudru-gateway/);
       assert.ok(
-        loggedWarns.some((line) => line.includes('ЕСТЬ в каталоге → проблема в эндпоинте')),
+        loggedWarns.some((line) => line.includes('ЕСТЬ в каталоге (точный регистр) → проблема в эндпоинте')),
         `Ожидался сниппет диагностики каталога, получено: ${JSON.stringify(loggedWarns)}`
       );
     } finally {
       console.error = origConsoleError;
       console.warn = origConsoleWarn;
+    }
+  });
+
+  it('при точечной недоступности основной модели (есть в GET /v1/models с точным регистром) подтверждённый фолбэк успешно расшифровывает аудио', async () => {
+    process.env.GIGAAM_API_URL = 'https://foundation-models.api.cloud.ru/v1/audio/transcriptions';
+    process.env.GIGAAM_API_KEY = 'test-key';
+    process.env.ASR_MODEL = 'GigaChat/GigaASR';
+    process.env.ASR_MODEL_FALLBACK = 'openai/whisper-large-v3';
+
+    const sequence: string[] = [];
+    const mockFetch: typeof fetch = (async (url: any, init?: RequestInit) => {
+      const urlStr = String(url);
+      if ((init?.method || 'GET').toUpperCase() === 'GET' && urlStr.endsWith('/v1/models')) {
+        sequence.push('GET:/v1/models');
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: 'GigaChat/GigaASR', metadata: { type: 'audio-to-text' } },
+              { id: 'openai/whisper-large-v3', metadata: { type: 'audio-to-text' } },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json', 'x-request-id': 'req-cat-ok' } }
+        );
+      }
+      const form = init?.body as FormData;
+      const model = String(form?.get('model') || '');
+      sequence.push(`POST:${model}`);
+      if (model === 'GigaChat/GigaASR') {
+        return new Response('{"error":"temporarily unavailable"}', {
+          status: 404,
+          headers: { 'x-request-id': 'req-primary-404' },
+        });
+      }
+      return new Response(JSON.stringify({ text: 'Здравствуйте, запись на маникюр.' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'x-request-id': 'req-fb-200' },
+      });
+    }) as typeof fetch;
+
+    const wav = createTinyValidWav(0.1);
+    const text = await transcribeWithGigaAmRetry(wav, 'audio/wav', undefined, {
+      callId: 'call-point-fallback-ok',
+      isPreparedWav: true,
+      emitIncidentSummary: false,
+      fetchImpl: mockFetch,
+      sleepFn: async () => {},
+    });
+
+    assert.deepEqual(sequence, [
+      'POST:GigaChat/GigaASR',
+      'GET:/v1/models',
+      'POST:openai/whisper-large-v3',
+    ]);
+    assert.match(text, /маникюр/);
+  });
+
+  it('сверяет наличие модели в GET /v1/models с ТОЧНЫМ регистром, логирует ближайшее совпадение и НЕ применяет фолбэк вслепую при несовпадении регистра', async () => {
+    process.env.GIGAAM_API_URL = 'https://foundation-models.api.cloud.ru/v1/audio/transcriptions';
+    process.env.GIGAAM_API_KEY = 'test-key';
+    process.env.ASR_MODEL = 'sber/gigaam-v3';
+    process.env.ASR_MODEL_FALLBACK = 'openai/whisper-large-v3';
+
+    const requestedModels: string[] = [];
+    const loggedWarns: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: any[]) => {
+      loggedWarns.push(args.map(String).join(' '));
+    };
+
+    const mockFetch: typeof fetch = (async (url: any, init?: RequestInit) => {
+      const urlStr = String(url);
+      if ((init?.method || 'GET').toUpperCase() === 'GET' && urlStr.endsWith('/v1/models')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: 'sber/GigaAM-v3', metadata: { type: 'audio-to-text' } },
+              { id: 'openai/whisper-large-v3', metadata: { type: 'audio-to-text' } },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json', 'x-request-id': 'req-cat-case' } }
+        );
+      }
+      const form = init?.body as FormData;
+      const model = String(form?.get('model') || '');
+      requestedModels.push(model);
+      return new Response('{"error":"model not found"}', {
+        status: 404,
+        headers: { 'x-request-id': 'req-case-404' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const wav = createTinyValidWav(0.1);
+      let caughtErr: any = null;
+      try {
+        await transcribeWithGigaAmRetry(wav, 'audio/wav', undefined, {
+          callId: 'call-case-mismatch',
+          isPreparedWav: true,
+          emitIncidentSummary: false,
+          fetchImpl: mockFetch,
+          sleepFn: async () => {},
+        });
+      } catch (err) {
+        caughtErr = err;
+      }
+
+      assert.ok(caughtErr);
+      assert.deepEqual(requestedModels, ['sber/gigaam-v3'], 'При несовпадении регистра слепой фолбэк не должен вызываться');
+      assert.equal(caughtErr.asrFailReason, 'service_unavailable');
+      assert.equal(caughtErr.asrCatalogVerdict, 'model_missing_catalog_issue');
+      assert.equal(caughtErr.asrCatalogCheck?.modelVisibleInCatalog, false);
+      assert.equal(caughtErr.asrCatalogCheck?.caseMismatchMatch, 'sber/GigaAM-v3');
+      assert.equal(caughtErr.asrCatalogCheck?.closestMatch, 'sber/GigaAM-v3');
+      assert.deepEqual(caughtErr.asrFallbackModelsTried, []);
+      assert.ok(
+        loggedWarns.some((l) => l.includes('несовпадение регистра') && l.includes('ближайшее совпадение: sber/GigaAM-v3')),
+        `Ожидался лог ближайшего совпадения при несовпадении регистра, получено: ${JSON.stringify(loggedWarns)}`
+      );
+    } finally {
+      console.warn = origWarn;
     }
   });
 
@@ -451,7 +582,8 @@ describe('GigaASR Global FIFO Semaphore, 429 Backoff & Incident Summary', () => 
     assert.equal(caughtErr.asrModel, 'GigaChat/MissingPrimary');
     assert.equal(caughtErr.asrRequestId, 'rid-GigaChat/MissingPrimary');
     assert.equal(caughtErr.asrCatalogVerdict, 'model_missing_catalog_issue');
-    assert.match(caughtErr.asrCatalogSummary, /ИСЧЕЗЛА из каталога → проблема в каталоге/);
+    assert.equal(caughtErr.asrCatalogCheck?.closestMatch, 'openai/whisper-large-v3');
+    assert.match(caughtErr.asrCatalogSummary, /ИСЧЕЗЛА из каталога \(ближайшее совпадение: openai\/whisper-large-v3\) → проблема в каталоге/);
     assert.deepEqual(caughtErr.asrFallbackModelsTried, []);
   });
 
@@ -571,7 +703,7 @@ describe('GigaASR Global FIFO Semaphore, 429 Backoff & Incident Summary', () => 
     });
     assert.ok(
       serviceAlert.includes(
-        'ASR недоступен: /v1/audio/transcriptions возвращает 404 для всех моделей. Тикет в поддержку Cloud.ru отправлен. Звонки накапливаются, будут расшифрованы автоматически после восстановления.'
+        'ASR недоступен: /v1/audio/transcriptions возвращает 404 для всех моделей. Звонки накапливаются, будут расшифрованы после восстановления.'
       ),
       `Неожиданный текст VK-алерта: ${serviceAlert}`
     );

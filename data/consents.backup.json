@@ -1,6 +1,166 @@
 {
   "consents": [
     {
+      "consent_id": "8f7b4821-d671-43aa-a870-39fae1ef3625",
+      "client_phone_masked": "Сотрудник: Иванова Анна",
+      "client_phone_hash": "694b4ea1df0baa3e443709f68bb2d3865202331204917186ab37f7974dbc40b1",
+      "consent_date": "2026-12-01T10:00:00.000Z",
+      "consent_method": "employee_acknowledgement",
+      "consent_source": "manual",
+      "consent_text_version": "1.0",
+      "purposes": [
+        "quality_control",
+        "ai_analysis"
+      ],
+      "data_categories": [
+        "voice",
+        "call_content",
+        "name"
+      ],
+      "third_party_sharing": true,
+      "status": "active",
+      "revoked_date": null,
+      "retention_period_days": 1095,
+      "updated_at": "2026-12-07T19:54:19.107Z",
+      "hall_id": "Зал тест",
+      "employee_name": "Иванова Анна",
+      "employee_signed_at": "2026-12-01T10:00:00.000Z",
+      "document_reference": "Приказ №7"
+    },
+    {
+      "consent_id": "0fc42851-6044-4438-8e0f-ea9d392f145d",
+      "client_phone_masked": "Сотрудник: Иванова Анна",
+      "client_phone_hash": "694b4ea1df0baa3e443709f68bb2d3865202331204917186ab37f7974dbc40b1",
+      "consent_date": "2026-12-01T10:00:00.000Z",
+      "consent_method": "employee_acknowledgement",
+      "consent_source": "manual",
+      "consent_text_version": "1.0",
+      "purposes": [
+        "quality_control",
+        "ai_analysis"
+      ],
+      "data_categories": [
+        "voice",
+        "call_content",
+        "name"
+      ],
+      "third_party_sharing": true,
+      "status": "active",
+      "revoked_date": null,
+      "retention_period_days": 1095,
+      "updated_at": "2026-12-07T19:53:06.577Z",
+      "hall_id": "Зал тест",
+      "employee_name": "Иванова Анна",
+      "employee_signed_at": "2026-12-01T10:00:00.000Z",
+      "document_reference": "Приказ №7"
+    },
+    {
+      "consent_id": "afc7dcb0-cef9-4d77-aeda-a4f5cae91a4d",
+      "client_phone_masked": "Сотрудник: Иванова Анна",
+      "client_phone_hash": "694b4ea1df0baa3e443709f68bb2d3865202331204917186ab37f7974dbc40b1",
+      "consent_date": "2026-12-01T10:00:00.000Z",
+      "consent_method": "employee_acknowledgement",
+      "consent_source": "manual",
+      "consent_text_version": "1.0",
+      "purposes": [
+        "quality_control",
+        "ai_analysis"
+      ],
+      "data_categories": [
+        "voice",
+        "call_content",
+        "name"
+      ],
+      "third_party_sharing": true,
+      "status": "active",
+      "revoked_date": null,
+      "retention_period_days": 1095,
+      "updated_at": "2026-12-07T19:51:52.434Z",
+      "hall_id": "Зал тест",
+      "employee_name": "Иванова Анна",
+      "employee_signed_at": "2026-12-01T10:00:00.000Z",
+      "document_reference": "Приказ №7"
+    },
+    {
+      "consent_id": "53b0ee71-dc01-4ff1-96df-f73240cf0c6a",
+      "client_phone_masked": "Сотрудник: Иванова Анна",
+      "client_phone_hash": "694b4ea1df0baa3e443709f68bb2d3865202331204917186ab37f7974dbc40b1",
+      "consent_date": "2026-12-01T10:00:00.000Z",
+      "consent_method": "employee_acknowledgement",
+      "consent_source": "manual",
+      "consent_text_version": "1.0",
+      "purposes": [
+        "quality_control",
+        "ai_analysis"
+      ],
+      "data_categories": [
+        "voice",
+        "call_content",
+        "name"
+      ],
+      "third_party_sharing": true,
+      "status": "active",
+      "revoked_date": null,
+      "retention_period_days": 1095,
+      "updated_at": "2026-12-07T19:50:48.707Z",
+      "hall_id": "Зал тест",
+      "employee_name": "Иванова Анна",
+      "employee_signed_at": "2026-12-01T10:00:00.000Z",
+      "document_reference": "Приказ №7"
+    },
+    {
+      "consent_id": "e3e398bb-c0f7-4c47-9eee-ce1ecd03b2e3",
+      "client_phone_masked": "Сотрудник: Иванова Анна",
+      "client_phone_hash": "694b4ea1df0baa3e443709f68bb2d3865202331204917186ab37f7974dbc40b1",
+      "consent_date": "2026-12-01T10:00:00.000Z",
+      "consent_method": "employee_acknowledgement",
+      "consent_source": "manual",
+      "consent_text_version": "1.0",
+      "purposes": [
+        "quality_control",
+        "ai_analysis"
+      ],
+      "data_categories": [
+        "voice",
+        "call_content",
+        "name"
+      ],
+      "third_party_sharing": true,
+      "status": "active",
+      "revoked_date": null,
+      "retention_period_days": 1095,
+      "updated_at": "2026-12-07T19:49:56.840Z",
+      "hall_id": "Зал тест",
+      "employee_name": "Иванова Анна",
+      "employee_signed_at": "2026-12-01T10:00:00.000Z",
+      "document_reference": "Приказ №7"
+    },
+    {
+      "consent_id": "996fa548-2385-4ba4-b099-9d0f41742a72",
+      "client_phone_masked": "Табличка в зале (Зал тест)",
+      "client_phone_hash": "cd785e75623d7af22a696791c4c561ee38afb2d0aeca335152fcbe21f0caebee",
+      "consent_date": "2026-12-01T09:00:00.000Z",
+      "consent_method": "hall_signage",
+      "consent_source": "manual",
+      "consent_text_version": "1.0",
+      "purposes": [
+        "quality_control",
+        "ai_analysis"
+      ],
+      "data_categories": [
+        "voice",
+        "call_content"
+      ],
+      "third_party_sharing": true,
+      "status": "active",
+      "revoked_date": null,
+      "retention_period_days": 90,
+      "updated_at": "2026-12-07T19:54:18.954Z",
+      "hall_id": "Зал тест",
+      "hall_signage_placed_at": "2026-12-01T09:00:00.000Z",
+      "hall_signage_photo_url": "https://example.com/signage.jpg"
+    },
+    {
       "consent_id": "521d32b0-d348-4ea6-9710-b62ea7b1e4b7",
       "client_phone_masked": "****5228",
       "client_phone_hash": "d821d6b8034a2e8e33c18584ff8aa58b8fad0632b343372a40460569de096fb7",
