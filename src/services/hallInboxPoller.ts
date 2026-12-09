@@ -24,6 +24,7 @@ import {
   validateHallAudioFile,
 } from './hallAudioIngestion.js';
 import { parseHallStartedAtInput, resolveReportTimeZone } from './vkDailyReport.js';
+import type { HallSequentialPipelineQueue } from './hallPipelineQueue.js';
 
 export interface S3InboxObjectSummary {
   key: string;
@@ -115,7 +116,8 @@ export interface HallInboxPollerDeps {
     requiresConfirmation: boolean;
   }>;
   setArchiveKey?: (callId: string, archiveS3Key: string, encrypted?: boolean) => Promise<void> | void;
-  triggerPipeline?: (callId: string) => void;
+  triggerPipeline?: (callId: string) => void | Promise<void>;
+  pipelineQueue?: HallSequentialPipelineQueue;
 }
 
 export interface HallInboxPollerState {
@@ -582,8 +584,10 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
             `[S3 Inbox] Загружена зальная запись "${filename}" (${hallSource}, ${validation.segmentCount} сегм., ID=${ingested.callId}) -> архив ${archiveKey}.`,
             `sha256=${validation.sha256}, startedAt=${ingested.startedAt}`
           );
-          if (deps.triggerPipeline) {
-            deps.triggerPipeline(ingested.callId);
+          if (deps.pipelineQueue) {
+            deps.pipelineQueue.enqueue(ingested.callId, { channel: 's3_inbox' });
+          } else if (deps.triggerPipeline) {
+            await deps.triggerPipeline(ingested.callId);
           }
           result.outcomes.push({
             key: item.key,

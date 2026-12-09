@@ -1498,56 +1498,62 @@ export function CallDetails({
             </div>
           )}
 
-          <form onSubmit={handleConfirmHallStartedAt} className="space-y-3 border border-slate-200 rounded-xl p-4 bg-white" id="hall-details-confirm-form">
-            <div>
-              <label htmlFor="call-details-hall-started-at" className="block text-xs font-semibold text-slate-700 mb-1">
-                Дата и время начала (<span className="font-mono">started_at</span>)
-              </label>
-              <input
-                id="call-details-hall-started-at"
-                type="datetime-local"
-                required
-                value={hallConfirmStartedAt}
-                onChange={(e) => setHallConfirmStartedAt(e.target.value)}
-                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-500"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {userRole === 'admin' || userRole === 'manager' ? (
+            <form onSubmit={handleConfirmHallStartedAt} className="space-y-3 border border-slate-200 rounded-xl p-4 bg-white" id="hall-details-confirm-form">
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">Зал (<span className="font-mono">hall_id</span>)</label>
+                <label htmlFor="call-details-hall-started-at" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Дата и время начала (<span className="font-mono">started_at</span>)
+                </label>
                 <input
-                  type="text"
-                  value={hallConfirmHallId}
-                  onChange={(e) => setHallConfirmHallId(e.target.value)}
-                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                  id="call-details-hall-started-at"
+                  type="datetime-local"
+                  required
+                  value={hallConfirmStartedAt}
+                  onChange={(e) => setHallConfirmStartedAt(e.target.value)}
+                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-500"
                 />
               </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">Устройство (<span className="font-mono">device_id</span>)</label>
-                <input
-                  type="text"
-                  value={hallConfirmDeviceId}
-                  onChange={(e) => setHallConfirmDeviceId(e.target.value)}
-                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
-                />
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">Зал (<span className="font-mono">hall_id</span>)</label>
+                  <input
+                    type="text"
+                    value={hallConfirmHallId}
+                    onChange={(e) => setHallConfirmHallId(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">Устройство (<span className="font-mono">device_id</span>)</label>
+                  <input
+                    type="text"
+                    value={hallConfirmDeviceId}
+                    onChange={(e) => setHallConfirmDeviceId(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                  />
+                </div>
               </div>
+
+              {hallConfirmError && (
+                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
+                  {hallConfirmError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={isConfirmingHall}
+                className="w-full px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold transition-colors"
+              >
+                {isConfirmingHall ? 'Подтверждение и запуск анализа...' : 'Подтвердить started_at и запустить анализ'}
+              </button>
+            </form>
+          ) : (
+            <div className="border border-amber-200 rounded-xl p-4 bg-amber-50/70 text-xs text-amber-900">
+              Подтверждение даты и времени начала записи (<span className="font-mono">started_at</span>) доступно только управляющему или администратору.
             </div>
-
-            {hallConfirmError && (
-              <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
-                {hallConfirmError}
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={isConfirmingHall}
-              className="w-full px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold transition-colors"
-            >
-              {isConfirmingHall ? 'Подтверждение и запуск анализа...' : 'Подтвердить started_at и запустить анализ'}
-            </button>
-          </form>
+          )}
         </div>
       </div>
     );

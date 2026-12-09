@@ -184,9 +184,12 @@ export function HallUploadView({
     }
   };
 
+  const canUploadHall = userRole === 'admin' || userRole === 'manager';
+
   useEffect(() => {
+    if (!canUploadHall) return;
     loadInboxStatus();
-  }, [authToken, userRole, salonId]);
+  }, [authToken, userRole, salonId, canUploadHall]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = Array.from(e.target.files || []);
@@ -309,6 +312,18 @@ export function HallUploadView({
       setConfirmBusyId(null);
     }
   };
+
+  if (!canUploadHall) {
+    return (
+      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-xs text-slate-600" id="hall-upload-restricted">
+        <AlertCircle className="w-6 h-6 text-amber-600 mx-auto mb-2" />
+        <p className="font-semibold text-slate-800">Недостаточно прав для загрузки зальных записей</p>
+        <p className="text-slate-500 mt-1">
+          Ручная загрузка и управление очередью зала доступны только управляющему или администратору.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6 text-left" id="hall-upload-workspace">

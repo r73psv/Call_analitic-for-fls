@@ -41,6 +41,7 @@ import {
   probeAndConfigureHallBucketProtection,
 } from '../s3-archive.js';
 import { createHallRouter } from '../../routes/hall.js';
+import { createHallSequentialPipelineQueue } from '../hallPipelineQueue.js';
 import { runCleanup } from '../../store/cleanup.js';
 import type { AppDatabase } from '../../store/store.js';
 import {
@@ -1189,4 +1190,330 @@ test('PUT/POST /api/hall/recorder/upload: same filename twice from same device c
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('hall RBAC: /api/hall/audio/batch, /confirm, /inbox/status, and session /recorder/upload allow admin/manager and reject operator/viewer (403)', async () => {
+  let storeState: AppDatabase = {
+    calls: [
+      {
+        call_id: 'hall-confirm-1',
+        timestamp: '2026-12-07T08:00:00.000Z',
+        duration_seconds: 60,
+        model_used: 'GigaChat:Ultra',
+        transcript: 'Ожидает подтверждения',
+        summary: 'Ожидает подтверждения',
+        key_facts: {
+          is_dispute: false,
+          dispute_reason: null,
+          promises: [],
+          tone_client: 'нейтральный',
+          tone_manager: 'нейтральный',
+          call_outcome: 'консультация',
+        },
+        trigger_phrases: [],
+        recommendations: [],
+        operator_score: null,
+        operator_comment: '',
+        status: 'needs_transcription',
+        source: 'hall',
+        hall_source: 'dictaphone',
+        requires_confirmation: true,
+        started_at_parse_status: 'manual_required',
+        salon_id: 'default',
+      },
+    ],
+    logs: [],
+    config: {
+      activeModel: 'GigaChat:Ultra',
+      default_gigachat_model: 'GigaChat:Ultra',
+      megafon: { apiVersion: 'json_rpc', token: '', webhookUrl: '', autoImport: false, active: false },
+      vk: { token: '', chatId: '', enabled: false, template: '' },
+      yclients: { partnerToken: '', userToken: '', salonId: '', enabled: false },
+    },
+  };
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api/hall',
+    createHallRouter({
+      readDb: () => storeState,
+      writeDb: (next) => {
+        storeState = next;
+      },
+      readConfigStore: async () => storeState,
+      writeConfigStore: async (next) => {
+        storeState = next;
+      },
+      auditAccess: async () => {},
+      appendLog: () => {},
+      saveAudioToCache: () => {},
+      triggerPipeline: () => {},
+      sendVkAlert: async () => {},
+      runInboxPollNow: async () => ({
+        polledAt: new Date().toISOString(),
+        inboxPrefix: 'hall-inbox/',
+        configured: true,
+        scannedCount: 0,
+        processedCount: 0,
+        awaitingConfirmationCount: 0,
+        duplicateCount: 0,
+        failedCount: 0,
+        outcomes: [],
+      }),
+      getSalonName: () => 'Test Salon',
+    })
+  );
+
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const port = (server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}/api/hall`;
+    const wavOperator = createMockWavBuffer({ durationSeconds: 30, dataTagPayload: 'rbac-operator-wav' });
+    const wavManager = createMockWavBuffer({ durationSeconds: 30, dataTagPayload: 'rbac-manager-wav' });
+
+    for (const forbiddenRole of ['operator', 'viewer'] as const) {
+      const batchForm = new FormData();
+      batchForm.append('files', new Blob([new Uint8Array(wavOperator)], { type: 'audio/wav' }), 'REC_20261207_091530.wav');
+      const resBatch = await fetch(`${base}/audio/batch`, {
+        method: 'POST',
+        headers: { 'x-user-role': forbiddenRole },
+        body: batchForm,
+      });
+      assert.equal(resBatch.status, 403, `POST /audio/batch should forbid ${forbiddenRole}`);
+
+      const resConfirm = await fetch(`${base}/audio/hall-confirm-1/confirm`, {
+        method: 'POST',
+        headers: { 'x-user-role': forbiddenRole, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ started_at: '2026-12-07T09:15:00+04:00' }),
+      });
+      assert.equal(resConfirm.status, 403, `POST /audio/:id/confirm should forbid ${forbiddenRole}`);
+
+      const resStatus = await fetch(`${base}/inbox/status`, {
+        headers: { 'x-user-role': forbiddenRole },
+      });
+      assert.equal(resStatus.status, 403, `GET /inbox/status should forbid ${forbiddenRole}`);
+
+      const resRecSession = await fetch(`${base}/recorder/upload`, {
+        method: 'PUT',
+        headers: {
+          'x-user-role': forbiddenRole,
+          'Content-Type': 'audio/wav',
+          'X-Filename': 'REC_20261207_091530.wav',
+        },
+        body: new Uint8Array(wavOperator),
+      });
+      assert.equal(resRecSession.status, 403, `PUT /recorder/upload session should forbid ${forbiddenRole}`);
+    }
+
+    // Manager role succeeds on batch, status, and confirm
+    const mgrForm = new FormData();
+    mgrForm.append('files', new Blob([new Uint8Array(wavManager)], { type: 'audio/wav' }), 'REC_20261207_091530.wav');
+    const resMgrBatch = await fetch(`${base}/audio/batch`, {
+      method: 'POST',
+      headers: { 'x-user-role': 'manager', 'x-salon-id': 'default' },
+      body: mgrForm,
+    });
+    assert.equal(resMgrBatch.status, 200);
+    const mgrBatchJson: any = await resMgrBatch.json();
+    assert.equal(mgrBatchJson.summary.accepted, 1);
+
+    const resMgrStatus = await fetch(`${base}/inbox/status`, {
+      headers: { 'x-user-role': 'manager' },
+    });
+    assert.equal(resMgrStatus.status, 200);
+
+    const resMgrConfirm = await fetch(`${base}/audio/hall-confirm-1/confirm`, {
+      method: 'POST',
+      headers: { 'x-user-role': 'manager', 'x-salon-id': 'default', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ started_at: '2026-12-07T09:15:00+04:00' }),
+    });
+    assert.equal(resMgrConfirm.status, 200);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('hallSequentialPipelineQueue: strictly sequential FIFO execution (concurrency=1) for hall-inbox poller + /api/hall/audio/batch', async () => {
+  let activeWorkers = 0;
+  let maxConcurrentWorkers = 0;
+  const trace: string[] = [];
+
+  const sharedQueue = createHallSequentialPipelineQueue(async (callId, item) => {
+    activeWorkers += 1;
+    if (activeWorkers > maxConcurrentWorkers) maxConcurrentWorkers = activeWorkers;
+    trace.push(`start:${item.channel}:${callId}`);
+    await new Promise((r) => setTimeout(r, 12));
+    if (callId.includes('fail-once')) {
+      activeWorkers -= 1;
+      trace.push(`error:${item.channel}:${callId}`);
+      throw new Error('Simulated ASR error');
+    }
+    trace.push(`end:${item.channel}:${callId}`);
+    activeWorkers -= 1;
+  });
+
+  let storeState: AppDatabase = {
+    calls: [],
+    logs: [],
+    config: {
+      activeModel: 'GigaChat:Ultra',
+      default_gigachat_model: 'GigaChat:Ultra',
+      megafon: { apiVersion: 'json_rpc', token: '', webhookUrl: '', autoImport: false, active: false },
+      vk: { token: '', chatId: '', enabled: false, template: '' },
+      yclients: { partnerToken: '', userToken: '', salonId: '', enabled: false },
+    },
+  };
+
+  const app = express();
+  app.use(
+    '/api/hall',
+    createHallRouter({
+      readDb: () => storeState,
+      writeDb: (next) => {
+        storeState = next;
+      },
+      readConfigStore: async () => storeState,
+      writeConfigStore: async (next) => {
+        storeState = next;
+      },
+      auditAccess: async () => {},
+      appendLog: () => {},
+      saveAudioToCache: () => {},
+      triggerPipeline: (cid) => {
+        sharedQueue.enqueue(cid, { channel: 'system' });
+      },
+      pipelineQueue: sharedQueue,
+      sendVkAlert: async () => {},
+      runInboxPollNow: async () => ({
+        polledAt: new Date().toISOString(),
+        inboxPrefix: 'hall-inbox/',
+        configured: true,
+        scannedCount: 0,
+        processedCount: 0,
+        awaitingConfirmationCount: 0,
+        duplicateCount: 0,
+        failedCount: 0,
+        outcomes: [],
+      }),
+      getSalonName: () => 'Test Salon',
+    })
+  );
+
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const port = (server.address() as AddressInfo).port;
+    const form = new FormData();
+    for (let i = 1; i <= 3; i += 1) {
+      const wav = createMockWavBuffer({ durationSeconds: 40, dataTagPayload: `seq-batch-${i}` });
+      form.append('files', new Blob([new Uint8Array(wav)], { type: 'audio/wav' }), `REC_20261207_09150${i}.wav`);
+    }
+
+    const resBatch = await fetch(`http://127.0.0.1:${port}/api/hall/audio/batch`, {
+      method: 'POST',
+      headers: { 'x-user-role': 'admin' },
+      body: form,
+    });
+    assert.equal(resBatch.status, 200);
+    const batchJson: any = await resBatch.json();
+    assert.equal(batchJson.summary.accepted, 3);
+
+    // Simultaneously simulate 3 files piled up in hall-inbox/
+    const inboxObjects = new Map<string, { buffer: Buffer; contentType: string; metadata: Record<string, string> }>();
+    for (let j = 1; j <= 3; j += 1) {
+      inboxObjects.set(`hall-inbox/REC-02/REC_20261207_10150${j}.wav`, {
+        buffer: createMockWavBuffer({ durationSeconds: 40, dataTagPayload: `seq-inbox-${j}` }),
+        contentType: 'audio/wav',
+        metadata: { 'hall-source': 'petlichka' },
+      });
+    }
+
+    const mockAdapter: HallS3InboxAdapter = {
+      bucket: 'test-bucket',
+      keyPrefix: 'salon/',
+      async listObjects(prefix) {
+        return Array.from(inboxObjects.entries())
+          .filter(([k]) => k.startsWith(prefix))
+          .map(([k, v]) => ({ key: k, size: v.buffer.length }));
+      },
+      async getObject(key) {
+        const hit = inboxObjects.get(key);
+        if (!hit) throw new Error(`Missing ${key}`);
+        return hit;
+      },
+      async copyObject(src, dest) {
+        const hit = inboxObjects.get(src);
+        if (!hit) throw new Error(`Missing ${src}`);
+        inboxObjects.set(dest, { ...hit });
+      },
+      async deleteObject(key) {
+        inboxObjects.delete(key);
+      },
+    };
+
+    let pollSeq = 0;
+    const pollRes = await runHallInboxPollCycle({
+      createS3Adapter: () => mockAdapter,
+      getExistingCalls: () => storeState.calls,
+      getDurationSeconds: () => 40,
+      appendLog: () => {},
+      pipelineQueue: sharedQueue,
+      ingestValidatedFile: async (params) => {
+        pollSeq += 1;
+        const callId = pollSeq === 1 ? 'inbox-fail-once-1' : `inbox-call-${pollSeq}`;
+        storeState.calls.push({
+          call_id: callId,
+          timestamp: params.startedAt || '2026-12-07T06:15:00.000Z',
+          duration_seconds: 40,
+          model_used: 'GigaChat:Ultra',
+          transcript: '',
+          summary: '',
+          key_facts: {
+            is_dispute: false,
+            dispute_reason: null,
+            promises: [],
+            tone_client: 'нейтральный',
+            tone_manager: 'нейтральный',
+            call_outcome: 'консультация',
+          },
+          trigger_phrases: [],
+          recommendations: [],
+          operator_score: null,
+          operator_comment: '',
+          status: 'processing',
+          source: 'hall',
+          hall_source: params.hallSource,
+          audio_sha256: params.validation.sha256,
+        });
+        return { callId, startedAt: params.startedAt, requiresConfirmation: false };
+      },
+    });
+    assert.equal(pollRes.processedCount, 3);
+
+    await sharedQueue.waitForIdle();
+    const finalStatus = sharedQueue.getStatus();
+
+    // Strict concurrency=1 across all 6 jobs (3 manual_batch + 3 s3_inbox), resilient across error on job 4
+    assert.equal(maxConcurrentWorkers, 1);
+    assert.equal(finalStatus.peakConcurrent, 1);
+    assert.equal(finalStatus.processedCount, 5);
+    assert.equal(finalStatus.failedCount, 1);
+    assert.equal(finalStatus.pendingCount, 0);
+    assert.equal(trace.length, 12);
+
+    // Every start/end pair is strictly non-overlapping (start[2*k] -> end/error[2*k+1])
+    for (let k = 0; k < 6; k += 1) {
+      assert.ok(trace[2 * k].startsWith('start:'));
+      assert.ok(trace[2 * k + 1].startsWith('end:') || trace[2 * k + 1].startsWith('error:'));
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 

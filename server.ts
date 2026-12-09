@@ -78,6 +78,7 @@ import { adminRouter } from './src/routes/admin.js';
 import { createHallRouter, buildAndStoreHallCallRecord } from './src/routes/hall.js';
 import { runHallInboxPollCycle } from './src/services/hallInboxPoller.js';
 import { HALL_INBOX_POLL_INTERVAL_MS, getHallInboxPrefix } from './src/services/hallAudioIngestion.js';
+import { createHallSequentialPipelineQueue } from './src/services/hallPipelineQueue.js';
 import {
   aggregateDailyCallsReport,
   formatVkDailyReportMessage,
@@ -7782,15 +7783,28 @@ app.get('/api/stats', (req, res) => {
   res.json(stats);
 });
 
-// Helper bridge for Hall Audio Ingestion (manual batch upload + wireless S3 hall-inbox/ poller)
+// Строгая последовательная очередь (concurrency = 1) для поллера hall-inbox/ и пакетной загрузки /api/hall/audio/batch
+const hallSequentialPipelineQueue = createHallSequentialPipelineQueue(
+  async (callId) => {
+    const bootDb = readDb();
+    const defaultModel = bootDb.config?.default_gigachat_model || process.env.GIGACHAT_MODEL || 'GigaChat:Ultra';
+    await performCallReanalysis(callId, defaultModel, { forceRetranscribe: true });
+  },
+  {
+    onError: (item, err: any) => {
+      const msg = err?.message || String(err);
+      console.error(`[Hall Pipeline Queue] Ошибка обработки записи ${item.callId} (${item.channel}):`, msg);
+      appendLog(
+        'error',
+        'hall',
+        `[Hall Pipeline] Ошибка последовательной обработки записи ${item.callId} (канал ${item.channel}): ${msg}`
+      );
+    },
+  }
+);
+
 function triggerHallCallPipelineAsync(callId: string): void {
-  const bootDb = readDb();
-  const defaultModel = bootDb.config?.default_gigachat_model || process.env.GIGACHAT_MODEL || 'GigaChat:Ultra';
-  setImmediate(() => {
-    performCallReanalysis(callId, defaultModel, { forceRetranscribe: true }).catch((err: any) => {
-      console.error(`[Hall Pipeline] Ошибка фоновой обработки записи ${callId}:`, err?.message || err);
-    });
-  });
+  hallSequentialPipelineQueue.enqueue(callId, { channel: 'system' });
 }
 
 async function sendHallVkAlertMessage(message: string): Promise<void> {
@@ -7887,6 +7901,7 @@ function executeHallInboxPoll() {
       }
     },
     triggerPipeline: triggerHallCallPipelineAsync,
+    pipelineQueue: hallSequentialPipelineQueue,
   });
 }
 
@@ -7916,6 +7931,7 @@ async function startServer() {
       appendLog: (type, module, message, details) => appendLog(type, module as any, message, details),
       saveAudioToCache,
       triggerPipeline: triggerHallCallPipelineAsync,
+      pipelineQueue: hallSequentialPipelineQueue,
       sendVkAlert: sendHallVkAlertMessage,
       runInboxPollNow: executeHallInboxPoll,
       getSalonName: () => {

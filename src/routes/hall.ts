@@ -40,6 +40,11 @@ import {
   parseHallStartedAtInput,
   resolveReportTimeZone,
 } from '../services/vkDailyReport.js';
+import {
+  createHallSequentialPipelineQueue,
+  type HallPipelineQueueStatus,
+  type HallSequentialPipelineQueue,
+} from '../services/hallPipelineQueue.js';
 
 export interface HallRouterDeps {
   readDb: () => any;
@@ -68,6 +73,8 @@ export interface HallRouterDeps {
   generateUuid?: () => string;
   readConfigStore?: typeof readStore;
   writeConfigStore?: typeof writeStore;
+  pipelineQueue?: HallSequentialPipelineQueue;
+  auditAccess?: typeof logAccess;
 }
 
 const hallUpload = multer({
@@ -231,14 +238,21 @@ export function buildAndStoreHallCallRecord(params: {
 
 export function createHallRouter(deps: HallRouterDeps): Router {
   const router = Router();
+  const auditAccess = deps.auditAccess ?? logAccess;
+  const pipelineQueue: HallSequentialPipelineQueue =
+    deps.pipelineQueue ||
+    createHallSequentialPipelineQueue(async (callId) => {
+      await deps.triggerPipeline(callId);
+    });
 
   /**
    * POST /api/hall/audio/batch
    * Ручная пакетная загрузка нескольких WAV/MP3 зальных записей (диктофон / петличка).
+   * Доступно исключительно ролям admin и manager.
    */
   router.post(
     '/audio/batch',
-    requireRole(['admin', 'manager', 'operator']),
+    requireRole(['admin', 'manager']),
     handleMulterUpload(
       hallUpload.fields([
         { name: 'files', maxCount: 20 },
@@ -496,10 +510,10 @@ export function createHallRouter(deps: HallRouterDeps): Router {
             deps.appendLog(
               'success',
               'hall',
-              `[Hall Batch] Принят файл "${safeFilename}" (${getHallSourceLabel(hallSource)}, ${validation.segmentCount} сегм., ID=${record.call_id}).`,
+              `[Hall Batch] Принят файл "${safeFilename}" (${getHallSourceLabel(hallSource)}, ${validation.segmentCount} сегм., ID=${record.call_id}) — поставлен в последовательную очередь обработки.`,
               `user=${user?.username || 'unknown'}, startedAt=${resolvedStartedAt}, sha256=${validation.sha256}`
             );
-            deps.triggerPipeline(record.call_id);
+            pipelineQueue.enqueue(record.call_id, { channel: 'manual_batch' });
             results.push({
               filename: safeFilename,
               status: 'accepted',
@@ -514,7 +528,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
           }
         }
 
-        await logAccess(
+        await auditAccess(
           user?.username || 'Пользователь',
           'write',
           'Пакетная загрузка зальных аудиозаписей',
@@ -536,6 +550,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
             duplicates,
             rejected,
           },
+          pipelineQueue: pipelineQueue.getStatus(),
           results,
         });
       } catch (err: any) {
@@ -551,7 +566,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
    */
   router.post(
     '/audio/:id/confirm',
-    requireRole(['admin', 'manager', 'operator']),
+    requireRole(['admin', 'manager']),
     async (req: Request, res: Response) => {
       try {
         const callId = req.params.id;
@@ -627,7 +642,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
           `[Hall Confirm] Запись ${callId} подтверждена (started_at=${startedAtIso}) пользователем ${user?.username || 'system'}. Запущен анализ.`
         );
 
-        await logAccess(
+        await auditAccess(
           user?.username || 'Пользователь',
           'write',
           `Подтверждение зальной записи ${callId}`,
@@ -640,9 +655,9 @@ export function createHallRouter(deps: HallRouterDeps): Router {
           }
         );
 
-        deps.triggerPipeline(callId);
+        pipelineQueue.enqueue(callId, { channel: 'confirm' });
 
-        return res.json({ success: true, call });
+        return res.json({ success: true, call, pipelineQueue: pipelineQueue.getStatus() });
       } catch (err: any) {
         return res.status(500).json({ error: err?.message || 'Ошибка подтверждения записи.' });
       }
@@ -730,9 +745,18 @@ export function createHallRouter(deps: HallRouterDeps): Router {
         }
       } else if (
         sessionUser &&
-        (sessionUser.role === 'admin' || sessionUser.role === 'manager' || sessionUser.role === 'operator')
+        (sessionUser.role === 'admin' || sessionUser.role === 'manager')
       ) {
         authChannel = 'session';
+      } else if (sessionUser) {
+        deps.appendLog(
+          'warning',
+          'hall',
+          `[Recorder API] Отклонена попытка загрузки от роли "${sessionUser.role}" без прав управляющего/администратора (user=${sessionUser.username}, IP=${req.ip || 'unknown'}).`
+        );
+        return res.status(403).json({
+          error: `Доступ запрещён для роли "${sessionUser.role}". Загрузка через сессию доступна только управляющему и администратору.`,
+        });
       } else {
         deps.appendLog(
           'warning',
@@ -985,7 +1009,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
    */
   router.get(
     '/inbox/status',
-    requireRole(['admin', 'manager', 'operator']),
+    requireRole(['admin', 'manager']),
     async (_req: Request, res: Response) => {
       try {
         const db = deps.readDb();
@@ -1015,6 +1039,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
             maxDurationHours: Math.round(limits.maxDurationSeconds / 3600),
           },
           poller: pollerState,
+          pipelineQueue: pipelineQueue.getStatus(),
           hallCallsCount: hallCalls.length,
           awaitingConfirmationCount,
           recorderAuthConfigured: Boolean(store.config.hallRecorderAuth?.enabled),
@@ -1037,7 +1062,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
       try {
         const user = getCurrentUser(req);
         const result = await deps.runInboxPollNow();
-        await logAccess(
+        await auditAccess(
           user?.username || 'Администратор',
           'read',
           'Ручной опрос S3 hall-inbox/',
@@ -1108,7 +1133,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
           `s3Key=${call.hall_archive_s3_key}, encrypted=${decrypted.wasEncrypted}, IP=${req.ip || '127.0.0.1'}`
         );
 
-        await logAccess(
+        await auditAccess(
           user?.username || 'Управляющий',
           'read',
           `Расшифровка оригинала зальной записи ${call.call_id} из S3`,

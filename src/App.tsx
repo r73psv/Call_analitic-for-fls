@@ -386,6 +386,9 @@ export default function App() {
     if (user.role !== 'admin' && activeTab === 'admin') {
       setActiveTab('list');
     }
+    if (user.role !== 'admin' && user.role !== 'manager' && activeTab === 'hall-upload') {
+      setActiveTab('list');
+    }
   };
 
   // 4-Hour Inactivity Tracker (152-ФЗ)
@@ -971,28 +974,30 @@ export default function App() {
               <Activity className="w-4 h-4" /> Анализ & Оценка звонка
             </button>
 
-            <button
-              id="tab-btn-hall-upload"
-              onClick={() => setActiveTab('hall-upload')}
-              className={`px-5 py-3.5 text-xs font-bold border-b-2 transition-all flex items-center gap-2 ${
-                activeTab === 'hall-upload'
-                  ? 'border-emerald-600 text-emerald-700 bg-white'
-                  : 'border-transparent text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              <Radio className="w-4 h-4 text-emerald-600" />
-              <span>Зал: загрузка</span>
-              {(() => {
-                const pendingConfirm = calls.filter(
-                  (c) => c.source === 'hall' && (c.requires_confirmation === true || c.started_at_parse_status === 'manual_required')
-                ).length;
-                return pendingConfirm > 0 ? (
-                  <span className="text-[11px] font-bold text-amber-700 tabular-nums">
-                    ({pendingConfirm})
-                  </span>
-                ) : null;
-              })()}
-            </button>
+            {(userRole === 'admin' || userRole === 'manager') && (
+              <button
+                id="tab-btn-hall-upload"
+                onClick={() => setActiveTab('hall-upload')}
+                className={`px-5 py-3.5 text-xs font-bold border-b-2 transition-all flex items-center gap-2 ${
+                  activeTab === 'hall-upload'
+                    ? 'border-emerald-600 text-emerald-700 bg-white'
+                    : 'border-transparent text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                <Radio className="w-4 h-4 text-emerald-600" />
+                <span>Зал: загрузка</span>
+                {(() => {
+                  const pendingConfirm = calls.filter(
+                    (c) => c.source === 'hall' && (c.requires_confirmation === true || c.started_at_parse_status === 'manual_required')
+                  ).length;
+                  return pendingConfirm > 0 ? (
+                    <span className="text-[11px] font-bold text-amber-700 tabular-nums">
+                      ({pendingConfirm})
+                    </span>
+                  ) : null;
+                })()}
+              </button>
+            )}
 
             <button
               id="tab-btn-tasks"
@@ -1183,7 +1188,7 @@ export default function App() {
                 </motion.div>
               )}
 
-              {activeTab === 'hall-upload' && (
+              {activeTab === 'hall-upload' && (userRole === 'admin' || userRole === 'manager') && (
                 <motion.div
                   key="tab-workspace-hall-upload"
                   initial={{ opacity: 0, y: 5 }}
