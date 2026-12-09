@@ -132,6 +132,12 @@ export function CallDetails({
   const [reanalyzeError, setReanalyzeError] = useState<string | null>(null);
   const [retryingFromBanner, setRetryingFromBanner] = useState(false);
   const [openVerifierKey, setOpenVerifierKey] = useState<string | null>(null);
+  const [hallConfirmStartedAt, setHallConfirmStartedAt] = useState('');
+  const [hallConfirmHallId, setHallConfirmHallId] = useState(call.hall_id || '');
+  const [hallConfirmDeviceId, setHallConfirmDeviceId] = useState(call.device_id || '');
+  const [isConfirmingHall, setIsConfirmingHall] = useState(false);
+  const [hallConfirmError, setHallConfirmError] = useState<string | null>(null);
+  const [downloadingOriginalS3, setDownloadingOriginalS3] = useState(false);
 
   useEffect(() => {
     setAudioError(null);
@@ -139,7 +145,107 @@ export function CallDetails({
     setReanalyzeError(null);
     setRetryingFromBanner(false);
     setOpenVerifierKey(null);
+    setHallConfirmStartedAt('');
+    setHallConfirmHallId(call.hall_id || '');
+    setHallConfirmDeviceId(call.device_id || '');
+    setHallConfirmError(null);
+    setDownloadingOriginalS3(false);
   }, [call.call_id, call.audio_url]);
+
+  const canDecryptS3Original =
+    (userRole === 'admin' || userRole === 'manager') &&
+    !call.audio_deleted &&
+    !call.audio_archive_deleted_at &&
+    Boolean(call.hall_archive_s3_key || call.phone_archive_s3_key || call.pending_asr_s3_key);
+
+  const handleDownloadDecryptedOriginalS3 = async () => {
+    if (downloadingOriginalS3) return;
+    setDownloadingOriginalS3(true);
+    setAudioError(null);
+    try {
+      const token = typeof window !== 'undefined' ? localStorage.getItem('callqa_auth_token') : null;
+      const headers: Record<string, string> = {
+        'x-user-role': userRole,
+      };
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+      const res = await fetch(`/api/calls/${encodeURIComponent(call.call_id)}/audio-original`, {
+        method: 'GET',
+        headers,
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody?.error || `Ошибка HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const disposition = res.headers.get('Content-Disposition') || '';
+      const fnMatch = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
+      const fallbackExt = call.source === 'hall' ? 'wav' : 'mp3';
+      const downloadName = fnMatch?.[1]
+        ? decodeURIComponent(fnMatch[1])
+        : call.original_filename || `original-${call.call_id}.${fallbackExt}`;
+
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = downloadName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(blobUrl);
+    } catch (err: any) {
+      setAudioError(`Не удалось расшифровать оригинал из S3: ${err?.message || err}`);
+    } finally {
+      setDownloadingOriginalS3(false);
+    }
+  };
+
+  const handleConfirmHallStartedAt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isConfirmingHall) return;
+    if (!hallConfirmStartedAt.trim()) {
+      setHallConfirmError('Укажите дату и время начала записи.');
+      return;
+    }
+    const parsed = new Date(hallConfirmStartedAt);
+    if (isNaN(parsed.getTime())) {
+      setHallConfirmError('Некорректная дата и время.');
+      return;
+    }
+    setIsConfirmingHall(true);
+    setHallConfirmError(null);
+    try {
+      const token = typeof window !== 'undefined' ? localStorage.getItem('callqa_auth_token') : null;
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'x-user-role': userRole,
+      };
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+
+      const res = await fetch(`/api/hall/audio/${encodeURIComponent(call.call_id)}/confirm`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          started_at: parsed.toISOString(),
+          ...(hallConfirmHallId.trim() ? { hall_id: hallConfirmHallId.trim() } : {}),
+          ...(hallConfirmDeviceId.trim() ? { device_id: hallConfirmDeviceId.trim() } : {}),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setHallConfirmError(data?.error || `Ошибка сервера: HTTP ${res.status}`);
+        return;
+      }
+      if (data?.call && onCallUpdated) {
+        onCallUpdated(data.call as CallRecord);
+      }
+    } catch (err: any) {
+      setHallConfirmError(err?.message || 'Ошибка подтверждения времени начала записи');
+    } finally {
+      setIsConfirmingHall(false);
+    }
+  };
 
   const handleBannerRetry = async () => {
     if (retryingFromBanner) return;
@@ -1310,6 +1416,134 @@ export function CallDetails({
     );
   }
 
+  if (call.requires_confirmation) {
+    return (
+      <div className="bg-white border border-slate-100 rounded-2xl shadow-xs overflow-hidden flex flex-col h-full text-left" id="call-details-panel">
+        <div className="p-5 border-b border-slate-100 bg-slate-50/50 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <div className="flex flex-wrap items-center gap-2 mb-1 text-xs">
+              <span className="font-mono font-medium text-slate-400 uppercase tracking-wide">{call.call_id}</span>
+              <span className="text-slate-300">·</span>
+              <span className="font-semibold text-teal-800">
+                Зал · {call.hall_source === 'petlichka' ? 'Петличка' : 'Диктофон'}
+              </span>
+              <span className="text-slate-300">·</span>
+              <span className="font-semibold text-amber-800">Требует подтверждения</span>
+            </div>
+            <h1 className="text-lg font-bold text-slate-800">
+              {call.original_filename || call.client_name || 'Зальная запись'}
+            </h1>
+          </div>
+          {onDeleteCall && (userRole === 'admin' || userRole === 'manager') && (
+            <button
+              type="button"
+              onClick={() => {
+                if (window.confirm(`Вы уверены, что хотите удалить запись ${call.call_id} из базы данных?`)) {
+                  onDeleteCall(call.call_id);
+                }
+              }}
+              className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 flex items-center gap-1.5 transition-all cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+              <span>Удалить</span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-6 max-w-xl mx-auto w-full space-y-5">
+          <div className="space-y-1">
+            <h2 className="text-base font-bold text-slate-900">Укажите время начала записи</h2>
+            <p className="text-xs text-slate-500">
+              Не удалось автоматически распознать дату и время из имени файла (формат <span className="font-mono">REC_YYYYMMDD_HHMMSS</span>). Введите <span className="font-mono">started_at</span> вручную, чтобы запустить транскрибацию и оценку качества.
+            </p>
+          </div>
+
+          <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs border-y border-slate-100 py-3">
+            <div>
+              <dt className="text-[11px] text-slate-400">Длительность</dt>
+              <dd className="font-semibold text-slate-800 tabular-nums mt-0.5">
+                {`${Math.floor((call.duration_seconds || 0) / 60)}:${String(Math.round((call.duration_seconds || 0) % 60)).padStart(2, '0')}`}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[11px] text-slate-400">Сегментов</dt>
+              <dd className="font-semibold text-slate-800 tabular-nums mt-0.5">{call.segment_count || 1}</dd>
+            </div>
+            <div>
+              <dt className="text-[11px] text-slate-400">Зал</dt>
+              <dd className="font-semibold text-slate-800 mt-0.5">{call.hall_id || '—'}</dd>
+            </div>
+            <div>
+              <dt className="text-[11px] text-slate-400">Устройство</dt>
+              <dd className="font-semibold text-slate-800 mt-0.5">{call.device_id || '—'}</dd>
+            </div>
+          </dl>
+
+          {!call.audio_deleted && call.audio_url && (
+            <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/70 space-y-2">
+              <div className="text-[11px] font-semibold text-slate-500 flex items-center gap-1.5">
+                <Volume2 className="w-4 h-4 text-emerald-600" />
+                <span>Прослушать запись</span>
+              </div>
+              <audio key={`${call.call_id}-${audioReloadKey}`} src={proxiedAudioSrc} controls className="w-full h-9 rounded-lg" preload="metadata" />
+            </div>
+          )}
+
+          <form onSubmit={handleConfirmHallStartedAt} className="space-y-3 border border-slate-200 rounded-xl p-4 bg-white" id="hall-details-confirm-form">
+            <div>
+              <label htmlFor="call-details-hall-started-at" className="block text-xs font-semibold text-slate-700 mb-1">
+                Дата и время начала (<span className="font-mono">started_at</span>)
+              </label>
+              <input
+                id="call-details-hall-started-at"
+                type="datetime-local"
+                required
+                value={hallConfirmStartedAt}
+                onChange={(e) => setHallConfirmStartedAt(e.target.value)}
+                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">Зал (<span className="font-mono">hall_id</span>)</label>
+                <input
+                  type="text"
+                  value={hallConfirmHallId}
+                  onChange={(e) => setHallConfirmHallId(e.target.value)}
+                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">Устройство (<span className="font-mono">device_id</span>)</label>
+                <input
+                  type="text"
+                  value={hallConfirmDeviceId}
+                  onChange={(e) => setHallConfirmDeviceId(e.target.value)}
+                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                />
+              </div>
+            </div>
+
+            {hallConfirmError && (
+              <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
+                {hallConfirmError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={isConfirmingHall}
+              className="w-full px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold transition-colors"
+            >
+              {isConfirmingHall ? 'Подтверждение и запуск анализа...' : 'Подтвердить started_at и запустить анализ'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   const isUnsuccessful = call.status !== 'completed' && STATUS_DETAILS[call.status];
 
   if (isUnsuccessful) {
@@ -1539,8 +1773,39 @@ export function CallDetails({
           </div>
 
           <h1 className="text-lg font-bold text-slate-800">
-            {call.client_phone_masked || call.client_name || 'Клиент'} ↔ {resolveCallAdministratorName(call).name}
+            {call.source === 'hall'
+              ? `${call.original_filename || call.client_name || 'Зальная запись'} · ${call.hall_source === 'petlichka' ? 'Петличка' : 'Диктофон'}`
+              : `${call.client_phone_masked || call.client_name || 'Клиент'} ↔ ${resolveCallAdministratorName(call).name}`}
           </h1>
+          {call.source === 'hall' && (
+            <div className="mt-1 text-[11px] text-slate-500 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 tabular-nums">
+              <span className="font-semibold text-teal-800">Источник: Зал ({call.hall_source === 'petlichka' ? 'петличка' : 'диктофон'})</span>
+              {call.hall_id && (
+                <>
+                  <span className="text-slate-300">·</span>
+                  <span>Зал: {call.hall_id}</span>
+                </>
+              )}
+              {call.device_id && (
+                <>
+                  <span className="text-slate-300">·</span>
+                  <span>Устройство: {call.device_id}</span>
+                </>
+              )}
+              {call.segment_count && (
+                <>
+                  <span className="text-slate-300">·</span>
+                  <span>Сегментов: {call.segment_count}</span>
+                </>
+              )}
+              {call.audio_sha256 && (
+                <>
+                  <span className="text-slate-300">·</span>
+                  <span className="font-mono">SHA-256: {call.audio_sha256.slice(0, 12)}…</span>
+                </>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Toolbar */}
@@ -3318,17 +3583,31 @@ export function CallDetails({
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
                 <Volume2 className="w-4 h-4 text-indigo-500" /> Аудиозапись звонка (152-ФЗ)
               </h3>
-              {!call.audio_deleted && call.audio_url && (
-                <a
-                  href={`${proxiedAudioSrc}${proxiedAudioSrc.includes('?') ? '&' : '?'}download=1`}
-                  download={`call-${call.call_id}.mp3`}
-                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200/80 rounded-md transition-colors"
-                  title="Скачать аудиозапись"
-                >
-                  <Download className="w-3 h-3" />
-                  Скачать
-                </a>
-              )}
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {!call.audio_deleted && call.audio_url && (
+                  <a
+                    href={`${proxiedAudioSrc}${proxiedAudioSrc.includes('?') ? '&' : '?'}download=1`}
+                    download={`call-${call.call_id}.mp3`}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200/80 rounded-md transition-colors"
+                    title="Скачать аудиозапись"
+                  >
+                    <Download className="w-3 h-3" />
+                    Скачать
+                  </a>
+                )}
+                {canDecryptS3Original && (
+                  <button
+                    type="button"
+                    onClick={handleDownloadDecryptedOriginalS3}
+                    disabled={downloadingOriginalS3}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200/80 rounded-md transition-colors disabled:opacity-60"
+                    title="Расшифровать AES-256-GCM оригинал из S3 (.enc) — только админ/управляющий"
+                  >
+                    <Lock className="w-3 h-3" />
+                    {downloadingOriginalS3 ? 'Расшифровка…' : 'Оригинал S3 (.enc)'}
+                  </button>
+                )}
+              </div>
             </div>
 
             {call.audio_deleted ? (

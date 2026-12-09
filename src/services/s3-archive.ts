@@ -403,6 +403,199 @@ export interface PendingAsrAudioMeta {
   isWav: boolean;
   mimeType: string;
   sizeBytes: number;
+  encrypted?: boolean;
+}
+
+export interface EncryptedAudioArchiveEnvelope {
+  v: 1;
+  compliance: '152-FZ';
+  algorithm: 'aes-256-gcm';
+  mimeType: string;
+  originalFilename?: string;
+  sha256?: string;
+  iv: string;
+  tag: string;
+  encrypted: string;
+}
+
+/**
+ * Шифрует бинарный аудиобуфер алгоритмом AES-256-GCM с переиспользованием encrypt() из crypto-store.ts (152-ФЗ).
+ */
+export function encryptAudioBufferPayload(
+  buffer: Buffer,
+  meta?: { mimeType?: string; originalFilename?: string; sha256?: string }
+): string {
+  const enc = encrypt(buffer.toString('base64'));
+  const envelope: EncryptedAudioArchiveEnvelope = {
+    v: 1,
+    compliance: '152-FZ',
+    algorithm: 'aes-256-gcm',
+    mimeType: meta?.mimeType || 'audio/mpeg',
+    ...(meta?.originalFilename ? { originalFilename: meta.originalFilename } : {}),
+    ...(meta?.sha256 ? { sha256: meta.sha256 } : {}),
+    iv: enc.iv,
+    tag: enc.tag,
+    encrypted: enc.encrypted,
+  };
+  return JSON.stringify(envelope);
+}
+
+/**
+ * Расшифровывает AES-256-GCM архив аудиозаписи обратно в Buffer;
+ * поддерживает обратную совместимость со старыми незашифрованными файлами при миграции.
+ */
+export function decryptAudioBufferPayload(
+  rawBody: Buffer,
+  fallbackMimeType?: string
+): { buffer: Buffer; mimeType: string; originalFilename?: string; wasEncrypted: boolean } {
+  const trimmed = rawBody.toString('utf8').trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed.encrypted === 'string' && typeof parsed.iv === 'string' && typeof parsed.tag === 'string') {
+        const base64Audio = decrypt({
+          encrypted: parsed.encrypted,
+          iv: parsed.iv,
+          tag: parsed.tag,
+        });
+        return {
+          buffer: Buffer.from(base64Audio, 'base64'),
+          mimeType: typeof parsed.mimeType === 'string' && parsed.mimeType ? parsed.mimeType : (fallbackMimeType || 'audio/mpeg'),
+          originalFilename: typeof parsed.originalFilename === 'string' ? parsed.originalFilename : undefined,
+          wasEncrypted: true,
+        };
+      }
+    } catch (err: any) {
+      // Если JSON оказался не валидным или не прошёл AuthTag — пробрасываем ошибку расшифровки, не отдаём сырой шифротекст
+      if (trimmed.includes('"encrypted"') && trimmed.includes('"aes-256-gcm"')) {
+        throw new Error(`Ошибка расшифровки аудиооригинала AES-256-GCM: ${err?.message || err}`);
+      }
+    }
+  }
+  return {
+    buffer: rawBody,
+    mimeType: fallbackMimeType || 'audio/mpeg',
+    wasEncrypted: false,
+  };
+}
+
+/**
+ * Гарантирует расширение `.enc` для ключа зашифрованного аудиообъекта в S3.
+ */
+export function ensureEncryptedS3Key(s3Key: string): string {
+  const clean = s3Key.replace(/^\/+/, '');
+  return clean.endsWith('.enc') ? clean : `${clean}.enc`;
+}
+
+/**
+ * Формирует уникальный S3-ключ для телефонного аудиооригинала (коллизии исключены уникальным call_id).
+ */
+export function buildPhoneArchiveS3Key(params: {
+  keyPrefix: string;
+  timestamp?: string;
+  callId: string;
+  ext?: string;
+}): string {
+  const cleanPrefix = (params.keyPrefix || 'lik28/data/').replace(/^\/+/, '').replace(/\/+$/, '');
+  const dt = params.timestamp ? new Date(params.timestamp) : new Date();
+  const safeDate = isNaN(dt.getTime()) ? new Date() : dt;
+  const yyyy = safeDate.getUTCFullYear();
+  const mm = String(safeDate.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(safeDate.getUTCDate()).padStart(2, '0');
+  const safeCallId = String(params.callId || 'call').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const safeExt = (params.ext || 'mp3').replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'mp3';
+  return `${cleanPrefix}/phone-archive/${yyyy}/${mm}/${dd}/${safeCallId}_original.${safeExt}.enc`;
+}
+
+/**
+ * Загружает аудиооригинал в Timeweb S3 в клиентском шифровании AES-256-GCM (.enc, 152-ФЗ).
+ */
+export async function uploadEncryptedAudioOriginalToS3(params: {
+  s3Key: string;
+  buffer: Buffer;
+  mimeType: string;
+  originalFilename?: string;
+  sha256?: string;
+  metadata?: Record<string, string>;
+}): Promise<{ s3Key: string; encryptedSizeBytes: number }> {
+  const clientInfo = getArchiveS3Client();
+  if (!clientInfo) {
+    throw new Error('Timeweb S3 не настроен на сервере.');
+  }
+
+  const finalKey = ensureEncryptedS3Key(params.s3Key);
+  const encryptedBody = encryptAudioBufferPayload(params.buffer, {
+    mimeType: params.mimeType,
+    originalFilename: params.originalFilename,
+    sha256: params.sha256,
+  });
+
+  await clientInfo.s3.send(
+    new PutObjectCommand({
+      Bucket: clientInfo.bucket,
+      Key: finalKey,
+      Body: encryptedBody,
+      ContentType: 'application/octet-stream',
+      Metadata: {
+        ...(params.metadata || {}),
+        'x-encryption': 'aes-256-gcm',
+        'x-compliance': '152-FZ',
+      },
+    })
+  );
+
+  return {
+    s3Key: finalKey,
+    encryptedSizeBytes: Buffer.byteLength(encryptedBody, 'utf8'),
+  };
+}
+
+/**
+ * Скачивает и расшифровывает аудиооригинал (.enc, AES-256-GCM) из Timeweb S3.
+ */
+export async function downloadEncryptedAudioOriginalFromS3(
+  s3Key: string,
+  fallbackMimeType?: string
+): Promise<{ buffer: Buffer; mimeType: string; originalFilename?: string; wasEncrypted: boolean }> {
+  const clientInfo = getArchiveS3Client();
+  if (!clientInfo) {
+    throw new Error('Timeweb S3 не настроен на сервере.');
+  }
+
+  const res = await clientInfo.s3.send(
+    new GetObjectCommand({
+      Bucket: clientInfo.bucket,
+      Key: s3Key,
+    })
+  );
+  if (!res.Body) {
+    throw new Error('Объект аудиоархива в S3 пуст.');
+  }
+
+  const bytes = await res.Body.transformToByteArray();
+  return decryptAudioBufferPayload(Buffer.from(bytes), fallbackMimeType);
+}
+
+/**
+ * Удаляет объект из Timeweb S3 по ключу (используется при регламентной очистке TTL_AUDIO_DAYS).
+ */
+export async function deleteS3ObjectByKey(s3Key: string): Promise<boolean> {
+  if (!s3Key) return false;
+  const clientInfo = getArchiveS3Client();
+  if (!clientInfo) return false;
+
+  try {
+    await clientInfo.s3.send(
+      new DeleteObjectCommand({
+        Bucket: clientInfo.bucket,
+        Key: s3Key,
+      })
+    );
+    return true;
+  } catch (err: any) {
+    console.warn(`[S3 Delete Error] Не удалось удалить объект ${s3Key}:`, err?.message || err);
+    return false;
+  }
 }
 
 function getPendingAsrLocalDir(): string {
@@ -426,9 +619,9 @@ function inferExtForPendingAudio(isWav: boolean, mimeType?: string): { ext: stri
 }
 
 /**
- * Сохраняет аудио (или уже подготовленный WAV 16кГц моно) в S3 для отложенной
- * автоматической повторной расшифровки без потери звонка и без повторной конвертации.
- * Если S3 не настроен или недоступен, сохраняет локально в `/app/data/pending-asr/`.
+ * Сохраняет аудио (или уже подготовленный WAV 16кГц моно) в S3 в зашифрованном виде AES-256-GCM (.enc)
+ * для отложенной автоматической повторной расшифровки без потери звонка.
+ * Если S3 не настроен или недоступен, сохраняет зашифрованно локально в `/app/data/pending-asr/`.
  */
 export async function savePendingTranscriptionAudio(
   callId: string,
@@ -438,20 +631,26 @@ export async function savePendingTranscriptionAudio(
   const safeId = sanitizePendingAsrId(callId);
   const { ext, mime } = inferExtForPendingAudio(options.isWav, options.mimeType);
   const clientInfo = getArchiveS3Client();
+  const encryptedBody = encryptAudioBufferPayload(audioBuffer, {
+    mimeType: mime,
+    originalFilename: `${safeId}.${ext}`,
+  });
 
   let s3Key: string | undefined;
   if (clientInfo) {
-    const key = `${clientInfo.keyPrefix}pending-asr/${safeId}.${ext}`;
+    const key = `${clientInfo.keyPrefix}pending-asr/${safeId}.${ext}.enc`;
     try {
       await clientInfo.s3.send(
         new PutObjectCommand({
           Bucket: clientInfo.bucket,
           Key: key,
-          Body: audioBuffer,
-          ContentType: mime,
+          Body: encryptedBody,
+          ContentType: 'application/octet-stream',
           Metadata: {
             call_id: safeId,
             wav_ready: options.isWav ? '1' : '0',
+            'x-encryption': 'aes-256-gcm',
+            'x-compliance': '152-FZ',
           },
         })
       );
@@ -470,8 +669,8 @@ export async function savePendingTranscriptionAudio(
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
       }
-      localPath = path.join(dir, `${safeId}.${ext}`);
-      fs.writeFileSync(localPath, audioBuffer);
+      localPath = path.join(dir, `${safeId}.${ext}.enc`);
+      fs.writeFileSync(localPath, encryptedBody, 'utf8');
     } catch (fsErr: any) {
       console.warn(`[Pending ASR Local] Не удалось записать локальный файл для ${callId}: ${fsErr?.message || fsErr}`);
     }
@@ -484,11 +683,12 @@ export async function savePendingTranscriptionAudio(
     isWav: options.isWav,
     mimeType: mime,
     sizeBytes: audioBuffer.length,
+    encrypted: true,
   };
 }
 
 /**
- * Загружает ранее сохранённый аудиофайл/WAV для отложенного повтора расшифровки.
+ * Загружает и расшифровывает ранее сохранённый аудиофайл/WAV (.enc или устаревший сырой буфер) для отложенного повтора расшифровки.
  */
 export async function loadPendingTranscriptionAudio(meta: {
   s3Key?: string;
@@ -506,7 +706,7 @@ export async function loadPendingTranscriptionAudio(meta: {
         );
         if (res.Body) {
           const bytes = await res.Body.transformToByteArray();
-          return Buffer.from(bytes);
+          return decryptAudioBufferPayload(Buffer.from(bytes)).buffer;
         }
       } catch (err: any) {
         console.warn(`[S3 Pending ASR] Ошибка чтения ${meta.s3Key} из S3: ${err?.message || err}`);
@@ -516,7 +716,8 @@ export async function loadPendingTranscriptionAudio(meta: {
 
   if (meta.localPath && fs.existsSync(meta.localPath)) {
     try {
-      return fs.readFileSync(meta.localPath);
+      const raw = fs.readFileSync(meta.localPath);
+      return decryptAudioBufferPayload(raw).buffer;
     } catch (err: any) {
       console.warn(`[Pending ASR Local] Ошибка чтения ${meta.localPath}: ${err?.message || err}`);
     }
@@ -526,26 +727,14 @@ export async function loadPendingTranscriptionAudio(meta: {
 }
 
 /**
- * Удаляет временный файл отложенной расшифровки из S3 / локального диска после успешного распознавания.
+ * Удаляет временный файл отложенной расшифровки из S3 / локального диска после успешного распознавания или TTL.
  */
 export async function deletePendingTranscriptionAudio(meta: {
   s3Key?: string;
   localPath?: string;
 }): Promise<void> {
   if (meta.s3Key) {
-    const clientInfo = getArchiveS3Client();
-    if (clientInfo) {
-      try {
-        await clientInfo.s3.send(
-          new DeleteObjectCommand({
-            Bucket: clientInfo.bucket,
-            Key: meta.s3Key,
-          })
-        );
-      } catch {
-        // ignore cleanup failure
-      }
-    }
+    await deleteS3ObjectByKey(meta.s3Key);
   }
 
   if (meta.localPath && fs.existsSync(meta.localPath)) {

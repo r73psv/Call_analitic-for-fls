@@ -23,6 +23,12 @@ import { testTbankVoiceKitConnection, isTbankVoiceKitConfigured } from '../servi
 import { testGigaAmConnection, getGigaAmConfig, isGigaAmConfigured, normalizeGigaamVariant, normalizeGigaAmEndpointUrl } from '../services/gigaam-asr.js';
 import { resolveActiveSttProvider, normalizeSttProvider } from '../services/transcriptionService.js';
 import { persistServerEnvVars, getServerEnvStatus, getEnvValue } from '../services/serverEnv.js';
+import {
+  buildTimewebHallInboxIamPolicy,
+  generateHallRecorderKeyPair,
+  getHallInboxPrefix,
+  normalizeHallSource,
+} from '../services/hallAudioIngestion.js';
 import { clearYclientsCache, fetchYclientsMasters, testYclientsReadOnlyConnection, getYclientsMastersSyncStatus } from '../services/yclients.js';
 import { normalizeDailyReportTime, resolveReportTimeZone, getLocalDateParts } from '../services/vkDailyReport.js';
 import { resolveSalonName } from '../services/salonBranding.js';
@@ -122,6 +128,9 @@ adminRouter.get('/credentials', async (req: Request, res: Response) => {
       }),
       s3Region: getEnvValue('S3_REGION') || creds.s3Region || 'ru-1',
       s3Configured: !!effectiveS3AccessKey,
+      hallS3UploadKeyId: getEnvValue('HALL_S3_UPLOAD_KEY_ID') || creds.hallS3UploadKeyId || '',
+      hallInboxPrefix: getHallInboxPrefix(getEnvValue('HALL_INBOX_PREFIX') || creds.hallInboxPrefix),
+      hallRecorderKeyConfigured: Boolean(store.config.hallRecorderAuth?.enabled),
 
       // Мегафон ВАТС
       megafonApiVersion: getEnvValue('MEGAFON_API_VERSION') || creds.megafonApiVersion || store.config.megafon.apiVersion || 'json_rpc',
@@ -434,6 +443,21 @@ adminRouter.post('/credentials', async (req: Request, res: Response) => {
     if (body.s3Region !== undefined) {
       creds.s3Region = String(body.s3Region).trim();
       envUpdates.S3_REGION = creds.s3Region;
+    }
+    if (body.hallS3UploadKeyId !== undefined) {
+      creds.hallS3UploadKeyId = String(body.hallS3UploadKeyId).trim();
+      envUpdates.HALL_S3_UPLOAD_KEY_ID = creds.hallS3UploadKeyId;
+    }
+    if (body.hallS3UploadSecretKey !== undefined) {
+      const secretVal = String(body.hallS3UploadSecretKey).trim();
+      if (secretVal) {
+        creds.hallS3UploadSecretKey = secretVal;
+        envUpdates.HALL_S3_UPLOAD_SECRET_KEY = secretVal;
+      }
+    }
+    if (body.hallInboxPrefix !== undefined) {
+      creds.hallInboxPrefix = getHallInboxPrefix(String(body.hallInboxPrefix));
+      envUpdates.HALL_INBOX_PREFIX = creds.hallInboxPrefix;
     }
 
     // 4. Мегафон ВАТС
@@ -1421,5 +1445,235 @@ adminRouter.post('/audit-log/clear', async (req: Request, res: Response) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+/**
+ * GET /api/admin/hall-recorder-key
+ * Получение метаданных отдельного write-only ключа рекордера (152-ФЗ, без раскрытия хэша/секрета)
+ * и готовой Timeweb IAM-политики с правами только на s3:PutObject в hall-inbox/.
+ */
+adminRouter.get('/hall-recorder-key', async (_req: Request, res: Response) => {
+  try {
+    const store = await readStore();
+    const creds = store.config.credentials || {};
+    const auth = store.config.hallRecorderAuth;
+    const inboxPrefix = getHallInboxPrefix(
+      getEnvValue('HALL_INBOX_PREFIX') || creds.hallInboxPrefix || auth?.prefix
+    );
+    const bucketName = (getEnvValue('S3_BUCKET_NAME') || creds.s3BucketName || '').trim();
+    const s3Endpoint = (getEnvValue('S3_ENDPOINT') || creds.s3Endpoint || 'https://s3.timeweb.cloud').trim();
+
+    return res.json({
+      configured: Boolean(auth?.enabled && auth?.keyId),
+      keyInfo: auth
+        ? {
+            keyId: auth.keyId,
+            prefix: auth.prefix,
+            permissions: auth.permissions,
+            enabled: auth.enabled,
+            hallId: auth.hallId || '',
+            deviceId: auth.deviceId || '',
+            defaultHallSource: auth.defaultHallSource || 'dictaphone',
+            createdAt: auth.createdAt,
+            lastUsedAt: auth.lastUsedAt || null,
+            uploadCount: auth.uploadCount || 0,
+          }
+        : null,
+      s3UploadConfig: {
+        bucketName,
+        endpoint: s3Endpoint,
+        inboxPrefix,
+        hallS3UploadKeyId: (getEnvValue('HALL_S3_UPLOAD_KEY_ID') || creds.hallS3UploadKeyId || '').trim(),
+        hasSecretKey: Boolean((getEnvValue('HALL_S3_UPLOAD_SECRET_KEY') || creds.hallS3UploadSecretKey || '').trim()),
+      },
+      iamPolicyJson: buildTimewebHallInboxIamPolicy(bucketName, inboxPrefix),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /api/admin/hall-recorder-key/issue
+ * Генерация / ротация отдельного write-only ключа телефона-рекордера (152-ФЗ).
+ * Открытый секрет возвращается ровно один раз при выпуске.
+ */
+adminRouter.post('/hall-recorder-key/issue', async (req: Request, res: Response) => {
+  try {
+    const store = await readStore();
+    const currentUser = getCurrentUser(req);
+    const inboxPrefix = getHallInboxPrefix(
+      typeof req.body?.prefix === 'string' && req.body.prefix.trim()
+        ? req.body.prefix
+        : getEnvValue('HALL_INBOX_PREFIX') || store.config.credentials?.hallInboxPrefix
+    );
+    const hallId = typeof req.body?.hallId === 'string' ? req.body.hallId.trim() : undefined;
+    const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId.trim() : undefined;
+    const defaultHallSource =
+      typeof req.body?.defaultHallSource === 'string'
+        ? normalizeHallSource(req.body.defaultHallSource)
+        : 'dictaphone';
+
+    const { config, plainKeyId, plainSecretKey } = generateHallRecorderKeyPair({
+      hallId,
+      deviceId,
+      defaultHallSource,
+      inboxPrefix,
+    });
+
+    store.config.hallRecorderAuth = config;
+    if (!Array.isArray(store.logs)) store.logs = [];
+    store.logs.unshift({
+      id: `log-hall-key-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      type: 'success',
+      module: 'hall',
+      message: `[152-ФЗ] Выдан новый write-only ключ рекордера (keyId=${plainKeyId}, prefix=${config.prefix}, s3:PutObject).`,
+      details: `Выдал: ${currentUser?.username || 'admin'}, hallId=${hallId || '—'}, deviceId=${deviceId || '—'}`,
+    });
+    if (store.logs.length > 500) store.logs = store.logs.slice(0, 500);
+
+    await writeStore(store);
+
+    await logAccess(
+      currentUser?.username || 'Главный Администратор',
+      'write',
+      'Выдача write-only ключа рекордера зала (152-ФЗ)',
+      req.ip || '127.0.0.1',
+      {
+        category: 'settings',
+        role: currentUser?.role || 'admin',
+        userId: currentUser?.id,
+        details: `keyId=${plainKeyId}, prefix=${config.prefix}`,
+      }
+    );
+
+    return res.json({
+      success: true,
+      plainKeyId,
+      plainSecretKey,
+      prefix: config.prefix,
+      permissions: config.permissions,
+      endpointPath: '/api/hall/recorder/upload',
+      keyInfo: {
+        keyId: config.keyId,
+        prefix: config.prefix,
+        permissions: config.permissions,
+        enabled: config.enabled,
+        hallId: config.hallId || '',
+        deviceId: config.deviceId || '',
+        defaultHallSource: config.defaultHallSource || 'dictaphone',
+        createdAt: config.createdAt,
+        lastUsedAt: null,
+        uploadCount: 0,
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /api/admin/hall-recorder-key/save-s3
+ * Сохранение S3 Access Key ID с минимальными правами только на запись в hall-inbox/.
+ */
+adminRouter.post('/hall-recorder-key/save-s3', async (req: Request, res: Response) => {
+  try {
+    const store = await readStore();
+    const currentUser = getCurrentUser(req);
+    if (!store.config.credentials) store.config.credentials = {};
+    const creds = store.config.credentials;
+    const envUpdates: Record<string, string> = {};
+
+    if (typeof req.body?.hallS3UploadKeyId === 'string') {
+      creds.hallS3UploadKeyId = req.body.hallS3UploadKeyId.trim();
+      envUpdates.HALL_S3_UPLOAD_KEY_ID = creds.hallS3UploadKeyId;
+    }
+    if (typeof req.body?.hallS3UploadSecretKey === 'string' && req.body.hallS3UploadSecretKey.trim()) {
+      creds.hallS3UploadSecretKey = req.body.hallS3UploadSecretKey.trim();
+      envUpdates.HALL_S3_UPLOAD_SECRET_KEY = creds.hallS3UploadSecretKey;
+    }
+    if (typeof req.body?.hallInboxPrefix === 'string' && req.body.hallInboxPrefix.trim()) {
+      creds.hallInboxPrefix = getHallInboxPrefix(req.body.hallInboxPrefix);
+      envUpdates.HALL_INBOX_PREFIX = creds.hallInboxPrefix;
+    }
+
+    if (!Array.isArray(store.logs)) store.logs = [];
+    store.logs.unshift({
+      id: `log-hall-s3-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      type: 'info',
+      module: 'hall',
+      message: `[152-ФЗ] Обновлены параметры ограниченного S3-ключа рекордера для префикса ${creds.hallInboxPrefix || getHallInboxPrefix()}.`,
+      details: `keyId=${creds.hallS3UploadKeyId || '—'}`,
+    });
+    if (store.logs.length > 500) store.logs = store.logs.slice(0, 500);
+
+    await writeStore(store);
+    if (Object.keys(envUpdates).length > 0) {
+      persistServerEnvVars(envUpdates);
+    }
+
+    await logAccess(
+      currentUser?.username || 'Главный Администратор',
+      'write',
+      'Обновление S3-ключа загрузки hall-inbox/ (152-ФЗ)',
+      req.ip || '127.0.0.1',
+      {
+        category: 'settings',
+        role: currentUser?.role || 'admin',
+        userId: currentUser?.id,
+        details: `inboxPrefix=${creds.hallInboxPrefix || getHallInboxPrefix()}`,
+      }
+    );
+
+    return res.json({ success: true });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * DELETE /api/admin/hall-recorder-key
+ * Немедленный отзыв write-only ключа рекордера.
+ */
+adminRouter.delete('/hall-recorder-key', async (req: Request, res: Response) => {
+  try {
+    const store = await readStore();
+    const currentUser = getCurrentUser(req);
+    const revokedKeyId = store.config.hallRecorderAuth?.keyId || 'none';
+    store.config.hallRecorderAuth = undefined;
+
+    if (!Array.isArray(store.logs)) store.logs = [];
+    store.logs.unshift({
+      id: `log-hall-revoke-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      type: 'warning',
+      module: 'hall',
+      message: `[152-ФЗ] Отозван write-only ключ рекордера (keyId=${revokedKeyId}).`,
+      details: `Отозвал: ${currentUser?.username || 'admin'}`,
+    });
+    if (store.logs.length > 500) store.logs = store.logs.slice(0, 500);
+
+    await writeStore(store);
+
+    await logAccess(
+      currentUser?.username || 'Главный Администратор',
+      'delete',
+      'Отзыв write-only ключа рекордера зала',
+      req.ip || '127.0.0.1',
+      {
+        category: 'settings',
+        role: currentUser?.role || 'admin',
+        userId: currentUser?.id,
+        details: `revokedKeyId=${revokedKeyId}`,
+      }
+    );
+
+    return res.json({ success: true, revokedKeyId });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
 
 

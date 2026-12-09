@@ -74,6 +74,14 @@ export const MANAGED_SERVER_ENV_KEYS = new Set<string>([
   'S3_SYNC_DEBOUNCE_MS',
   'S3_SYNC_BATCH_SIZE',
 
+  // Hall audio ingestion (152-FZ write-only recorder key & segmentation limits)
+  'HALL_SEGMENT_SECONDS',
+  'HALL_SEGMENT_OVERLAP',
+  'HALL_INBOX_PREFIX',
+  'HALL_MAX_SEGMENTS',
+  'HALL_S3_UPLOAD_KEY_ID',
+  'HALL_S3_UPLOAD_SECRET_KEY',
+
   // Megafon VATS
   'MEGAFON_API_VERSION',
   'MEGAFON_TOKEN',
@@ -779,6 +787,11 @@ export function hydrateStoreFromServerEnv(
   syncField(['S3_BUCKET_NAME'], () => creds.s3BucketName, (v) => { creds.s3BucketName = v; }, false);
   syncField(['S3_KEY_PREFIX'], () => creds.s3KeyPrefix, (v) => { creds.s3KeyPrefix = v; }, false);
   syncField(['S3_REGION'], () => creds.s3Region, (v) => { creds.s3Region = v; }, false);
+
+  // Hall Audio S3 Write-Only Credentials
+  syncField(['HALL_S3_UPLOAD_KEY_ID'], () => creds.hallS3UploadKeyId, (v) => { creds.hallS3UploadKeyId = v.trim(); });
+  syncField(['HALL_S3_UPLOAD_SECRET_KEY'], () => creds.hallS3UploadSecretKey, (v) => { creds.hallS3UploadSecretKey = v.trim(); });
+  syncField(['HALL_INBOX_PREFIX'], () => creds.hallInboxPrefix, (v) => { creds.hallInboxPrefix = v.trim(); }, false);
 
   // Megafon VATS
   syncField(

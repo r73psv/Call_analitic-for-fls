@@ -36,6 +36,26 @@ export type AsrCatalogVerdict =
   | 'model_missing_catalog_issue'
   | 'catalog_probe_failed';
 
+export type AudioSourceType = 'phone' | 'hall';
+
+export type HallAudioSource = 'dictaphone' | 'petlichka';
+
+export interface HallRecorderKeyConfig {
+  keyId: string;
+  secretHash: string;
+  secretSalt: string;
+  prefix: string;
+  permissions: ['s3:PutObject'];
+  enabled: boolean;
+  hallId?: string;
+  deviceId?: string;
+  defaultHallSource?: HallAudioSource;
+  createdAt: string;
+  rotatedAt?: string;
+  lastUsedAt?: string;
+  uploadCount?: number;
+}
+
 export type UserRole = 'admin' | 'manager' | 'operator' | 'viewer';
 
 export interface User {
@@ -104,6 +124,11 @@ export interface SystemCredentials {
   s3BucketName?: string;
   s3KeyPrefix?: string;
   s3Region?: string;
+
+  // Зал: отдельный write-only S3-ключ для загрузки рекордером только в hall-inbox/ (152-ФЗ)
+  hallS3UploadKeyId?: string;
+  hallS3UploadSecretKey?: string;
+  hallInboxPrefix?: string;
 
   storeEncryptionKey?: string;
   salonName?: string;
@@ -260,7 +285,24 @@ export interface CallRecord {
   transcription_status?: string;
   error_message?: string;
 
-  // Connection type details
+  // Connection type & audio source details
+  source?: AudioSourceType;
+  hall_source?: HallAudioSource;
+  hall_id?: string;
+  device_id?: string;
+  started_at?: string;
+  audio_sha256?: string;
+  original_filename?: string;
+  file_size_bytes?: number;
+  segment_count?: number;
+  requires_confirmation?: boolean;
+  started_at_parse_status?: 'parsed' | 'manual_required' | 'confirmed';
+  hall_inbox_s3_key?: string;
+  hall_archive_s3_key?: string;
+  phone_archive_s3_key?: string;
+  audio_archive_encrypted?: boolean;
+  audio_archive_deleted_at?: string;
+  hall_ingestion_channel?: 'manual_batch' | 's3_inbox' | 'recorder_api';
   type?: 'incoming' | 'outgoing';
   is_answered?: boolean;
   is_demo?: boolean;
@@ -520,13 +562,14 @@ export interface SystemConfig {
     accessLogDays: number;
   };
   autoCleanup?: AutoCleanupSettings;
+  hallRecorderAuth?: HallRecorderKeyConfig;
 }
 
 export interface LogEntry {
   id: string;
   timestamp: string;
   type: 'info' | 'success' | 'error' | 'warning';
-  module: 'speechkit' | 'gigachat' | 'consent' | 'cleanup' | 'megafon' | 'vk' | 'yclients' | 'system' | 'security' | string;
+  module: 'speechkit' | 'gigachat' | 'consent' | 'cleanup' | 'megafon' | 'vk' | 'yclients' | 'hall' | 'system' | 'security' | string;
   message: string;
   details?: string;
 }

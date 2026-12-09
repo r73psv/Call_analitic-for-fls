@@ -1980,7 +1980,14 @@ export function CallList({
                       )}
                     </div>
                     <h3 className="text-sm font-semibold text-slate-800 leading-tight flex items-center gap-1.5">
-                      {call.type === 'outgoing' ? (
+                      {call.source === 'hall' ? (
+                        <span
+                          className="text-[10px] font-semibold text-teal-800 shrink-0"
+                          title={`Зальная запись: ${call.hall_source === 'petlichka' ? 'петличка' : 'диктофон'}`}
+                        >
+                          {`Зал · ${call.hall_source === 'petlichka' ? 'Петличка' : 'Диктофон'}`}
+                        </span>
+                      ) : call.type === 'outgoing' ? (
                         <span className="text-[9px] font-bold text-blue-600 bg-blue-50 px-1 py-0.5 rounded border border-blue-200/50 uppercase shrink-0 inline-flex items-center gap-0.5" title="Исходящий звонок">
                           <PhoneOutgoing className="w-2.5 h-2.5" /> Исх
                         </span>
@@ -2034,6 +2041,17 @@ export function CallList({
                       return (
                         <span className="text-[11px] px-2 py-0.5 rounded-full font-medium bg-red-100 text-red-700 flex items-center gap-1 shrink-0">
                           <XCircle className="w-2.5 h-2.5" /> Сбой
+                        </span>
+                      );
+                    }
+                    if (call.requires_confirmation) {
+                      return (
+                        <span
+                          className="text-[11px] font-semibold text-amber-800 shrink-0"
+                          id={`status-badge-hall-confirm-${call.call_id}`}
+                          title="Дата/время начала записи не распознано из имени файла"
+                        >
+                          Требует подтверждения
                         </span>
                       );
                     }

@@ -1,0 +1,496 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import crypto from 'crypto';
+import path from 'path';
+import { CallRecord, HallAudioSource, HallRecorderKeyConfig } from '../types.js';
+import { detectAudioFormat, getAudioDuration } from './speechkit.js';
+
+export const HALL_MAX_FILE_SIZE_BYTES = 200 * 1024 * 1024; // 200 МБ
+export const HALL_DEFAULT_MAX_SEGMENTS = 40;
+export const HALL_DEFAULT_SEGMENT_SECONDS = 1200; // 20 минут
+export const HALL_DEFAULT_SEGMENT_OVERLAP = 30; // 30 секунд
+export const HALL_SEGMENTATION_THRESHOLD_SECONDS = 1800; // 30 минут
+export const HALL_MAX_DURATION_SECONDS = 13 * 3600; // 13 часов (46800 сек)
+export const HALL_DEFAULT_INBOX_PREFIX = 'hall-inbox/';
+export const HALL_INBOX_POLL_INTERVAL_MS = 5 * 60 * 1000; // 5 минут
+
+export const HALL_LONG_RECORDING_ERROR =
+  'Запись длиннее 13 часов — вероятно, диктофон забыли выключить';
+
+export const HALL_CONFIRMATION_STATUS_LABEL = 'Требует подтверждения';
+
+export type HallAudioFileFormat = 'wav' | 'mp3';
+
+export interface ParsedFilenameStartedAt {
+  parsed: boolean;
+  startedAt?: string;
+  matchedPattern?: string;
+}
+
+export interface HallValidationResult {
+  valid: boolean;
+  sha256: string;
+  format?: HallAudioFileFormat;
+  fileSizeBytes: number;
+  durationSeconds: number;
+  segmentCount: number;
+  errorCode?:
+    | 'empty_file'
+    | 'size_exceeded'
+    | 'invalid_format'
+    | 'duplicate_sha256'
+    | 'duration_exceeded_13h'
+    | 'segments_exceeded';
+  errorMessage?: string;
+  duplicateCallId?: string;
+  triggerVkAlert?: boolean;
+}
+
+export function getHallRuntimeLimits() {
+  const segmentSecRaw = parseInt(process.env.HALL_SEGMENT_SECONDS || '', 10);
+  const overlapSecRaw = parseInt(process.env.HALL_SEGMENT_OVERLAP || '', 10);
+  const maxSegRaw = parseInt(process.env.HALL_MAX_SEGMENTS || '', 10);
+
+  const segmentSeconds =
+    Number.isFinite(segmentSecRaw) && segmentSecRaw >= 60 ? segmentSecRaw : HALL_DEFAULT_SEGMENT_SECONDS;
+  const overlapSeconds =
+    Number.isFinite(overlapSecRaw) && overlapSecRaw >= 0 && overlapSecRaw < segmentSeconds
+      ? overlapSecRaw
+      : HALL_DEFAULT_SEGMENT_OVERLAP;
+  const maxSegments =
+    Number.isFinite(maxSegRaw) && maxSegRaw >= 1 ? maxSegRaw : HALL_DEFAULT_MAX_SEGMENTS;
+
+  return {
+    maxFileSizeBytes: HALL_MAX_FILE_SIZE_BYTES,
+    maxSegments,
+    segmentSeconds,
+    overlapSeconds,
+    maxDurationSeconds: HALL_MAX_DURATION_SECONDS,
+    inboxPrefix: getHallInboxPrefix(),
+  };
+}
+
+export function getHallInboxPrefix(override?: string): string {
+  const raw = (override || process.env.HALL_INBOX_PREFIX || HALL_DEFAULT_INBOX_PREFIX).trim();
+  const clean = raw.replace(/^\/+/, '') || HALL_DEFAULT_INBOX_PREFIX;
+  return clean.endsWith('/') ? clean : `${clean}/`;
+}
+
+export function normalizeHallSource(raw?: string | null): HallAudioSource {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'petlichka' || val === 'lapel' || val === 'петличка') {
+    return 'petlichka';
+  }
+  return 'dictaphone';
+}
+
+export function getHallSourceLabel(source?: HallAudioSource | string): string {
+  return source === 'petlichka' ? 'Петличка' : 'Диктофон';
+}
+
+/**
+ * Вычисляет криптографический SHA-256 хэш аудиофайла для дедупликации.
+ */
+export function computeAudioSha256(buffer: Buffer): string {
+  return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+
+/**
+ * Поиск ранее загруженной записи по SHA-256 хэшу аудиофайла.
+ */
+export function findDuplicateHallRecord(calls: CallRecord[], sha256: string): CallRecord | null {
+  if (!sha256 || !Array.isArray(calls)) return null;
+  const cleanHash = sha256.trim().toLowerCase();
+  return (
+    calls.find((c) => typeof c.audio_sha256 === 'string' && c.audio_sha256.trim().toLowerCase() === cleanHash) ||
+    null
+  );
+}
+
+/**
+ * Валидация формата аудиофайла: строго WAV или MP3 (по расширению/MIME + сигнатуре заголовка).
+ */
+export function detectHallAudioFormat(
+  filename: string,
+  mimeType: string | undefined,
+  buffer: Buffer
+): HallAudioFileFormat | null {
+  if (!buffer || buffer.length < 4) return null;
+
+  const ext = path.extname(filename || '').toLowerCase();
+  const mime = (mimeType || '').toLowerCase();
+
+  const isWavHeader =
+    buffer.length >= 12 &&
+    buffer[0] === 0x52 && // R
+    buffer[1] === 0x49 && // I
+    buffer[2] === 0x46 && // F
+    buffer[3] === 0x46 && // F
+    buffer[8] === 0x57 && // W
+    buffer[9] === 0x41 && // A
+    buffer[10] === 0x56 && // V
+    buffer[11] === 0x45; // E
+
+  const isId3Mp3 =
+    buffer.length >= 3 &&
+    buffer[0] === 0x49 && // I
+    buffer[1] === 0x44 && // D
+    buffer[2] === 0x33; // 3
+
+  const isMpegFrameSync =
+    buffer.length >= 2 &&
+    buffer[0] === 0xff &&
+    (buffer[1] & 0xe0) === 0xe0;
+
+  if (isWavHeader) {
+    return 'wav';
+  }
+  if (isId3Mp3 || isMpegFrameSync) {
+    // Предохранитель от RIFF/Ogg перепутанных расширений
+    if (ext === '.ogg' || ext === '.flac') return null;
+    return 'mp3';
+  }
+
+  // Дополнительный фолбэк через общий детектор (на случай нестандартных MP3 контейнеров)
+  const detected = detectAudioFormat(buffer);
+  if (detected === 'lpcm' && (ext === '.wav' || mime.includes('wav'))) return 'wav';
+  if (detected === 'mp3' && (ext === '.mp3' || mime.includes('mpeg') || mime.includes('mp3'))) return 'mp3';
+
+  return null;
+}
+
+/**
+ * Парсинг даты и времени начала записи `started_at` из имени файла.
+ * Поддерживает форматы:
+ * - REC_20261207_091530.wav
+ * - REC-2026-12-07_09-15-30.mp3
+ * - 20261207_091530.wav
+ * - hall1_20261207-091530.wav
+ */
+export function parseStartedAtFromFilename(
+  filename: string,
+  tzOffsetMinutes: number = 240 // Europe/Samara (UTC+4) по умолчанию
+): ParsedFilenameStartedAt {
+  const baseName = path.basename(filename || '').trim();
+  if (!baseName) return { parsed: false };
+
+  // Pattern 1: YYYYMMDD[_- ]HHMMSS
+  const compactMatch = baseName.match(/(?:^|[^0-9])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[_\-\sT]([01]\d|2[0-3])([0-5]\d)([0-5]\d)(?:[^0-9]|$)/);
+  // Pattern 2: YYYY-MM-DD[_- T]HH[-:]MM[-:]SS
+  const separatedMatch = baseName.match(/(?:^|[^0-9])(20\d{2})[-._](0[1-9]|1[0-2])[-._](0[1-9]|[12]\d|3[01])[_\-\sT]([01]\d|2[0-3])[-.:]([0-5]\d)[-.:]([0-5]\d)(?:[^0-9]|$)/);
+
+  const match = compactMatch || separatedMatch;
+  if (!match) {
+    return { parsed: false };
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+
+  // Проверка реального календарного числа (например 31 февраля не допускается)
+  const checkUtc = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    checkUtc.getUTCFullYear() !== year ||
+    checkUtc.getUTCMonth() !== month - 1 ||
+    checkUtc.getUTCDate() !== day
+  ) {
+    return { parsed: false };
+  }
+
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second) - tzOffsetMinutes * 60_000;
+  return {
+    parsed: true,
+    startedAt: new Date(utcMs).toISOString(),
+    matchedPattern: `${match[1]}-${match[2]}-${match[3]} ${match[4]}:${match[5]}:${match[6]}`,
+  };
+}
+
+/**
+ * Расчёт количества сегментов для зальной записи:
+ * - до 30 минут (1800 с) включительно — 1 сегмент;
+ * - длиннее 30 минут — сегменты длиной segmentSeconds (по умолчанию 1200 с) с перекрытием overlapSeconds (30 с).
+ */
+export function estimateHallSegmentCount(
+  durationSeconds: number,
+  segmentSeconds: number = HALL_DEFAULT_SEGMENT_SECONDS,
+  overlapSeconds: number = HALL_DEFAULT_SEGMENT_OVERLAP
+): number {
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+    return 1;
+  }
+  if (durationSeconds <= HALL_SEGMENTATION_THRESHOLD_SECONDS) {
+    return 1;
+  }
+  const safeSegment = Math.max(60, segmentSeconds);
+  const safeOverlap = Math.max(0, Math.min(overlapSeconds, safeSegment - 1));
+  const step = Math.max(1, safeSegment - safeOverlap);
+  return Math.max(1, Math.ceil((durationSeconds - safeOverlap) / step));
+}
+
+/**
+ * Полная валидация зального аудиофайла:
+ * - непустой буфер;
+ * - <= 200 МБ;
+ * - формат строго WAV или MP3;
+ * - SHA-256 дедупликация;
+ * - длительность <= 13 часов (иначе точное сообщение + VK-алерт);
+ * - число сегментов <= 40.
+ */
+export function validateHallAudioFile(params: {
+  buffer: Buffer;
+  filename: string;
+  mimeType?: string;
+  existingCalls?: CallRecord[];
+  durationSecondsOverride?: number;
+  maxSegmentsOverride?: number;
+  segmentSecondsOverride?: number;
+  overlapSecondsOverride?: number;
+}): HallValidationResult {
+  const { buffer, filename, mimeType, existingCalls = [] } = params;
+  const limits = getHallRuntimeLimits();
+  const maxSegments = params.maxSegmentsOverride ?? limits.maxSegments;
+  const segmentSeconds = params.segmentSecondsOverride ?? limits.segmentSeconds;
+  const overlapSeconds = params.overlapSecondsOverride ?? limits.overlapSeconds;
+
+  if (!buffer || buffer.length === 0) {
+    return {
+      valid: false,
+      sha256: '',
+      fileSizeBytes: 0,
+      durationSeconds: 0,
+      segmentCount: 0,
+      errorCode: 'empty_file',
+      errorMessage: 'Файл пуст (0 байт).',
+    };
+  }
+
+  const sha256 = computeAudioSha256(buffer);
+
+  if (buffer.length > limits.maxFileSizeBytes) {
+    const sizeMb = (buffer.length / (1024 * 1024)).toFixed(1);
+    return {
+      valid: false,
+      sha256,
+      fileSizeBytes: buffer.length,
+      durationSeconds: 0,
+      segmentCount: 0,
+      errorCode: 'size_exceeded',
+      errorMessage: `Файл "${filename}" (${sizeMb} МБ) превышает допустимый лимит 200 МБ.`,
+    };
+  }
+
+  const format = detectHallAudioFormat(filename, mimeType, buffer);
+  if (!format) {
+    return {
+      valid: false,
+      sha256,
+      fileSizeBytes: buffer.length,
+      durationSeconds: 0,
+      segmentCount: 0,
+      errorCode: 'invalid_format',
+      errorMessage: `Неподдерживаемый формат файла "${filename}". Принимаются только аудиозаписи WAV и MP3.`,
+    };
+  }
+
+  const duplicate = findDuplicateHallRecord(existingCalls, sha256);
+  if (duplicate) {
+    return {
+      valid: false,
+      sha256,
+      format,
+      fileSizeBytes: buffer.length,
+      durationSeconds: duplicate.duration_seconds || 0,
+      segmentCount: duplicate.segment_count || 1,
+      errorCode: 'duplicate_sha256',
+      duplicateCallId: duplicate.call_id,
+      errorMessage: `Дубликат аудиофайла (SHA-256 ${sha256.slice(0, 12)}… уже загружен в записи ${duplicate.call_id}).`,
+    };
+  }
+
+  const durationSeconds =
+    params.durationSecondsOverride !== undefined
+      ? params.durationSecondsOverride
+      : getAudioDuration(buffer);
+
+  if (durationSeconds > limits.maxDurationSeconds) {
+    return {
+      valid: false,
+      sha256,
+      format,
+      fileSizeBytes: buffer.length,
+      durationSeconds,
+      segmentCount: estimateHallSegmentCount(durationSeconds, segmentSeconds, overlapSeconds),
+      errorCode: 'duration_exceeded_13h',
+      errorMessage: HALL_LONG_RECORDING_ERROR,
+      triggerVkAlert: true,
+    };
+  }
+
+  const segmentCount = estimateHallSegmentCount(durationSeconds, segmentSeconds, overlapSeconds);
+  if (segmentCount > maxSegments) {
+    return {
+      valid: false,
+      sha256,
+      format,
+      fileSizeBytes: buffer.length,
+      durationSeconds,
+      segmentCount,
+      errorCode: 'segments_exceeded',
+      errorMessage: `Файл "${filename}" содержит ${segmentCount} сегментов (лимит: до ${maxSegments} сегментов на файл).`,
+    };
+  }
+
+  return {
+    valid: true,
+    sha256,
+    format,
+    fileSizeBytes: buffer.length,
+    durationSeconds,
+    segmentCount,
+  };
+}
+
+/**
+ * Формирует безопасное имя S3-ключа для перемещения файла в архивную структуру после обработки.
+ */
+export function buildHallArchiveS3Key(params: {
+  keyPrefix: string;
+  startedAt?: string;
+  hallId?: string;
+  callId: string;
+  filename: string;
+}): string {
+  const cleanPrefix = (params.keyPrefix || 'lik28/data/').replace(/^\/+/, '').replace(/\/+$/, '');
+  const dt = params.startedAt ? new Date(params.startedAt) : new Date();
+  const safeDate = isNaN(dt.getTime()) ? new Date() : dt;
+  const yyyy = safeDate.getUTCFullYear();
+  const mm = String(safeDate.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(safeDate.getUTCDate()).padStart(2, '0');
+  const safeHall = (params.hallId || 'hall-default').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const safeBase = path.basename(params.filename || 'recording.wav').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const safeCallId = params.callId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const rawName = `${cleanPrefix}/hall-archive/${yyyy}/${mm}/${dd}/${safeHall}/${safeCallId}_${safeBase}`;
+  return rawName.endsWith('.enc') ? rawName : `${rawName}.enc`;
+}
+
+/**
+ * Формирует текст алерта в VK при отклонении зальной записи длиннее 13 часов (152-ФЗ).
+ */
+export function formatHallLongRecordingVkAlert(details: {
+  filename: string;
+  durationSeconds: number;
+  hallId?: string;
+  deviceId?: string;
+  hallSource?: HallAudioSource;
+  salonName?: string;
+}): string {
+  const hours = (details.durationSeconds / 3600).toFixed(1);
+  const lines = [
+    `⚠️ Зал (${getHallSourceLabel(details.hallSource)}): ${HALL_LONG_RECORDING_ERROR}`,
+    `Файл: ${path.basename(details.filename || 'unknown')}`,
+    `Длительность: ${hours} ч (${Math.round(details.durationSeconds)} сек)`,
+  ];
+  if (details.salonName) lines.push(`Салон: ${details.salonName}`);
+  if (details.hallId) lines.push(`Зал / точка: ${details.hallId}`);
+  if (details.deviceId) lines.push(`Устройство: ${details.deviceId}`);
+  lines.push('Файл отклонён и не передан на распознавание (защита квот ASR и 152-ФЗ).');
+  return lines.join('\n');
+}
+
+/**
+ * Формирует минимально необходимую IAM-политику S3 (только s3:PutObject в hall-inbox/*, 152-ФЗ).
+ */
+export function buildTimewebHallInboxIamPolicy(bucketName: string, inboxPrefix?: string): string {
+  const bucket = (bucketName || '<BUCKET_NAME>').trim();
+  const cleanInbox = getHallInboxPrefix(inboxPrefix).replace(/^\/+/, '');
+  const policy = {
+    Version: '2012-10-17',
+    Statement: [
+      {
+        Sid: 'AllowHallRecorderPutObjectInboxOnly152FZ',
+        Effect: 'Allow',
+        Action: ['s3:PutObject'],
+        Resource: [`arn:aws:s3:::${bucket}/${cleanInbox}*`],
+      },
+    ],
+  };
+  return JSON.stringify(policy, null, 2);
+}
+
+/**
+ * Выдаёт отдельный write-only ключ аутентификации рекордера (scrypt-хэш секрета хранится на сервере,
+ * открытый секрет возвращается администратору ровно один раз при выдаче).
+ */
+export function generateHallRecorderKeyPair(params?: {
+  hallId?: string;
+  deviceId?: string;
+  defaultHallSource?: HallAudioSource;
+  inboxPrefix?: string;
+}): {
+  config: HallRecorderKeyConfig;
+  plainKeyId: string;
+  plainSecretKey: string;
+} {
+  const plainKeyId = `hall_put_${crypto.randomBytes(8).toString('hex')}`;
+  const plainSecretKey = `hsec_${crypto.randomBytes(24).toString('hex')}`;
+  const secretSalt = crypto.randomBytes(16).toString('hex');
+  const secretHash = crypto.scryptSync(plainSecretKey, secretSalt, 64).toString('hex');
+  const now = new Date().toISOString();
+
+  const config: HallRecorderKeyConfig = {
+    keyId: plainKeyId,
+    secretHash,
+    secretSalt,
+    prefix: getHallInboxPrefix(params?.inboxPrefix),
+    permissions: ['s3:PutObject'],
+    enabled: true,
+    hallId: params?.hallId?.trim() || undefined,
+    deviceId: params?.deviceId?.trim() || undefined,
+    defaultHallSource: params?.defaultHallSource ? normalizeHallSource(params.defaultHallSource) : 'dictaphone',
+    createdAt: now,
+    uploadCount: 0,
+  };
+
+  return { config, plainKeyId, plainSecretKey };
+}
+
+/**
+ * Timing-safe проверка выданного write-only ключа рекордера.
+ */
+export function verifyHallRecorderKeyCredentials(
+  stored: HallRecorderKeyConfig | undefined,
+  providedKeyId: string | undefined,
+  providedSecret: string | undefined
+): boolean {
+  if (!stored || !stored.enabled || !stored.keyId || !stored.secretHash || !stored.secretSalt) {
+    return false;
+  }
+  const keyId = (providedKeyId || '').trim();
+  const secret = (providedSecret || '').trim();
+  if (!keyId || !secret) {
+    return false;
+  }
+
+  const expectedKeyBuf = Buffer.from(stored.keyId, 'utf8');
+  const providedKeyBuf = Buffer.from(keyId, 'utf8');
+  if (
+    expectedKeyBuf.length !== providedKeyBuf.length ||
+    !crypto.timingSafeEqual(expectedKeyBuf, providedKeyBuf)
+  ) {
+    return false;
+  }
+
+  const derived = crypto.scryptSync(secret, stored.secretSalt, 64);
+  const expectedHash = Buffer.from(stored.secretHash, 'hex');
+  if (derived.length !== expectedHash.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(derived, expectedHash);
+}

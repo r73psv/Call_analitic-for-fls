@@ -9,7 +9,7 @@ import {
   PhoneCall, Settings, Activity, RefreshCw, 
   ShieldAlert, AlertCircle, HardDrive, Shield, ShieldCheck,
   Lock, Unlock, UserCheck, HeartHandshake, Sparkles, 
-  CheckCircle2, LogOut, User, Key, KeyRound, BarChart3, Pencil, BookOpen, ListTodo, Headphones
+  CheckCircle2, LogOut, User, Key, KeyRound, BarChart3, Pencil, BookOpen, ListTodo, Headphones, Radio
 } from 'lucide-react';
 
 import { StatsGrid } from './components/StatsGrid.js';
@@ -31,6 +31,7 @@ import { PendingTasksList } from './components/PendingTasksList.js';
 import { NextStepsReminderToast } from './components/NextStepsReminderToast.js';
 import { SystemPromptEditor } from './components/SystemPromptEditor.js';
 import { UsersManagement } from './components/admin/UsersManagement.js';
+import { HallUploadView } from './components/HallUploadView.js';
 
 import { CallRecord, DashboardStats, SystemConfig, LogEntry, GigaChatModel, SttProvider, UserRole } from './types.js';
 import { deduplicateCalls } from './services/callUtils.js';
@@ -157,7 +158,7 @@ export default function App() {
   const [isRefreshingCalls, setIsRefreshingCalls] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'list' | 'details' | 'tasks' | 'stats' | 'consents' | 'prompt' | 'reception' | 'admin' | 'guide'>('list');
+  const [activeTab, setActiveTab] = useState<'list' | 'details' | 'hall-upload' | 'tasks' | 'stats' | 'consents' | 'prompt' | 'reception' | 'admin' | 'guide'>('list');
 
   // Count of calls with uncompleted next steps
   const pendingNextStepsCount = React.useMemo(() => {
@@ -966,6 +967,29 @@ export default function App() {
             </button>
 
             <button
+              id="tab-btn-hall-upload"
+              onClick={() => setActiveTab('hall-upload')}
+              className={`px-5 py-3.5 text-xs font-bold border-b-2 transition-all flex items-center gap-2 ${
+                activeTab === 'hall-upload'
+                  ? 'border-emerald-600 text-emerald-700 bg-white'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <Radio className="w-4 h-4 text-emerald-600" />
+              <span>Зал: загрузка</span>
+              {(() => {
+                const pendingConfirm = calls.filter(
+                  (c) => c.source === 'hall' && (c.requires_confirmation === true || c.started_at_parse_status === 'manual_required')
+                ).length;
+                return pendingConfirm > 0 ? (
+                  <span className="text-[11px] font-bold text-amber-700 tabular-nums">
+                    ({pendingConfirm})
+                  </span>
+                ) : null;
+              })()}
+            </button>
+
+            <button
               id="tab-btn-tasks"
               onClick={() => setActiveTab('tasks')}
               className={`px-5 py-3.5 text-xs font-bold border-b-2 transition-all flex items-center gap-2 ${
@@ -1149,6 +1173,32 @@ export default function App() {
                       </button>
                     </div>
                   )}
+                </motion.div>
+              )}
+
+              {activeTab === 'hall-upload' && (
+                <motion.div
+                  key="tab-workspace-hall-upload"
+                  initial={{ opacity: 0, y: 5 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -5 }}
+                  transition={{ duration: 0.12 }}
+                  className="min-h-[500px]"
+                >
+                  <HallUploadView
+                    calls={calls}
+                    authToken={authToken}
+                    userRole={userRole}
+                    salonId={currentSalonId}
+                    onRefreshCalls={() => loadData(true)}
+                    onSelectCall={(id) => {
+                      setSelectedCallId(id);
+                      setActiveTab('details');
+                    }}
+                    onCallUpdated={(updated) => {
+                      setCalls((prev) => prev.map((c) => (c.call_id === updated.call_id ? updated : c)));
+                    }}
+                  />
                 </motion.div>
               )}
 

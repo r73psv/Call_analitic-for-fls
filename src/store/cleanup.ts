@@ -9,10 +9,11 @@ import os from 'os';
 import { readStore, writeStore } from './store.js';
 import { readConsentStore, writeConsentStore } from './consent-store.js';
 import { ConsentRecord, AccessLogEntry, LogEntry } from '../types.js';
-import { archiveCallsToS3 } from '../services/s3-archive.js';
+import { archiveCallsToS3, deleteS3ObjectByKey } from '../services/s3-archive.js';
 
 export interface CleanupStats {
   audioRemoved: number;
+  s3AudioArchivesDeleted: number;
   contentRemoved: number;
   callsDeleted: number;
   logsCleaned: number;
@@ -163,11 +164,28 @@ export function cleanTempFiles(retentionDays = 30): { filesDeleted: number; byte
   return { filesDeleted, bytesFreed };
 }
 
-export async function runCleanup(): Promise<CleanupStats> {
-  const store = await readStore();
-  const now = Date.now();
+import type { AppDatabase } from './store.js';
+
+export interface RunCleanupOptions {
+  deleteS3Object?: (s3Key: string) => Promise<boolean>;
+  nowMs?: number;
+  skipS3CallsArchive?: boolean;
+  readStoreFn?: () => Promise<AppDatabase>;
+  writeStoreFn?: (store: AppDatabase) => Promise<void>;
+  skipTempFilesCleanup?: boolean;
+  skipConsentCleanup?: boolean;
+}
+
+export async function runCleanup(options?: RunCleanupOptions): Promise<CleanupStats> {
+  const readFn = options?.readStoreFn ?? readStore;
+  const writeFn = options?.writeStoreFn ?? writeStore;
+  const store = await readFn();
+  const now = options?.nowMs ?? Date.now();
+  const deleteS3Fn = options?.deleteS3Object ?? deleteS3ObjectByKey;
+  const nowIso = new Date(now).toISOString();
   const stats: CleanupStats = {
     audioRemoved: 0,
+    s3AudioArchivesDeleted: 0,
     contentRemoved: 0,
     callsDeleted: 0,
     logsCleaned: 0,
@@ -175,11 +193,10 @@ export async function runCleanup(): Promise<CleanupStats> {
     tempFilesCleaned: 0,
     tempBytesCleaned: 0,
     revokedConsentsCleaned: 0,
-    timestamp: new Date().toISOString(),
+    timestamp: nowIso,
   };
 
   const autoCleanup = store.config.autoCleanup;
-  const isEnabled = autoCleanup?.enabled !== false;
   const logRetentionDays = autoCleanup?.logRetentionDays || parseInt(process.env.TTL_LOG_DAYS || '30', 10);
   const tempFilesRetentionDays = autoCleanup?.tempFilesRetentionDays || parseInt(process.env.TTL_TEMP_DAYS || '30', 10);
 
@@ -190,7 +207,7 @@ export async function runCleanup(): Promise<CleanupStats> {
   const ttlRevokedConsentDays = parseInt(process.env.TTL_REVOKED_CONSENT_DAYS || '1095', 10);
 
   // 0. Автоматическая архивация звонков старше TTL_LOG_DAYS дней в S3 хранилище (152-ФЗ)
-  if (autoCleanup?.archiveCallsToS3 !== false) {
+  if (!options?.skipS3CallsArchive && autoCleanup?.archiveCallsToS3 !== false) {
     try {
       const archiveResult = await archiveCallsToS3(logRetentionDays);
       stats.callsArchivedToS3 = archiveResult.archivedCount;
@@ -208,12 +225,68 @@ export async function runCleanup(): Promise<CleanupStats> {
     const callDate = new Date(call.timestamp).getTime();
     const ageDays = Math.floor((now - callDate) / 86400000);
 
-    // 1. 30 days — delete audio URL link
-    if (ageDays > ttlAudioDays && call.audio_url) {
-      delete call.audio_url;
-      call.audio_deleted = true;
-      call.audio_deleted_at = new Date().toISOString();
-      stats.audioRemoved++;
+    // 1. 30 days (TTL_AUDIO_DAYS) — удаление аудиоссылки И физических объектов аудиооригиналов в S3 (зальные и телефонные)
+    const hasExpiredAudioTarget = Boolean(
+      call.audio_url ||
+        call.hall_archive_s3_key ||
+        call.phone_archive_s3_key ||
+        call.pending_asr_s3_key ||
+        call.pending_asr_local_path
+    );
+    if (ageDays > ttlAudioDays && hasExpiredAudioTarget) {
+      let s3DeletedForCall = false;
+
+      if (call.hall_archive_s3_key) {
+        const deleted = await deleteS3Fn(call.hall_archive_s3_key);
+        if (deleted) {
+          delete call.hall_archive_s3_key;
+          stats.s3AudioArchivesDeleted++;
+          s3DeletedForCall = true;
+        }
+      }
+
+      if (call.phone_archive_s3_key) {
+        const deleted = await deleteS3Fn(call.phone_archive_s3_key);
+        if (deleted) {
+          delete call.phone_archive_s3_key;
+          stats.s3AudioArchivesDeleted++;
+          s3DeletedForCall = true;
+        }
+      }
+
+      if (call.pending_asr_s3_key) {
+        const deleted = await deleteS3Fn(call.pending_asr_s3_key);
+        if (deleted) {
+          delete call.pending_asr_s3_key;
+          stats.s3AudioArchivesDeleted++;
+          s3DeletedForCall = true;
+        }
+      }
+
+      if (call.pending_asr_local_path) {
+        try {
+          if (fs.existsSync(call.pending_asr_local_path)) {
+            fs.unlinkSync(call.pending_asr_local_path);
+          }
+          delete call.pending_asr_local_path;
+        } catch {
+          // ignore local unlink errors
+        }
+      }
+
+      if (s3DeletedForCall && !call.audio_archive_deleted_at) {
+        call.audio_archive_deleted_at = nowIso;
+      }
+
+      const hadAudioUrl = Boolean(call.audio_url);
+      if (hadAudioUrl) {
+        delete call.audio_url;
+      }
+      if (hadAudioUrl || s3DeletedForCall || !call.audio_deleted) {
+        call.audio_deleted = true;
+        call.audio_deleted_at = call.audio_deleted_at || nowIso;
+        stats.audioRemoved++;
+      }
     }
 
     // 2. 90 days — delete transcript, summary, and analysis
@@ -223,7 +296,7 @@ export async function runCleanup(): Promise<CleanupStats> {
       call.operator_comment = '';
       call.operator_score = null;
       call.content_deleted = true;
-      call.content_deleted_at = new Date().toISOString();
+      call.content_deleted_at = nowIso;
       stats.contentRemoved++;
     }
   }
@@ -259,9 +332,11 @@ export async function runCleanup(): Promise<CleanupStats> {
   }
 
   // 6. Temporary files cleanup — 30 days per 152-FZ
-  const tempCleanResult = cleanTempFiles(tempFilesRetentionDays);
-  stats.tempFilesCleaned = tempCleanResult.filesDeleted;
-  stats.tempBytesCleaned = tempCleanResult.bytesFreed;
+  if (!options?.skipTempFilesCleanup) {
+    const tempCleanResult = cleanTempFiles(tempFilesRetentionDays);
+    stats.tempFilesCleaned = tempCleanResult.filesDeleted;
+    stats.tempBytesCleaned = tempCleanResult.bytesFreed;
+  }
 
   // Save metadata to store config
   if (!store.config.autoCleanup) {
@@ -284,22 +359,36 @@ export async function runCleanup(): Promise<CleanupStats> {
     timestamp: stats.timestamp
   };
 
-  await writeStore(store);
+  if (stats.audioRemoved > 0 || stats.s3AudioArchivesDeleted > 0) {
+    if (!Array.isArray(store.logs)) store.logs = [];
+    store.logs.unshift({
+      id: `cleanup-${now}`,
+      timestamp: nowIso,
+      type: 'info',
+      module: 'system',
+      message: `[TTL 152-ФЗ] Очистка аудио старше ${ttlAudioDays} дн.: записей обработано=${stats.audioRemoved}, удалено объектов S3=${stats.s3AudioArchivesDeleted}.`,
+    });
+    if (store.logs.length > 500) store.logs = store.logs.slice(0, 500);
+  }
+
+  await writeFn(store);
 
   // 7. Revoked consents cleanup — 3 years after revocation
-  const consentStore = await readConsentStore();
-  const origConsentsCount = consentStore.consents.length;
-  const revokedCutoff = now - ttlRevokedConsentDays * 86400000;
+  if (!options?.skipConsentCleanup) {
+    const consentStore = await readConsentStore();
+    const origConsentsCount = consentStore.consents.length;
+    const revokedCutoff = now - ttlRevokedConsentDays * 86400000;
 
-  consentStore.consents = consentStore.consents.filter((c: ConsentRecord) => {
-    if (c.status === 'revoked' && c.revoked_date) {
-      return new Date(c.revoked_date).getTime() > revokedCutoff;
-    }
-    return true;
-  });
-  stats.revokedConsentsCleaned = origConsentsCount - consentStore.consents.length;
+    consentStore.consents = consentStore.consents.filter((c: ConsentRecord) => {
+      if (c.status === 'revoked' && c.revoked_date) {
+        return new Date(c.revoked_date).getTime() > revokedCutoff;
+      }
+      return true;
+    });
+    stats.revokedConsentsCleaned = origConsentsCount - consentStore.consents.length;
 
-  await writeConsentStore(consentStore);
+    await writeConsentStore(consentStore);
+  }
 
   console.log('[Cleanup TTL] Процедура автоудаления данных 152-ФЗ завершена:', JSON.stringify(stats));
   return stats;

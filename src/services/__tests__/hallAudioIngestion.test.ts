@@ -1,0 +1,727 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { CallRecord, LogEntry } from '../../types.js';
+import {
+  buildHallArchiveS3Key,
+  buildTimewebHallInboxIamPolicy,
+  computeAudioSha256,
+  detectHallAudioFormat,
+  estimateHallSegmentCount,
+  findDuplicateHallRecord,
+  formatHallLongRecordingVkAlert,
+  generateHallRecorderKeyPair,
+  HALL_LONG_RECORDING_ERROR,
+  HALL_MAX_DURATION_SECONDS,
+  HALL_MAX_FILE_SIZE_BYTES,
+  normalizeHallSource,
+  parseStartedAtFromFilename,
+  validateHallAudioFile,
+  verifyHallRecorderKeyCredentials,
+} from '../hallAudioIngestion.js';
+import {
+  HallS3InboxAdapter,
+  runHallInboxPollCycle,
+  S3InboxDownloadedObject,
+  S3InboxObjectSummary,
+} from '../hallInboxPoller.js';
+import {
+  buildPhoneArchiveS3Key,
+  decryptAudioBufferPayload,
+  encryptAudioBufferPayload,
+  ensureEncryptedS3Key,
+} from '../s3-archive.js';
+import { runCleanup } from '../../store/cleanup.js';
+import type { AppDatabase } from '../../store/store.js';
+
+function createMockWavBuffer(options?: {
+  durationSeconds?: number;
+  byteRate?: number;
+  dataTagPayload?: string;
+}): Buffer {
+  const sampleRate = 8000;
+  const channels = 1;
+  const bitsPerSample = 16;
+  const byteRate = options?.byteRate ?? sampleRate * channels * (bitsPerSample / 8); // 16000 B/s
+  const durationSeconds = options?.durationSeconds ?? 120;
+  const declaredDataSize = Math.floor(durationSeconds * byteRate);
+  const payload = Buffer.from(options?.dataTagPayload || 'hall-audio-test-frame', 'utf8');
+
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + payload.length, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16); // PCM subchunk size
+  header.writeUInt16LE(1, 20); // PCM format
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(channels * (bitsPerSample / 8), 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(declaredDataSize, 40);
+
+  return Buffer.concat([header, payload]);
+}
+
+test('hallAudioIngestion: detectHallAudioFormat validates WAV and MP3 strictly', () => {
+  const wav = createMockWavBuffer({ durationSeconds: 60 });
+  assert.equal(detectHallAudioFormat('REC_20261207_091530.wav', 'audio/wav', wav), 'wav');
+
+  const mp3 = Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 0x04, 0x00]), Buffer.alloc(32, 0x11)]);
+  assert.equal(detectHallAudioFormat('track.mp3', 'audio/mpeg', mp3), 'mp3');
+
+  const ogg = Buffer.from('OggS\x00\x02\x00\x00\x00\x00\x00\x00');
+  assert.equal(detectHallAudioFormat('bad.ogg', 'audio/ogg', ogg), null);
+  assert.equal(detectHallAudioFormat('bad.wav', 'audio/wav', Buffer.from('not-audio')), null);
+});
+
+test('hallAudioIngestion: parseStartedAtFromFilename parses REC_20261207_091530.wav and handles fallback', () => {
+  const res1 = parseStartedAtFromFilename('REC_20261207_091530.wav');
+  assert.equal(res1.parsed, true);
+  assert.ok(res1.startedAt);
+  // 2026-12-07 09:15:30 UTC+4 -> 05:15:30Z
+  assert.equal(res1.startedAt, '2026-12-07T05:15:30.000Z');
+
+  const res2 = parseStartedAtFromFilename('hall2/REC-2026-12-07_14-05-00.mp3');
+  assert.equal(res2.parsed, true);
+  assert.equal(res2.startedAt, '2026-12-07T10:05:00.000Z');
+
+  // Invalid calendar date (Feb 31)
+  const invalidDate = parseStartedAtFromFilename('REC_20260231_091530.wav');
+  assert.equal(invalidDate.parsed, false);
+
+  // Arbitrary filename without timestamp
+  const unparseable = parseStartedAtFromFilename('reception_voice_memo.wav');
+  assert.equal(unparseable.parsed, false);
+});
+
+test('hallAudioIngestion: SHA-256 deduplication and segment/duration limits (>13h + VK alert, >40 segments)', () => {
+  const wavShort = createMockWavBuffer({ durationSeconds: 300, dataTagPayload: 'unique-hall-sample-1' });
+  const hash1 = computeAudioSha256(wavShort);
+  assert.equal(hash1.length, 64);
+
+  const okValidation = validateHallAudioFile({
+    buffer: wavShort,
+    filename: 'REC_20261207_091530.wav',
+    mimeType: 'audio/wav',
+    existingCalls: [],
+  });
+  assert.equal(okValidation.valid, true);
+  assert.equal(okValidation.format, 'wav');
+  assert.equal(okValidation.segmentCount, 1);
+
+  const existing: CallRecord[] = [
+    {
+      call_id: 'hall-existing-1',
+      timestamp: '2026-12-07T06:00:00.000Z',
+      duration_seconds: 300,
+      model_used: 'GigaChat:Ultra',
+      transcript: 'ok',
+      summary: 'ok',
+      key_facts: {
+        is_dispute: false,
+        dispute_reason: null,
+        promises: [],
+        tone_client: 'нейтральный',
+        tone_manager: 'нейтральный',
+        call_outcome: 'консультация',
+      },
+      trigger_phrases: [],
+      recommendations: [],
+      operator_score: null,
+      operator_comment: '',
+      status: 'completed',
+      source: 'hall',
+      hall_source: 'dictaphone',
+      audio_sha256: hash1,
+    },
+  ];
+  assert.equal(findDuplicateHallRecord(existing, hash1)?.call_id, 'hall-existing-1');
+
+  const dupValidation = validateHallAudioFile({
+    buffer: wavShort,
+    filename: 'REC_20261207_091530_copy.wav',
+    mimeType: 'audio/wav',
+    existingCalls: existing,
+  });
+  assert.equal(dupValidation.valid, false);
+  assert.equal(dupValidation.errorCode, 'duplicate_sha256');
+  assert.equal(dupValidation.duplicateCallId, 'hall-existing-1');
+
+  // > 13 hours validation & exact VK alert text
+  const over13hWav = createMockWavBuffer({
+    durationSeconds: HALL_MAX_DURATION_SECONDS + 120,
+    dataTagPayload: 'forgotten-dictaphone-13h',
+  });
+  const longValidation = validateHallAudioFile({
+    buffer: over13hWav,
+    filename: 'REC_20261207_091530.wav',
+    mimeType: 'audio/wav',
+    existingCalls: [],
+    durationSecondsOverride: HALL_MAX_DURATION_SECONDS + 120,
+  });
+  assert.equal(longValidation.valid, false);
+  assert.equal(longValidation.errorCode, 'duration_exceeded_13h');
+  assert.equal(longValidation.errorMessage, HALL_LONG_RECORDING_ERROR);
+  assert.equal(longValidation.triggerVkAlert, true);
+
+  const vkAlert = formatHallLongRecordingVkAlert({
+    filename: 'REC_20261207_091530.wav',
+    durationSeconds: HALL_MAX_DURATION_SECONDS + 120,
+    hallId: 'hall-main',
+    deviceId: 'REC-01',
+    hallSource: 'petlichka',
+  });
+  assert.ok(vkAlert.includes(HALL_LONG_RECORDING_ERROR));
+  assert.ok(vkAlert.includes('Петличка'));
+
+  // Segment calculation <= 40 vs > 40
+  assert.equal(estimateHallSegmentCount(1800), 1);
+  assert.ok(estimateHallSegmentCount(12 * 3600) <= 40);
+
+  const tooManySegWav = createMockWavBuffer({
+    durationSeconds: 3600,
+    dataTagPayload: 'too-many-segs',
+  });
+  const segExceeded = validateHallAudioFile({
+    buffer: tooManySegWav,
+    filename: 'REC_20261207_091530.wav',
+    mimeType: 'audio/wav',
+    existingCalls: [],
+    durationSecondsOverride: 3600,
+    segmentSecondsOverride: 60,
+    overlapSecondsOverride: 0,
+    maxSegmentsOverride: 40,
+  });
+  assert.equal(segExceeded.valid, false);
+  assert.equal(segExceeded.errorCode, 'segments_exceeded');
+});
+
+test('hallAudioIngestion: write-only recorder key issuance, scrypt verification, and strict s3:PutObject IAM policy', () => {
+  const issued = generateHallRecorderKeyPair({
+    hallId: 'hall-1',
+    deviceId: 'iphone-rec',
+    defaultHallSource: 'petlichka',
+    inboxPrefix: 'hall-inbox',
+  });
+
+  assert.equal(issued.config.prefix, 'hall-inbox/');
+  assert.deepEqual(issued.config.permissions, ['s3:PutObject']);
+  assert.ok(issued.config.secretHash);
+  assert.notEqual(issued.config.secretHash, issued.plainSecretKey);
+
+  assert.equal(
+    verifyHallRecorderKeyCredentials(issued.config, issued.plainKeyId, issued.plainSecretKey),
+    true
+  );
+  assert.equal(
+    verifyHallRecorderKeyCredentials(issued.config, issued.plainKeyId, 'wrong-secret'),
+    false
+  );
+  assert.equal(
+    verifyHallRecorderKeyCredentials({ ...issued.config, enabled: false }, issued.plainKeyId, issued.plainSecretKey),
+    false
+  );
+
+  const policy = JSON.parse(buildTimewebHallInboxIamPolicy('my-salon-bucket', 'hall-inbox/'));
+  assert.deepEqual(policy.Statement[0].Action, ['s3:PutObject']);
+  assert.deepEqual(policy.Statement[0].Resource, ['arn:aws:s3:::my-salon-bucket/hall-inbox/*']);
+
+  assert.equal(normalizeHallSource('petlichka'), 'petlichka');
+  assert.equal(normalizeHallSource('dictaphone'), 'dictaphone');
+  const archiveKey = buildHallArchiveS3Key({
+    keyPrefix: 'lik28/data/',
+    startedAt: '2026-12-07T05:15:30.000Z',
+    hallId: 'hall-1',
+    callId: 'hall-123',
+    filename: 'REC_20261207_091530.wav',
+  });
+  assert.equal(archiveKey, 'lik28/data/hall-archive/2026/12/07/hall-1/hall-123_REC_20261207_091530.wav.enc');
+});
+
+test('hallInboxPoller: processes valid -> processing/ -> archive, unparseable -> confirmation, duplicate/oversized/>13h -> failed/', async () => {
+  const validWav = createMockWavBuffer({ durationSeconds: 90, dataTagPayload: 's3-inbox-valid-1' });
+  const unparseableWav = createMockWavBuffer({ durationSeconds: 90, dataTagPayload: 's3-inbox-unparseable-2' });
+  const duplicateWav = createMockWavBuffer({ durationSeconds: 90, dataTagPayload: 's3-inbox-valid-1' });
+  const long14hWav = createMockWavBuffer({
+    durationSeconds: HALL_MAX_DURATION_SECONDS + 3600,
+    dataTagPayload: 's3-inbox-too-long-14h',
+  });
+
+  const s3Objects = new Map<string, S3InboxDownloadedObject & { size?: number }>([
+    [
+      'hall-inbox/REC_20261207_091530.wav',
+      {
+        buffer: validWav,
+        contentType: 'audio/wav',
+        metadata: { 'hall-source': 'petlichka', 'hall-id': 'hall-1', 'device-id': 'MIC-01' },
+      },
+    ],
+    [
+      'hall-inbox/no_timestamp_memo.wav',
+      {
+        buffer: unparseableWav,
+        contentType: 'audio/wav',
+        metadata: { 'hall-source': 'dictaphone', 'hall-id': 'hall-2' },
+      },
+    ],
+    [
+      'hall-inbox/duplicate_file.wav',
+      {
+        buffer: duplicateWav,
+        contentType: 'audio/wav',
+        metadata: {},
+      },
+    ],
+    [
+      'hall-inbox/oversized_file.wav',
+      {
+        buffer: Buffer.from('small-placeholder'),
+        size: HALL_MAX_FILE_SIZE_BYTES + 1024,
+        contentType: 'audio/wav',
+        metadata: {},
+      },
+    ],
+    [
+      'hall-inbox/REC_20261207_100000.wav',
+      {
+        buffer: long14hWav,
+        contentType: 'audio/wav',
+        metadata: { 'hall-source': 'dictaphone', 'device-id': 'REC-99' },
+      },
+    ],
+    // Managed subfolders should be ignored by scanner
+    [
+      'hall-inbox/failed/already_failed.wav',
+      {
+        buffer: validWav,
+        contentType: 'audio/wav',
+        metadata: {},
+      },
+    ],
+  ]);
+
+  const mockAdapter: HallS3InboxAdapter = {
+    bucket: 'test-bucket',
+    keyPrefix: 'salon/data/',
+    async listObjects(prefix: string): Promise<S3InboxObjectSummary[]> {
+      const list: S3InboxObjectSummary[] = [];
+      for (const [k, v] of s3Objects.entries()) {
+        if (k.startsWith(prefix)) {
+          list.push({ key: k, size: v.size ?? v.buffer.length });
+        }
+      }
+      return list;
+    },
+    async getObject(key: string): Promise<S3InboxDownloadedObject> {
+      const item = s3Objects.get(key);
+      if (!item) throw new Error(`Missing key ${key}`);
+      return { buffer: item.buffer, contentType: item.contentType, metadata: item.metadata };
+    },
+    async copyObject(sourceKey: string, destKey: string): Promise<void> {
+      const item = s3Objects.get(sourceKey);
+      if (!item) throw new Error(`Missing source ${sourceKey}`);
+      s3Objects.set(destKey, { ...item });
+    },
+    async deleteObject(key: string): Promise<void> {
+      s3Objects.delete(key);
+    },
+  };
+
+  const calls: CallRecord[] = [];
+  const logs: LogEntry[] = [];
+  const vkAlerts: string[] = [];
+  const triggeredCallIds: string[] = [];
+  let seq = 1;
+
+  const result = await runHallInboxPollCycle({
+    createS3Adapter: () => mockAdapter,
+    getExistingCalls: () => calls,
+    getSalonName: () => 'Test Salon',
+    getInboxPrefix: () => 'hall-inbox/',
+    getDurationSeconds: (_buf, fname) =>
+      fname.includes('100000') ? HALL_MAX_DURATION_SECONDS + 3600 : 90,
+    appendLog: (type, module, message, details) => {
+      logs.push({
+        id: `l-${logs.length}`,
+        timestamp: new Date().toISOString(),
+        type,
+        module,
+        message,
+        details,
+      });
+    },
+    sendVkAlert: async (msg) => {
+      vkAlerts.push(msg);
+    },
+    ingestValidatedFile: async (params) => {
+      const callId = `hall-test-${seq++}`;
+      const record: CallRecord = {
+        call_id: callId,
+        timestamp: params.startedAt || new Date().toISOString(),
+        duration_seconds: params.validation.durationSeconds,
+        model_used: 'GigaChat:Ultra',
+        transcript: '',
+        summary: '',
+        key_facts: {
+          is_dispute: false,
+          dispute_reason: null,
+          promises: [],
+          tone_client: 'нейтральный',
+          tone_manager: 'нейтральный',
+          call_outcome: 'консультация',
+        },
+        trigger_phrases: [],
+        recommendations: [],
+        operator_score: null,
+        operator_comment: '',
+        status: params.startedAtParsed ? 'processing' : 'needs_transcription',
+        source: 'hall',
+        hall_source: params.hallSource,
+        audio_sha256: params.validation.sha256,
+        requires_confirmation: !params.startedAtParsed,
+      };
+      calls.push(record);
+      return {
+        callId,
+        startedAt: params.startedAt,
+        requiresConfirmation: !params.startedAtParsed,
+      };
+    },
+    setArchiveKey: (callId, archiveKey) => {
+      const found = calls.find((c) => c.call_id === callId);
+      if (found) found.hall_archive_s3_key = archiveKey;
+    },
+    triggerPipeline: (callId) => {
+      triggeredCallIds.push(callId);
+    },
+  });
+
+  assert.equal(result.configured, true);
+  assert.equal(result.scannedCount, 5);
+  assert.equal(result.processedCount, 1);
+  assert.equal(result.awaitingConfirmationCount, 1);
+  assert.equal(result.duplicateCount, 1);
+  assert.equal(result.failedCount, 2); // oversized + >13h
+
+  // Pipeline triggered only for parsed valid recording, NOT for awaiting_confirmation
+  assert.deepEqual(triggeredCallIds, ['hall-test-1']);
+  assert.equal(calls.find((c) => c.call_id === 'hall-test-2')?.requires_confirmation, true);
+
+  // Verify no objects left in processing/ and archive + failed/ match expectations
+  const remainingKeys = Array.from(s3Objects.keys());
+  assert.equal(remainingKeys.some((k) => k.startsWith('hall-inbox/processing/')), false);
+  assert.equal(
+    remainingKeys.filter((k) => k.startsWith('salon/data/hall-archive/')).length,
+    2
+  );
+  // 1 pre-existing failed + 3 new failed (duplicate, oversized, >13h)
+  assert.equal(remainingKeys.filter((k) => k.startsWith('hall-inbox/failed/')).length, 4);
+
+  // VK alert emitted for >13h recording with exact message
+  assert.equal(vkAlerts.length, 1);
+  assert.ok(vkAlerts[0].includes(HALL_LONG_RECORDING_ERROR));
+
+  // SystemLogs captured all outcomes under module 'hall'
+  assert.ok(logs.length >= 5);
+  assert.ok(logs.every((l) => l.module === 'hall'));
+});
+
+test('s3-archive encryption: AES-256-GCM .enc payload hides raw audio bytes, prevents key collisions, and decrypts cleanly', async () => {
+  const rawAudio = createMockWavBuffer({ durationSeconds: 45, dataTagPayload: 'secret-client-voice-152fz' });
+  const encJson = encryptAudioBufferPayload(rawAudio, {
+    mimeType: 'audio/wav',
+    originalFilename: 'REC_20261207_091530.wav',
+    sha256: computeAudioSha256(rawAudio),
+  });
+
+  // Encrypted payload is JSON with AES-256-GCM and MUST NOT contain plaintext WAV headers
+  const parsed = JSON.parse(encJson);
+  assert.equal(parsed.algorithm, 'aes-256-gcm');
+  assert.equal(parsed.compliance, '152-FZ');
+  assert.ok(parsed.encrypted && parsed.iv && parsed.tag);
+  assert.equal(encJson.includes('RIFF'), false);
+  assert.equal(encJson.includes('secret-client-voice-152fz'), false);
+
+  // Decryption recovers exact bytes and MIME metadata
+  const dec = decryptAudioBufferPayload(Buffer.from(encJson, 'utf8'));
+  assert.equal(dec.wasEncrypted, true);
+  assert.equal(dec.mimeType, 'audio/wav');
+  assert.equal(dec.originalFilename, 'REC_20261207_091530.wav');
+  assert.equal(dec.buffer.equals(rawAudio), true);
+
+  // Tampering with GCM tag must throw instead of leaking ciphertext
+  const tampered = JSON.stringify({ ...parsed, tag: Buffer.alloc(16, 0).toString('base64') });
+  assert.throws(() => decryptAudioBufferPayload(Buffer.from(tampered, 'utf8')));
+
+  // Unique call_id prevents S3 overwrite collisions for both hall and phone archives even with identical filenames/timestamps
+  const hallKeyA = buildHallArchiveS3Key({
+    keyPrefix: 'salon/data/',
+    startedAt: '2026-12-07T09:00:00.000Z',
+    hallId: 'hall-1',
+    callId: 'hall-call-A',
+    filename: 'REC_20261207_091530.wav',
+  });
+  const hallKeyB = buildHallArchiveS3Key({
+    keyPrefix: 'salon/data/',
+    startedAt: '2026-12-07T09:00:00.000Z',
+    hallId: 'hall-1',
+    callId: 'hall-call-B',
+    filename: 'REC_20261207_091530.wav',
+  });
+  assert.notEqual(hallKeyA, hallKeyB);
+  assert.ok(hallKeyA.endsWith('.enc') && hallKeyB.endsWith('.enc'));
+
+  const phoneKeyA = buildPhoneArchiveS3Key({
+    keyPrefix: 'salon/data/',
+    timestamp: '2026-12-07T09:00:00.000Z',
+    callId: 'megafon-call-1',
+    ext: 'mp3',
+  });
+  const phoneKeyB = buildPhoneArchiveS3Key({
+    keyPrefix: 'salon/data/',
+    timestamp: '2026-12-07T09:00:00.000Z',
+    callId: 'megafon-call-2',
+    ext: 'mp3',
+  });
+  assert.notEqual(phoneKeyA, phoneKeyB);
+  assert.ok(phoneKeyA.endsWith('.enc') && phoneKeyB.endsWith('.enc'));
+});
+
+test('hallInboxPoller + TTL cleanup: poller writes .enc object and runCleanup removes expired hall & phone S3 objects', async () => {
+  const sampleWav = createMockWavBuffer({ durationSeconds: 60, dataTagPayload: 'ttl-lifecycle-sample' });
+  const inboxKey = 'hall-inbox/REC_20261101_090000.wav';
+  const s3Bucket = new Map<string, { buffer: Buffer; contentType?: string; metadata?: Record<string, string> }>([
+    [
+      inboxKey,
+      {
+        buffer: sampleWav,
+        contentType: 'audio/wav',
+        metadata: { 'hall-source': 'dictaphone', 'hall-id': 'hall-vip' },
+      },
+    ],
+    [
+      'salon/data/phone-archive/2026/11/01/phone-expired_original.mp3.enc',
+      {
+        buffer: Buffer.from(encryptAudioBufferPayload(sampleWav, { mimeType: 'audio/mpeg' }), 'utf8'),
+        contentType: 'application/octet-stream',
+      },
+    ],
+    [
+      'salon/data/pending-asr/phone-expired.mp3.enc',
+      {
+        buffer: Buffer.from('encrypted-pending', 'utf8'),
+        contentType: 'application/octet-stream',
+      },
+    ],
+    [
+      'salon/data/phone-archive/2026/12/08/phone-fresh_original.mp3.enc',
+      {
+        buffer: Buffer.from(encryptAudioBufferPayload(sampleWav, { mimeType: 'audio/mpeg' }), 'utf8'),
+        contentType: 'application/octet-stream',
+      },
+    ],
+  ]);
+
+  const adapter: HallS3InboxAdapter = {
+    bucket: 'test-bucket',
+    keyPrefix: 'salon/data/',
+    async listObjects(prefix) {
+      return Array.from(s3Bucket.entries())
+        .filter(([k]) => k.startsWith(prefix))
+        .map(([k, v]) => ({ key: k, size: v.buffer.length }));
+    },
+    async getObject(key) {
+      const hit = s3Bucket.get(key);
+      if (!hit) throw new Error(`Missing ${key}`);
+      return { buffer: hit.buffer, contentType: hit.contentType, metadata: hit.metadata };
+    },
+    async copyObject(src, dest) {
+      const hit = s3Bucket.get(src);
+      if (!hit) throw new Error(`Missing ${src}`);
+      s3Bucket.set(dest, { ...hit });
+    },
+    async putEncryptedObject(destKey, buf, meta) {
+      const finalKey = ensureEncryptedS3Key(destKey);
+      const encryptedBody = encryptAudioBufferPayload(buf, {
+        mimeType: meta.mimeType,
+        originalFilename: meta.originalFilename,
+        sha256: meta.sha256,
+      });
+      s3Bucket.set(finalKey, {
+        buffer: Buffer.from(encryptedBody, 'utf8'),
+        contentType: 'application/octet-stream',
+        metadata: { ...(meta.metadata || {}), 'x-encryption': 'aes-256-gcm' },
+      });
+    },
+    async deleteObject(key) {
+      s3Bucket.delete(key);
+    },
+  };
+
+  let memoryDb: AppDatabase = {
+    calls: [
+      {
+        call_id: 'phone-expired',
+        timestamp: '2026-11-01T08:00:00.000Z',
+        duration_seconds: 60,
+        model_used: 'GigaChat:Ultra',
+        transcript: 'text',
+        summary: 'sum',
+        key_facts: {
+          is_dispute: false,
+          dispute_reason: null,
+          promises: [],
+          tone_client: 'нейтральный',
+          tone_manager: 'нейтральный',
+          call_outcome: 'консультация',
+        },
+        trigger_phrases: [],
+        recommendations: [],
+        operator_score: null,
+        operator_comment: '',
+        status: 'completed',
+        source: 'phone',
+        audio_url: '/api/megafon-ats/record-proxy?callId=phone-expired',
+        phone_archive_s3_key: 'salon/data/phone-archive/2026/11/01/phone-expired_original.mp3.enc',
+        pending_asr_s3_key: 'salon/data/pending-asr/phone-expired.mp3.enc',
+        audio_archive_encrypted: true,
+      },
+      {
+        call_id: 'phone-fresh',
+        timestamp: '2026-12-08T08:00:00.000Z',
+        duration_seconds: 60,
+        model_used: 'GigaChat:Ultra',
+        transcript: 'text',
+        summary: 'sum',
+        key_facts: {
+          is_dispute: false,
+          dispute_reason: null,
+          promises: [],
+          tone_client: 'нейтральный',
+          tone_manager: 'нейтральный',
+          call_outcome: 'консультация',
+        },
+        trigger_phrases: [],
+        recommendations: [],
+        operator_score: null,
+        operator_comment: '',
+        status: 'completed',
+        source: 'phone',
+        audio_url: '/api/megafon-ats/record-proxy?callId=phone-fresh',
+        phone_archive_s3_key: 'salon/data/phone-archive/2026/12/08/phone-fresh_original.mp3.enc',
+        audio_archive_encrypted: true,
+      },
+    ],
+    logs: [],
+    access_log: [],
+    config: {
+      activeModel: 'GigaChat:Ultra',
+      default_gigachat_model: 'GigaChat:Ultra',
+      megafon: { apiVersion: 'json_rpc', token: '', webhookUrl: '', autoImport: false, active: false },
+      vk: { token: '', chatId: '', enabled: false, template: '' },
+      yclients: { partnerToken: '', userToken: '', salonId: '', enabled: false },
+      autoCleanup: { enabled: true, logRetentionDays: 30, tempFilesRetentionDays: 30, autoRunDaily: true },
+    },
+  };
+
+  let createdHallCallId = '';
+  const pollRes = await runHallInboxPollCycle({
+    createS3Adapter: () => adapter,
+    getExistingCalls: () => memoryDb.calls,
+    getDurationSeconds: () => 60,
+    appendLog: () => {},
+    ingestValidatedFile: async (params) => {
+      createdHallCallId = 'hall-enc-expired-1';
+      memoryDb.calls.push({
+        call_id: createdHallCallId,
+        timestamp: params.startedAt || '2026-11-01T05:00:00.000Z',
+        duration_seconds: 60,
+        model_used: 'GigaChat:Ultra',
+        transcript: 'ok',
+        summary: 'ok',
+        key_facts: {
+          is_dispute: false,
+          dispute_reason: null,
+          promises: [],
+          tone_client: 'нейтральный',
+          tone_manager: 'нейтральный',
+          call_outcome: 'консультация',
+        },
+        trigger_phrases: [],
+        recommendations: [],
+        operator_score: null,
+        operator_comment: '',
+        status: 'processing',
+        source: 'hall',
+        hall_source: params.hallSource,
+        audio_url: `/api/megafon-ats/record-proxy?callId=${createdHallCallId}`,
+      });
+      return { callId: createdHallCallId, startedAt: params.startedAt, requiresConfirmation: false };
+    },
+    setArchiveKey: (cid, archiveKey, encrypted) => {
+      const hit = memoryDb.calls.find((c) => c.call_id === cid);
+      if (hit) {
+        hit.hall_archive_s3_key = archiveKey;
+        hit.audio_archive_encrypted = encrypted;
+      }
+    },
+  });
+
+  assert.equal(pollRes.processedCount, 1);
+  const hallCall = memoryDb.calls.find((c) => c.call_id === createdHallCallId)!;
+  assert.ok(hallCall.hall_archive_s3_key?.endsWith('.enc'));
+  assert.equal(hallCall.audio_archive_encrypted, true);
+
+  // Verify the S3 object stored at hall_archive_s3_key is encrypted JSON and NOT readable raw WAV
+  const storedObj = s3Bucket.get(hallCall.hall_archive_s3_key!);
+  assert.ok(storedObj);
+  assert.equal(storedObj!.buffer.toString('utf8').includes('RIFF'), false);
+  const decryptedHall = decryptAudioBufferPayload(storedObj!.buffer);
+  assert.equal(decryptedHall.wasEncrypted, true);
+  assert.equal(decryptedHall.buffer.equals(sampleWav), true);
+
+  const expectedHallArchiveKey = hallCall.hall_archive_s3_key!;
+
+  // Simulate TTL cleanup at 2026-12-09 (records from 2026-11-01 are >30 days old; 2026-12-08 is fresh)
+  const deletedKeys: string[] = [];
+  const cleanupStats = await runCleanup({
+    nowMs: Date.parse('2026-12-09T12:00:00.000Z'),
+    skipS3CallsArchive: true,
+    skipTempFilesCleanup: true,
+    skipConsentCleanup: true,
+    readStoreFn: async () => memoryDb,
+    writeStoreFn: async (nextStore) => {
+      memoryDb = nextStore;
+    },
+    deleteS3Object: async (key) => {
+      deletedKeys.push(key);
+      return s3Bucket.delete(key);
+    },
+  });
+
+  // Expired hall + expired phone + expired pending-asr = 3 S3 objects deleted; fresh call untouched
+  assert.equal(cleanupStats.s3AudioArchivesDeleted, 3);
+  assert.equal(deletedKeys.includes(expectedHallArchiveKey), true);
+  assert.equal(s3Bucket.has(expectedHallArchiveKey), false);
+  assert.equal(hallCall.hall_archive_s3_key, undefined);
+  assert.equal(hallCall.audio_deleted, true);
+  assert.ok(hallCall.audio_archive_deleted_at);
+
+  const expiredPhone = memoryDb.calls.find((c) => c.call_id === 'phone-expired')!;
+  assert.equal(expiredPhone.phone_archive_s3_key, undefined);
+  assert.equal(expiredPhone.pending_asr_s3_key, undefined);
+  assert.equal(expiredPhone.audio_deleted, true);
+
+  const freshPhone = memoryDb.calls.find((c) => c.call_id === 'phone-fresh')!;
+  assert.equal(freshPhone.phone_archive_s3_key, 'salon/data/phone-archive/2026/12/08/phone-fresh_original.mp3.enc');
+  assert.equal(Boolean(freshPhone.audio_deleted), false);
+  assert.equal(s3Bucket.has('salon/data/phone-archive/2026/12/08/phone-fresh_original.mp3.enc'), true);
+  assert.equal(s3Bucket.size, 1); // Only the fresh recording remains in S3 bucket
+});

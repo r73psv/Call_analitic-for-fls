@@ -1,0 +1,772 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  CalendarClock,
+  CheckCircle2,
+  Cloud,
+  FileAudio,
+  HardDriveUpload,
+  Mic,
+  Radio,
+  RefreshCw,
+  ShieldCheck,
+  Upload,
+} from 'lucide-react';
+import { CallRecord, HallAudioSource, UserRole } from '../types.js';
+
+interface HallInboxStatusResponse {
+  s3Configured: boolean;
+  inboxPrefix: string;
+  limits: {
+    maxFileSizeBytes: number;
+    maxFileSizeMb: number;
+    maxSegments: number;
+    segmentSeconds: number;
+    overlapSeconds: number;
+    maxDurationHours: number;
+  };
+  poller: {
+    isPolling: boolean;
+    lastPollAt: string | null;
+    lastPollResult: {
+      polledAt: string;
+      configured: boolean;
+      inboxPrefix: string;
+      scannedCount: number;
+      processedCount: number;
+      awaitingConfirmationCount: number;
+      duplicateCount: number;
+      failedCount: number;
+      error?: string;
+    } | null;
+  };
+  hallCallsCount: number;
+  awaitingConfirmationCount: number;
+  recorderAuthConfigured: boolean;
+  recorderUploadCount: number;
+}
+
+interface BatchUploadItemResult {
+  filename: string;
+  status: 'accepted' | 'awaiting_confirmation' | 'duplicate' | 'rejected';
+  callId?: string;
+  sha256?: string;
+  segmentCount?: number;
+  durationSeconds?: number;
+  startedAt?: string;
+  requiresConfirmation?: boolean;
+  archiveS3Key?: string;
+  error?: string;
+}
+
+interface BatchUploadResponse {
+  success: boolean;
+  summary: {
+    total: number;
+    accepted: number;
+    awaitingConfirmation: number;
+    duplicates: number;
+    rejected: number;
+  };
+  results: BatchUploadItemResult[];
+}
+
+interface HallUploadViewProps {
+  calls: CallRecord[];
+  authToken?: string | null;
+  userRole: UserRole;
+  salonId?: string;
+  onRefreshCalls: () => Promise<void> | void;
+  onSelectCall: (callId: string) => void;
+  onCallUpdated: (call: CallRecord) => void;
+}
+
+function previewParsedFilenameTimestamp(filename: string): string | null {
+  const compact = filename.match(
+    /(?:^|[^0-9])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[_\-\sT]([01]\d|2[0-3])([0-5]\d)([0-5]\d)(?:[^0-9]|$)/
+  );
+  const sep = filename.match(
+    /(?:^|[^0-9])(20\d{2})[-._](0[1-9]|1[0-2])[-._](0[1-9]|[12]\d|3[01])[_\-\sT]([01]\d|2[0-3])[-.:]([0-5]\d)[-.:]([0-5]\d)(?:[^0-9]|$)/
+  );
+  const m = compact || sep;
+  if (!m) return null;
+  return `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6]}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} КБ`;
+}
+
+function formatDurationRu(seconds?: number): string {
+  if (!seconds || seconds <= 0) return '—';
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = Math.round(seconds % 60);
+  if (h > 0) return `${h} ч ${String(m).padStart(2, '0')} мин`;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export function HallUploadView({
+  calls,
+  authToken,
+  userRole,
+  salonId,
+  onRefreshCalls,
+  onSelectCall,
+  onCallUpdated,
+}: HallUploadViewProps) {
+  const [hallSource, setHallSource] = useState<HallAudioSource>('dictaphone');
+  const [hallId, setHallId] = useState<string>('hall-1');
+  const [deviceId, setDeviceId] = useState<string>('REC-01');
+  const [fallbackStartedAt, setFallbackStartedAt] = useState<string>('');
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [isUploading, setIsUploading] = useState<boolean>(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [batchResult, setBatchResult] = useState<BatchUploadResponse | null>(null);
+
+  const [inboxStatus, setInboxStatus] = useState<HallInboxStatusResponse | null>(null);
+  const [isPollingInbox, setIsPollingInbox] = useState<boolean>(false);
+  const [pollError, setPollError] = useState<string | null>(null);
+
+  const [confirmInputs, setConfirmInputs] = useState<Record<string, string>>({});
+  const [confirmBusyId, setConfirmBusyId] = useState<string | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+
+  const awaitingConfirmationCalls = useMemo(
+    () =>
+      calls.filter(
+        (c) =>
+          c.source === 'hall' &&
+          (c.requires_confirmation === true || c.started_at_parse_status === 'manual_required')
+      ),
+    [calls]
+  );
+
+  const recentHallCalls = useMemo(
+    () => calls.filter((c) => c.source === 'hall').slice(0, 8),
+    [calls]
+  );
+
+  const buildAuthHeaders = (): Record<string, string> => {
+    const headers: Record<string, string> = {
+      'x-user-role': userRole,
+    };
+    if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+    if (salonId) headers['x-salon-id'] = salonId;
+    return headers;
+  };
+
+  const loadInboxStatus = async () => {
+    try {
+      const res = await fetch('/api/hall/inbox/status', {
+        headers: buildAuthHeaders(),
+      });
+      if (!res.ok) return;
+      const data: HallInboxStatusResponse = await res.json();
+      setInboxStatus(data);
+    } catch {
+      // silent background refresh
+    }
+  };
+
+  useEffect(() => {
+    loadInboxStatus();
+  }, [authToken, userRole, salonId]);
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = Array.from(e.target.files || []);
+    setSelectedFiles(fileList);
+    setUploadError(null);
+    setBatchResult(null);
+  };
+
+  const handleBatchUpload = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (selectedFiles.length === 0 || isUploading) return;
+
+    setIsUploading(true);
+    setUploadError(null);
+    setBatchResult(null);
+
+    try {
+      const formData = new FormData();
+      formData.append('hall_source', hallSource);
+      if (hallId.trim()) formData.append('hall_id', hallId.trim());
+      if (deviceId.trim()) formData.append('device_id', deviceId.trim());
+      if (fallbackStartedAt.trim()) {
+        const dt = new Date(fallbackStartedAt);
+        if (!isNaN(dt.getTime())) {
+          formData.append('started_at', dt.toISOString());
+        }
+      }
+      for (const f of selectedFiles) {
+        formData.append('files', f);
+      }
+
+      const res = await fetch('/api/hall/audio/batch', {
+        method: 'POST',
+        headers: buildAuthHeaders(),
+        body: formData,
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setUploadError(data?.error || `Ошибка загрузки (HTTP ${res.status})`);
+        return;
+      }
+
+      setBatchResult(data as BatchUploadResponse);
+      setSelectedFiles([]);
+      await onRefreshCalls();
+      await loadInboxStatus();
+    } catch (err: any) {
+      setUploadError(err?.message || 'Сетевая ошибка при отправке файлов.');
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  const handleManualPollInbox = async () => {
+    if (isPollingInbox) return;
+    setIsPollingInbox(true);
+    setPollError(null);
+    try {
+      const res = await fetch('/api/hall/inbox/poll', {
+        method: 'POST',
+        headers: buildAuthHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPollError(data?.error || `Ошибка опроса (HTTP ${res.status})`);
+        return;
+      }
+      await onRefreshCalls();
+      await loadInboxStatus();
+    } catch (err: any) {
+      setPollError(err?.message || 'Ошибка опроса S3 hall-inbox/.');
+    } finally {
+      setIsPollingInbox(false);
+    }
+  };
+
+  const handleConfirmStartedAt = async (call: CallRecord) => {
+    const rawVal = confirmInputs[call.call_id] || '';
+    if (!rawVal.trim()) {
+      setConfirmError('Укажите дату и время начала записи перед подтверждением.');
+      return;
+    }
+    const parsed = new Date(rawVal);
+    if (isNaN(parsed.getTime())) {
+      setConfirmError('Некорректная дата/время.');
+      return;
+    }
+
+    setConfirmBusyId(call.call_id);
+    setConfirmError(null);
+    try {
+      const res = await fetch(`/api/hall/audio/${encodeURIComponent(call.call_id)}/confirm`, {
+        method: 'POST',
+        headers: {
+          ...buildAuthHeaders(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ started_at: parsed.toISOString() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setConfirmError(data?.error || `Ошибка подтверждения (HTTP ${res.status})`);
+        return;
+      }
+      if (data?.call) {
+        onCallUpdated(data.call as CallRecord);
+      }
+      await onRefreshCalls();
+      await loadInboxStatus();
+    } catch (err: any) {
+      setConfirmError(err?.message || 'Ошибка сети при подтверждении.');
+    } finally {
+      setConfirmBusyId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-6 text-left" id="hall-upload-workspace">
+      {/* Header strip — unboxed typographic hierarchy */}
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-4 border-b border-slate-200">
+        <div>
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Источник аудио: Зал (диктофон и петличка)
+          </p>
+          <h2 className="text-xl font-bold text-slate-900 mt-1">
+            Приём зальных записей
+          </h2>
+          <p className="text-xs text-slate-500 mt-1">
+            Пакетная ручная загрузка WAV/MP3 и автоматический беспроводной инбокс Timeweb S3 (<span className="font-mono text-slate-700">{inboxStatus?.inboxPrefix || 'hall-inbox/'}</span>).
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-slate-600 tabular-nums">
+          <span>Лимит: <strong className="text-slate-900">{inboxStatus?.limits?.maxFileSizeMb || 200} МБ</strong> / файл</span>
+          <span className="text-slate-300">·</span>
+          <span>До <strong className="text-slate-900">{inboxStatus?.limits?.maxSegments || 40}</strong> сегментов</span>
+          <span className="text-slate-300">·</span>
+          <span>Макс. длительность <strong className="text-slate-900">{inboxStatus?.limits?.maxDurationHours || 13} ч</strong></span>
+          <span className="text-slate-300">·</span>
+          <span>Дедупликация <strong className="text-slate-900">SHA-256</strong></span>
+        </div>
+      </div>
+
+      {/* Main grid: Manual Upload (left) + S3 Inbox Monitor (right) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Manual batch upload form */}
+        <form
+          onSubmit={handleBatchUpload}
+          className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5 space-y-5"
+          id="hall-manual-batch-form"
+        >
+          <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-100">
+            <div className="flex items-center gap-2">
+              <HardDriveUpload className="w-4 h-4 text-emerald-600" />
+              <h3 className="text-sm font-bold text-slate-900">Ручная пакетная загрузка (WAV / MP3)</h3>
+            </div>
+            <span className="text-[11px] font-mono text-slate-400">POST /api/hall/audio/batch</span>
+          </div>
+
+          {/* Hall source selector */}
+          <div className="space-y-1.5">
+            <label className="block text-xs font-semibold text-slate-700">
+              Тип устройства записи (<span className="font-mono">hall_source</span>)
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                id="hall-source-dictaphone"
+                onClick={() => setHallSource('dictaphone')}
+                className={`px-3.5 py-2.5 rounded-lg border text-xs font-semibold flex items-center gap-2 transition-colors ${
+                  hallSource === 'dictaphone'
+                    ? 'bg-emerald-50 border-emerald-600 text-emerald-900'
+                    : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <Radio className="w-4 h-4 shrink-0" />
+                <span>Диктофон (стойка ресепшен)</span>
+              </button>
+              <button
+                type="button"
+                id="hall-source-petlichka"
+                onClick={() => setHallSource('petlichka')}
+                className={`px-3.5 py-2.5 rounded-lg border text-xs font-semibold flex items-center gap-2 transition-colors ${
+                  hallSource === 'petlichka'
+                    ? 'bg-emerald-50 border-emerald-600 text-emerald-900'
+                    : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <Mic className="w-4 h-4 shrink-0" />
+                <span>Петличка (мастер / администратор)</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Metadata inputs */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label htmlFor="hall-id-input" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                Зона / зал (<span className="font-mono">hall_id</span>)
+              </label>
+              <input
+                id="hall-id-input"
+                type="text"
+                value={hallId}
+                onChange={(e) => setHallId(e.target.value)}
+                placeholder="hall-1"
+                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+            <div>
+              <label htmlFor="device-id-input" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                Устройство (<span className="font-mono">device_id</span>)
+              </label>
+              <input
+                id="device-id-input"
+                type="text"
+                value={deviceId}
+                onChange={(e) => setDeviceId(e.target.value)}
+                placeholder="REC-01"
+                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+            <div>
+              <label htmlFor="fallback-started-at-input" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                Запасной <span className="font-mono">started_at</span>
+              </label>
+              <input
+                id="fallback-started-at-input"
+                type="datetime-local"
+                value={fallbackStartedAt}
+                onChange={(e) => setFallbackStartedAt(e.target.value)}
+                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-500"
+                title="Используется, если в имени файла нет штампа времени вида REC_20261207_091530.wav"
+              />
+            </div>
+          </div>
+
+          {/* Multi-file picker */}
+          <div className="space-y-2">
+            <label
+              htmlFor="hall-files-input"
+              className="flex flex-col items-center justify-center gap-2 border-2 border-dashed border-slate-200 hover:border-emerald-400 rounded-xl p-6 cursor-pointer bg-slate-50/50 transition-colors"
+            >
+              <Upload className="w-6 h-6 text-slate-400" />
+              <div className="text-xs font-semibold text-slate-700">
+                Выберите один или несколько файлов WAV / MP3
+              </div>
+              <div className="text-[11px] text-slate-400 text-center">
+                Дата начала автоматически считывается из имени вида <span className="font-mono text-slate-600">REC_20261207_091530.wav</span>. Если дата не распознана — файл перейдёт в статус «Требует подтверждения».
+              </div>
+              <input
+                id="hall-files-input"
+                type="file"
+                multiple
+                accept=".wav,.mp3,audio/wav,audio/mpeg"
+                onChange={handleFileChange}
+                className="sr-only"
+              />
+            </label>
+
+            {selectedFiles.length > 0 && (
+              <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 text-xs">
+                {selectedFiles.map((file, idx) => {
+                  const parsedPreview = previewParsedFilenameTimestamp(file.name);
+                  const overSize = file.size > 200 * 1024 * 1024;
+                  return (
+                    <div key={`${file.name}-${idx}`} className="px-3 py-2 flex items-center justify-between gap-3">
+                      <div className="min-w-0 flex items-center gap-2">
+                        <FileAudio className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        <span className="font-medium text-slate-800 truncate">{file.name}</span>
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0 tabular-nums text-[11px]">
+                        <span className={overSize ? 'text-rose-600 font-semibold' : 'text-slate-500'}>
+                          {formatBytes(file.size)}
+                        </span>
+                        <span className="text-slate-300">·</span>
+                        {parsedPreview ? (
+                          <span className="font-mono text-emerald-700">{parsedPreview}</span>
+                        ) : fallbackStartedAt ? (
+                          <span className="text-slate-600">Ручной fallback</span>
+                        ) : (
+                          <span className="text-amber-700 font-medium">Требует подтверждения</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {uploadError && (
+            <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{uploadError}</span>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-3 pt-1">
+            <span className="text-[11px] text-slate-400">
+              Все загрузки и ошибки фиксируются в SystemLogs и проверяются по SHA-256.
+            </span>
+            <button
+              type="submit"
+              id="hall-batch-submit-btn"
+              disabled={selectedFiles.length === 0 || isUploading}
+              className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-2 transition-colors shrink-0"
+            >
+              {isUploading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+              <span>{isUploading ? 'Загрузка и проверка...' : `Загрузить (${selectedFiles.length})`}</span>
+            </button>
+          </div>
+
+          {/* Batch response table */}
+          {batchResult && (
+            <div className="pt-4 border-t border-slate-100 space-y-2.5" id="hall-batch-results">
+              <div className="text-xs font-semibold text-slate-700 flex flex-wrap gap-3 tabular-nums">
+                <span>Всего: {batchResult.summary.total}</span>
+                <span className="text-emerald-700">В обработке: {batchResult.summary.accepted}</span>
+                <span className="text-amber-700">Ожидают started_at: {batchResult.summary.awaitingConfirmation}</span>
+                <span className="text-slate-500">Дубликаты: {batchResult.summary.duplicates}</span>
+                <span className="text-rose-700">Отклонено: {batchResult.summary.rejected}</span>
+              </div>
+              <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 text-xs">
+                {batchResult.results.map((item, i) => (
+                  <div key={`${item.filename}-${i}`} className="px-3 py-2 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="font-medium text-slate-800 truncate">{item.filename}</div>
+                      {item.error && <div className="text-[11px] text-rose-600 mt-0.5">{item.error}</div>}
+                      {item.sha256 && (
+                        <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                          SHA-256: {item.sha256.slice(0, 16)}…
+                          {item.segmentCount ? ` · ${item.segmentCount} сегм.` : ''}
+                          {item.archiveS3Key ? ' · S3 архив' : ''}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span
+                        className={`text-[11px] font-semibold ${
+                          item.status === 'accepted'
+                            ? 'text-emerald-700'
+                            : item.status === 'awaiting_confirmation'
+                            ? 'text-amber-700'
+                            : item.status === 'duplicate'
+                            ? 'text-slate-500'
+                            : 'text-rose-700'
+                        }`}
+                      >
+                        {item.status === 'accepted'
+                          ? 'Принят в конвейер'
+                          : item.status === 'awaiting_confirmation'
+                          ? 'Требует подтверждения'
+                          : item.status === 'duplicate'
+                          ? 'Дубликат'
+                          : 'Отклонён'}
+                      </span>
+                      {item.callId && (
+                        <button
+                          type="button"
+                          onClick={() => onSelectCall(item.callId!)}
+                          className="px-2 py-1 text-[11px] font-semibold border border-slate-200 rounded hover:bg-slate-50 text-slate-700"
+                        >
+                          Открыть
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </form>
+
+        {/* S3 Inbox Monitor */}
+        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between space-y-5">
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <Cloud className="w-4 h-4 text-sky-600" />
+                <h3 className="text-sm font-bold text-slate-900">Беспроводной S3-инбокс</h3>
+              </div>
+              <span className="text-[11px] font-mono text-slate-500">поллер: 5 мин</span>
+            </div>
+
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-xs">
+              <div>
+                <dt className="text-[11px] text-slate-400">Путь в бакете Timeweb</dt>
+                <dd className="font-mono font-semibold text-slate-800 mt-0.5">
+                  {inboxStatus?.inboxPrefix || 'hall-inbox/'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] text-slate-400">S3 интеграция</dt>
+                <dd className={`font-semibold mt-0.5 ${inboxStatus?.s3Configured ? 'text-emerald-700' : 'text-amber-700'}`}>
+                  {inboxStatus?.s3Configured ? 'Подключено' : 'Не настроено в S3 Timeweb'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] text-slate-400">Ключ рекордера (152-ФЗ)</dt>
+                <dd className={`font-semibold mt-0.5 ${inboxStatus?.recorderAuthConfigured ? 'text-emerald-700' : 'text-slate-600'}`}>
+                  {inboxStatus?.recorderAuthConfigured
+                    ? `Активен (${inboxStatus.recorderUploadCount} загрузок)`
+                    : 'Не выдан в админке'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[11px] text-slate-400">Записей из зала в базе</dt>
+                <dd className="font-semibold text-slate-800 tabular-nums mt-0.5">
+                  {inboxStatus?.hallCallsCount ?? calls.filter((c) => c.source === 'hall').length}
+                </dd>
+              </div>
+            </dl>
+
+            <div className="p-3 rounded-lg bg-slate-50 border border-slate-100 text-[11px] text-slate-600 space-y-1">
+              <div className="font-semibold text-slate-800">Жизненный цикл файла в S3:</div>
+              <div>1. Новый файл в <span className="font-mono">{inboxStatus?.inboxPrefix || 'hall-inbox/'}</span> проверяется (WAV/MP3, 200 МБ, SHA-256, &le;13 ч, &le;40 сегм.).</div>
+              <div>2. Валидный файл переносится в <span className="font-mono">processing/</span>, передаётся в конвейер и затем перемещается в архивную структуру.</div>
+              <div>3. Ошибочные и дублирующиеся файлы переносятся в <span className="font-mono">failed/</span> с записью в <span className="font-mono">SystemLogs</span>.</div>
+            </div>
+
+            {inboxStatus?.poller?.lastPollAt && (
+              <div className="text-[11px] text-slate-500 space-y-1 tabular-nums">
+                <div>
+                  Последний опрос: <span className="font-medium text-slate-700">{new Date(inboxStatus.poller.lastPollAt).toLocaleString('ru-RU')}</span>
+                </div>
+                {inboxStatus.poller.lastPollResult && (
+                  <div className="text-slate-600">
+                    Найдено: {inboxStatus.poller.lastPollResult.scannedCount} · Принято: {inboxStatus.poller.lastPollResult.processedCount} · Дубли: {inboxStatus.poller.lastPollResult.duplicateCount} · Ошибки: {inboxStatus.poller.lastPollResult.failedCount}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {pollError && (
+              <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-700">
+                {pollError}
+              </div>
+            )}
+          </div>
+
+          {(userRole === 'admin' || userRole === 'manager') && (
+            <button
+              type="button"
+              id="hall-inbox-poll-btn"
+              onClick={handleManualPollInbox}
+              disabled={isPollingInbox || !inboxStatus?.s3Configured}
+              className="w-full px-3.5 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-800 flex items-center justify-center gap-2 transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isPollingInbox ? 'animate-spin' : ''}`} />
+              <span>{isPollingInbox ? 'Опрос hall-inbox/...' : 'Проверить S3 hall-inbox/ сейчас'}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Confirmation Queue (when started_at couldn't be parsed from filename) */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden" id="hall-confirmation-queue">
+        <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <CalendarClock className="w-4 h-4 text-amber-600" />
+            <h3 className="text-sm font-bold text-slate-900">
+              Записи в статусе «Требует подтверждения» ({awaitingConfirmationCalls.length})
+            </h3>
+          </div>
+          <span className="text-[11px] text-slate-400">
+            Укажите время начала записи (<span className="font-mono">started_at</span>), если имя файла не содержит дату
+          </span>
+        </div>
+
+        {confirmError && (
+          <div className="mx-5 mt-3 p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
+            {confirmError}
+          </div>
+        )}
+
+        {awaitingConfirmationCalls.length === 0 ? (
+          <div className="p-6 text-center text-xs text-slate-400">
+            <CheckCircle2 className="w-5 h-5 text-emerald-500 mx-auto mb-1.5" />
+            Все зальные записи имеют подтверждённое время начала.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {awaitingConfirmationCalls.map((call) => (
+              <div
+                key={call.call_id}
+                className="px-5 py-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs"
+                id={`hall-confirm-row-${call.call_id}`}
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-semibold text-slate-900 flex flex-wrap items-center gap-2">
+                    <span className="truncate">{call.original_filename || call.call_id}</span>
+                    <span className="text-slate-400 font-normal">
+                      {call.hall_source === 'petlichka' ? 'Петличка' : 'Диктофон'}
+                      {call.hall_id ? ` · ${call.hall_id}` : ''}
+                      {call.device_id ? ` · ${call.device_id}` : ''}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                    {formatDurationRu(call.duration_seconds)}
+                    {call.segment_count ? ` · ${call.segment_count} сегм.` : ''}
+                    {call.audio_sha256 ? ` · SHA-256 ${call.audio_sha256.slice(0, 12)}…` : ''}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <input
+                    type="datetime-local"
+                    value={confirmInputs[call.call_id] || ''}
+                    onChange={(e) =>
+                      setConfirmInputs((prev) => ({ ...prev, [call.call_id]: e.target.value }))
+                    }
+                    className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-500"
+                    aria-label={`Время начала для ${call.original_filename || call.call_id}`}
+                  />
+                  <button
+                    type="button"
+                    disabled={confirmBusyId === call.call_id}
+                    onClick={() => handleConfirmStartedAt(call)}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold transition-colors"
+                  >
+                    {confirmBusyId === call.call_id ? 'Сохранение...' : 'Подтвердить'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSelectCall(call.call_id)}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium"
+                  >
+                    Карточка
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Recent hall recordings compact list */}
+      {recentHallCalls.length > 0 && (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-5 py-3 border-b border-slate-100 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-emerald-600" />
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                Последние зальные записи
+              </h3>
+            </div>
+            <span className="text-[11px] text-slate-400">Показано: {recentHallCalls.length}</span>
+          </div>
+          <div className="divide-y divide-slate-100 text-xs">
+            {recentHallCalls.map((call) => (
+              <div
+                key={call.call_id}
+                className="px-5 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50/70 cursor-pointer"
+                onClick={() => onSelectCall(call.call_id)}
+              >
+                <div className="min-w-0">
+                  <div className="font-medium text-slate-800 truncate">
+                    {call.original_filename || call.call_id}
+                    <span className="text-slate-400 font-normal ml-2">
+                      {call.hall_source === 'petlichka' ? 'Петличка' : 'Диктофон'}
+                      {call.hall_id ? ` · ${call.hall_id}` : ''}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400 tabular-nums">
+                    {new Date(call.timestamp).toLocaleString('ru-RU')} · {formatDurationRu(call.duration_seconds)} · {call.hall_ingestion_channel === 's3_inbox' ? 'S3 hall-inbox/' : 'Ручная загрузка'}
+                  </div>
+                </div>
+                <div className="text-[11px] font-semibold shrink-0">
+                  {call.requires_confirmation ? (
+                    <span className="text-amber-700">Требует подтверждения</span>
+                  ) : call.status === 'processing' ? (
+                    <span className="text-blue-700">Обработка</span>
+                  ) : call.status === 'completed' ? (
+                    <span className="text-emerald-700">
+                      Готово{call.operator_score !== null && call.operator_score !== undefined ? ` · ${call.operator_score}/10` : ''}
+                    </span>
+                  ) : (
+                    <span className="text-slate-600">{call.transcription_status || call.status}</span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

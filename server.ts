@@ -35,7 +35,15 @@ import {
   ASR_SERVICE_UNAVAILABLE_STATUS_LABEL,
   ASR_CLIENT_FRIENDLY_WAITING_TEXT,
 } from './src/services/gigaam-asr.js';
-import { savePendingTranscriptionAudio, loadPendingTranscriptionAudio, deletePendingTranscriptionAudio } from './src/services/s3-archive.js';
+import {
+  savePendingTranscriptionAudio,
+  loadPendingTranscriptionAudio,
+  deletePendingTranscriptionAudio,
+  uploadEncryptedAudioOriginalToS3,
+  downloadEncryptedAudioOriginalFromS3,
+  buildPhoneArchiveS3Key,
+  getArchiveS3Client,
+} from './src/services/s3-archive.js';
 import { analyzeWithRetry, getGigaChatQueueStatus, extractEssenceDetails, formatSummaryWithEssence, generateNextStepsWithAI, isMasterNameValid, clarifyCallContextWithGigaChat, extractStructuredCallSummary, extractCallEvaluation, harmonizeMistakesAndEvaluation, filterOutdatedReminderMistakes, reconcileMistakesWithCriteria, generateLocalFallbackAnalysis, clearCrmMastersCache } from './src/services/gigachat.js';
 import { clearYclientsCache, fetchYclientsMasters, isYclientsDailySyncDue, normalizeYclientsSyncTime, getYclientsMastersSyncStatus, getEffectiveYclientsConfig, getPersistedYclientsMasterNames } from './src/services/yclients.js';
 import { matchMasterToYclientsList } from './src/services/masterMatcher.js';
@@ -66,6 +74,9 @@ import { consentsRouter } from './src/routes/consents.js';
 import { settingsRouter } from './src/routes/settings.js';
 import { authRouter, adminUsersRouter, getCurrentUserRole, getCurrentUser, logAccess, requireRole } from './src/routes/auth.js';
 import { adminRouter } from './src/routes/admin.js';
+import { createHallRouter, buildAndStoreHallCallRecord } from './src/routes/hall.js';
+import { runHallInboxPollCycle } from './src/services/hallInboxPoller.js';
+import { HALL_INBOX_POLL_INTERVAL_MS, getHallInboxPrefix } from './src/services/hallAudioIngestion.js';
 import {
   aggregateDailyCallsReport,
   formatVkDailyReportMessage,
@@ -714,6 +725,7 @@ function isTechnicalFailedCall(call: any): boolean {
     call.is_answered === false ||
     call.status === 'missed' ||
     call.status === 'needs_transcription' ||
+    call.requires_confirmation === true ||
     call.asr_fail_reason === 'service_unavailable'
   ) {
     return false;
@@ -2269,6 +2281,82 @@ function readAudioFromCache(callId?: string | null, audioUrl?: string | null): {
   return null;
 }
 
+function inferAudioExtensionFromMime(mimeType?: string): string {
+  const m = (mimeType || '').toLowerCase();
+  if (m.includes('wav')) return 'wav';
+  if (m.includes('ogg') || m.includes('opus')) return 'ogg';
+  if (m.includes('webm')) return 'webm';
+  if (m.includes('mp4') || m.includes('m4a')) return 'm4a';
+  return 'mp3';
+}
+
+/**
+ * Шифрует оригинал телефонного звонка AES-256-GCM (.enc) и сохраняет в S3 (phone-archive/) по единому регламенту 152-ФЗ с зальными записями.
+ * Коллизии исключены уникальным call_id в составе ключа. Не прерывает конвейер при ошибке или отключённом S3.
+ */
+async function archivePhoneCallOriginalIfNeeded(
+  callId: string | undefined,
+  audioBuffer: Buffer,
+  mimeType: string
+): Promise<string | undefined> {
+  if (!callId || !audioBuffer || audioBuffer.length === 0) return undefined;
+  const s3Info = getArchiveS3Client();
+  if (!s3Info) return undefined;
+
+  try {
+    const db = readDb();
+    const callIdx = (db.calls || []).findIndex((c: CallRecord) => c.call_id === callId);
+    if (callIdx === -1) return undefined;
+    const call: CallRecord = db.calls[callIdx];
+
+    if (call.source === 'hall' || call.phone_archive_s3_key || call.audio_deleted || call.audio_archive_deleted_at) {
+      return call.phone_archive_s3_key;
+    }
+
+    const ext = inferAudioExtensionFromMime(mimeType);
+    const s3Key = buildPhoneArchiveS3Key({
+      keyPrefix: s3Info.keyPrefix,
+      timestamp: call.timestamp,
+      callId,
+      ext,
+    });
+    const sha256 = crypto.createHash('sha256').update(audioBuffer).digest('hex');
+
+    const uploaded = await uploadEncryptedAudioOriginalToS3({
+      s3Key,
+      buffer: audioBuffer,
+      mimeType,
+      originalFilename: `${callId}.${ext}`,
+      sha256,
+      metadata: {
+        source: 'phone',
+        'call-id': callId,
+        sha256,
+      },
+    });
+
+    const latestDb = readDb();
+    const latestIdx = (latestDb.calls || []).findIndex((c: CallRecord) => c.call_id === callId);
+    if (latestIdx !== -1 && !latestDb.calls[latestIdx].phone_archive_s3_key) {
+      latestDb.calls[latestIdx].phone_archive_s3_key = uploaded.s3Key;
+      latestDb.calls[latestIdx].audio_archive_encrypted = true;
+      if (!latestDb.calls[latestIdx].audio_sha256) {
+        latestDb.calls[latestIdx].audio_sha256 = sha256;
+      }
+      writeDb(latestDb);
+    }
+
+    return uploaded.s3Key;
+  } catch (err: any) {
+    appendLog(
+      'warning',
+      'megafon',
+      `[Phone S3 Encrypt] Не удалось зашифровать и сохранить оригинал звонка ${callId} в S3: ${err?.message || err}`
+    );
+    return undefined;
+  }
+}
+
 // Download remote audio recording from Megafon VATS and encode as base64
 async function downloadAudioAsBase64(url: string, token?: string, callId?: string): Promise<{ data: string; mimeType: string } | null> {
   try {
@@ -2285,6 +2373,9 @@ async function downloadAudioAsBase64(url: string, token?: string, callId?: strin
     // Check local cache first if callId/url already downloaded
     const cached = readAudioFromCache(callId, url);
     if (cached) {
+      if (callId) {
+        await archivePhoneCallOriginalIfNeeded(callId, cached.buffer, cached.mimeType);
+      }
       return { data: cached.buffer.toString('base64'), mimeType: cached.mimeType };
     }
 
@@ -2381,6 +2472,9 @@ async function downloadAudioAsBase64(url: string, token?: string, callId?: strin
 
           const mimeType = contentType.includes('audio') ? contentType.split(';')[0] : 'audio/mpeg';
           saveAudioToCache(buffer, mimeType, callId, url);
+          if (callId) {
+            await archivePhoneCallOriginalIfNeeded(callId, buffer, mimeType);
+          }
           appendLog('success', 'megafon', `Аудиозапись успешно загружена (${buffer.length} байт).`);
           return {
             data: buffer.toString('base64'),
@@ -3594,6 +3688,13 @@ app.get('/api/megafon-ats/record-proxy', async (req, res) => {
   try {
     const db = readDb();
     const authCtx = getMegafonAuthContext(db);
+
+    if (queryCallId) {
+      const existingById = (db.calls || []).find((c: any) => c.call_id === queryCallId);
+      if (existingById?.audio_deleted || existingById?.audio_archive_deleted_at) {
+        return res.status(410).send('Аудиозапись удалена по истечении срока хранения (152-ФЗ)');
+      }
+    }
 
     // Check if call is already in cache
     const cached = readAudioFromCache(queryCallId, audioUrl);
@@ -4971,6 +5072,104 @@ app.get('/api/calls/:id', (req, res) => {
   res.json(callCopy);
 });
 
+// 2.0005. DECRYPT & DOWNLOAD S3 ENCRYPTED AUDIO ORIGINAL (.enc, AES-256-GCM) — Strictly Admin/Manager only + SystemLogs/AccessLog audit
+app.get('/api/calls/:id/audio-original', requireRole(['admin', 'manager']), async (req, res) => {
+  try {
+    const currentUser = getCurrentUser(req);
+    if (!currentUser) {
+      return res.status(401).json({ error: 'Требуется авторизация для доступа к аудиоархиву.' });
+    }
+
+    const db = readDb();
+    const baseIsolationCtx = getSalonIsolationContext(db);
+    const salonAuth = resolveAuthorizedSalonId({
+      userSalonId: currentUser.salon_id,
+      requestedSalonId: extractRequestedSalonId(req),
+      instanceSalonId: baseIsolationCtx.salonId,
+    });
+    if (!salonAuth.allowed) {
+      return res.status(salonAuth.httpStatus || 403).json({
+        error: salonAuth.error || 'Доступ к аудиоархиву другого салона запрещён.',
+      });
+    }
+
+    const isolationCtx: SalonIsolationContext = {
+      ...baseIsolationCtx,
+      salonId: salonAuth.effectiveSalonId,
+    };
+    const call: CallRecord | undefined = db.calls.find((c: any) => c.call_id === req.params.id);
+    if (!call || !validateCallBelongsToSalon(call, isolationCtx).belongs) {
+      return res.status(404).json({ error: 'Запись не найдена.' });
+    }
+
+    if (call.audio_deleted || call.audio_archive_deleted_at) {
+      return res.status(410).json({
+        error: 'Аудиооригинал удалён из S3 по истечении срока хранения TTL_AUDIO_DAYS (152-ФЗ).',
+      });
+    }
+
+    const archiveKey =
+      call.source === 'hall'
+        ? call.hall_archive_s3_key
+        : call.phone_archive_s3_key || call.pending_asr_s3_key;
+
+    if (!archiveKey) {
+      return res.status(404).json({
+        error: 'Для данной записи отсутствует зашифрованный архив оригинала в S3.',
+      });
+    }
+
+    const fallbackMime =
+      call.original_filename?.toLowerCase().endsWith('.wav') || call.source === 'hall'
+        ? 'audio/wav'
+        : 'audio/mpeg';
+    const decrypted = await downloadEncryptedAudioOriginalFromS3(archiveKey, fallbackMime);
+
+    const ext = inferAudioExtensionFromMime(decrypted.mimeType || fallbackMime);
+    const rawName = path.basename(
+      decrypted.originalFilename || call.original_filename || `${call.call_id}.${ext}`
+    );
+    const safeDownloadName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_') || `${call.call_id}.${ext}`;
+    const logModule = call.source === 'hall' ? 'hall' : 'megafon';
+
+    appendLog(
+      'info',
+      logModule,
+      `[S3 Decrypt Access] Пользователь ${currentUser.username} (${currentUser.role}) расшифровал оригинал ${call.source === 'hall' ? 'зальной записи' : 'звонка'} ${call.call_id}.`,
+      `s3Key=${archiveKey}, encrypted=${decrypted.wasEncrypted}, IP=${req.ip || '127.0.0.1'}`
+    );
+
+    await logAccess(
+      currentUser.username,
+      'read',
+      `Расшифровка аудиооригинала ${call.call_id} из S3`,
+      req.ip || '127.0.0.1',
+      {
+        category: 'call',
+        role: currentUser.role,
+        userId: currentUser.id,
+        details: `source=${call.source || 'phone'}, s3Key=${archiveKey}, sizeBytes=${decrypted.buffer.length}, encrypted=${decrypted.wasEncrypted}`,
+      }
+    );
+
+    res.setHeader('Content-Type', decrypted.mimeType || fallbackMime);
+    res.setHeader('Content-Length', String(decrypted.buffer.length));
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${encodeURIComponent(safeDownloadName)}"`
+    );
+    return res.send(decrypted.buffer);
+  } catch (err: any) {
+    appendLog(
+      'error',
+      'system',
+      `[S3 Decrypt Error] Ошибка расшифровки оригинала записи ${req.params.id}: ${err?.message || err}`
+    );
+    return res.status(500).json({ error: err?.message || 'Ошибка расшифровки аудиооригинала из S3.' });
+  }
+});
+
 // 2.001. DELETE SINGLE CALL
 app.delete('/api/calls/:id', (req, res) => {
   const actingUser = getCurrentUser(req);
@@ -6160,6 +6359,10 @@ async function performCallReanalysis(
       } else {
         audioDownloadFailed = true;
       }
+    }
+
+    if (audioBase64 && call.source !== 'hall' && !call.phone_archive_s3_key && !call.audio_deleted) {
+      await archivePhoneCallOriginalIfNeeded(callId, Buffer.from(audioBase64.data, 'base64'), audioBase64.mimeType);
     }
 
     const activeStt = resolveActiveSttProvider(options?.sttProvider);
@@ -7570,8 +7773,149 @@ app.get('/api/stats', (req, res) => {
   res.json(stats);
 });
 
+// Helper bridge for Hall Audio Ingestion (manual batch upload + wireless S3 hall-inbox/ poller)
+function triggerHallCallPipelineAsync(callId: string): void {
+  const bootDb = readDb();
+  const defaultModel = bootDb.config?.default_gigachat_model || process.env.GIGACHAT_MODEL || 'GigaChat:Ultra';
+  setImmediate(() => {
+    performCallReanalysis(callId, defaultModel, { forceRetranscribe: true }).catch((err: any) => {
+      console.error(`[Hall Pipeline] Ошибка фоновой обработки записи ${callId}:`, err?.message || err);
+    });
+  });
+}
+
+async function sendHallVkAlertMessage(message: string): Promise<void> {
+  try {
+    const db = readDb();
+    const creds: any = db.config?.credentials || {};
+    const vkCfg: any = db.config?.vk || {};
+    const token = (vkCfg.token || creds.vkToken || process.env.VK_TOKEN || '').trim();
+    const chatId = (vkCfg.chatId || creds.vkChatId || process.env.VK_CHAT_ID || '').trim();
+    if (!token || !chatId) {
+      appendLog('warning', 'vk', '[Hall Alert] Пропущена отправка алерта >13ч в VK (не заданы VK_TOKEN / VK_CHAT_ID).');
+      return;
+    }
+    const res = await sendVkTextMessage(message, token, chatId);
+    if (!res.success) {
+      appendLog('error', 'vk', `[Hall Alert] Ошибка отправки алерта в VK: ${res.error || 'неизвестно'}`);
+    } else {
+      appendLog('info', 'vk', '[Hall Alert] Отправлен алерт в VK о превышении лимита 13 часов.');
+    }
+  } catch (err: any) {
+    appendLog('error', 'vk', `[Hall Alert] Сбой отправки алерта в VK: ${err?.message || err}`);
+  }
+}
+
+function executeHallInboxPoll() {
+  return runHallInboxPollCycle({
+    getExistingCalls: () => {
+      const db = readDb();
+      return Array.isArray(db.calls) ? db.calls : [];
+    },
+    getSalonName: () => {
+      const db = readDb();
+      return resolveSalonName({
+        envSalonName: getEnvValue('SALON_NAME'),
+        configSalonName: db.config?.salonName,
+        credentialsSalonName: db.config?.credentials?.salonName,
+      });
+    },
+    getInboxPrefix: () => {
+      const db = readDb();
+      return getHallInboxPrefix(getEnvValue('HALL_INBOX_PREFIX') || db.config?.credentials?.hallInboxPrefix);
+    },
+    appendLog: (type, module, message, details) => appendLog(type, module as any, message, details),
+    sendVkAlert: sendHallVkAlertMessage,
+    ingestValidatedFile: async (params) => {
+      const db = readDb();
+      const salonName = resolveSalonName({
+        envSalonName: getEnvValue('SALON_NAME'),
+        configSalonName: db.config?.salonName,
+        credentialsSalonName: db.config?.credentials?.salonName,
+      });
+      const salonId = resolveEffectiveSalonId({
+        envSalonId: getEnvValue('SALON_ID'),
+        salonName,
+        restDomain: getEnvValue('MEGAFON_REST_DOMAIN') || db.config?.megafon?.restDomain || db.config?.credentials?.megafonRestDomain || '',
+        yclientsSalonId: getEnvValue('YCLIENTS_SALON_ID') || db.config?.credentials?.yclientsSalonId || db.config?.yclients?.salonId || '',
+      });
+      const record = buildAndStoreHallCallRecord({
+        readDb,
+        writeDb,
+        saveAudioToCache,
+        buffer: params.buffer,
+        filename: params.filename,
+        mimeType: params.mimeType,
+        validation: params.validation,
+        hallSource: params.hallSource,
+        hallId: params.hallId,
+        deviceId: params.deviceId,
+        startedAt: params.startedAt,
+        startedAtParseStatus: params.startedAtParsed ? 'parsed' : 'manual_required',
+        ingestionChannel: 's3_inbox',
+        salonId,
+        sourceS3Key: params.sourceS3Key,
+      });
+      return {
+        callId: record.call_id,
+        startedAt: record.started_at,
+        requiresConfirmation: Boolean(record.requires_confirmation),
+      };
+    },
+    setArchiveKey: (callId, archiveS3Key, encrypted) => {
+      const db = readDb();
+      const idx = (db.calls || []).findIndex((c: CallRecord) => c.call_id === callId);
+      if (idx !== -1) {
+        db.calls[idx].hall_archive_s3_key = archiveS3Key;
+        if (encrypted) {
+          db.calls[idx].audio_archive_encrypted = true;
+        }
+        writeDb(db);
+      }
+    },
+    triggerPipeline: triggerHallCallPipelineAsync,
+  });
+}
+
+let hallInboxPollTimer: NodeJS.Timeout | null = null;
+function initHallInboxPollingScheduler(): void {
+  if (hallInboxPollTimer) return;
+  console.log(`[Hall S3 Inbox] Планировщик опроса ${getHallInboxPrefix()} запущен (интервал: 5 мин).`);
+  setTimeout(() => {
+    executeHallInboxPoll().catch((err: any) => {
+      console.error('[Hall S3 Inbox] Ошибка стартового опроса:', err?.message || err);
+    });
+  }, 15000);
+  hallInboxPollTimer = setInterval(() => {
+    executeHallInboxPoll().catch((err: any) => {
+      console.error('[Hall S3 Inbox] Ошибка планового опроса:', err?.message || err);
+    });
+  }, HALL_INBOX_POLL_INTERVAL_MS);
+}
+
 // Serve Frontend Vite bundle in production / fallback routing
 async function startServer() {
+  app.use(
+    '/api/hall',
+    createHallRouter({
+      readDb,
+      writeDb,
+      appendLog: (type, module, message, details) => appendLog(type, module as any, message, details),
+      saveAudioToCache,
+      triggerPipeline: triggerHallCallPipelineAsync,
+      sendVkAlert: sendHallVkAlertMessage,
+      runInboxPollNow: executeHallInboxPoll,
+      getSalonName: () => {
+        const db = readDb();
+        return resolveSalonName({
+          envSalonName: getEnvValue('SALON_NAME'),
+          configSalonName: db.config?.salonName,
+          credentialsSalonName: db.config?.credentials?.salonName,
+        });
+      },
+    })
+  );
+
   // Never fall through unmatched /api/* routes to HTML SPA fallback
   app.use('/api', (req, res) => {
     res.status(404).json({ error: `API endpoint not found: ${req.method} ${req.originalUrl}` });
@@ -7664,6 +8008,13 @@ function runPostStartupMaintenance() {
     initYclientsDailySyncScheduler();
   } catch (ycCronErr: any) {
     console.error('[YClients Daily Sync] Ошибка запуска планировщика:', ycCronErr.message);
+  }
+
+  // Initialize wireless hall-inbox/ S3 poller (every 5 minutes)
+  try {
+    initHallInboxPollingScheduler();
+  } catch (hallPollErr: any) {
+    console.error('[Hall S3 Inbox] Ошибка запуска планировщика:', hallPollErr?.message || hallPollErr);
   }
 
   // 152-ФЗ: Синхронизация реестра согласий со всеми звонками в базе

@@ -44,6 +44,8 @@ export const LogsViewer: React.FC<LogsViewerProps> = ({ logs, onClearLogs }) => 
         return 'bg-sky-100 text-sky-800 border-sky-200';
       case 'yclients':
         return 'bg-amber-100 text-amber-800 border-amber-200';
+      case 'hall':
+        return 'bg-teal-100 text-teal-800 border-teal-200';
       default:
         return 'bg-slate-100 text-slate-800 border-slate-200';
     }
