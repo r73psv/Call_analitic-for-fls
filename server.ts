@@ -43,6 +43,7 @@ import {
   downloadEncryptedAudioOriginalFromS3,
   buildPhoneArchiveS3Key,
   getArchiveS3Client,
+  probeAndConfigureHallBucketProtection,
 } from './src/services/s3-archive.js';
 import { analyzeWithRetry, getGigaChatQueueStatus, extractEssenceDetails, formatSummaryWithEssence, generateNextStepsWithAI, isMasterNameValid, clarifyCallContextWithGigaChat, extractStructuredCallSummary, extractCallEvaluation, harmonizeMistakesAndEvaluation, filterOutdatedReminderMistakes, reconcileMistakesWithCriteria, generateLocalFallbackAnalysis, clearCrmMastersCache } from './src/services/gigachat.js';
 import { clearYclientsCache, fetchYclientsMasters, isYclientsDailySyncDue, normalizeYclientsSyncTime, getYclientsMastersSyncStatus, getEffectiveYclientsConfig, getPersistedYclientsMasterNames } from './src/services/yclients.js';
@@ -80,7 +81,9 @@ import { HALL_INBOX_POLL_INTERVAL_MS, getHallInboxPrefix } from './src/services/
 import {
   aggregateDailyCallsReport,
   formatVkDailyReportMessage,
+  formatUtcOffsetMinutes,
   getLocalDateParts,
+  getTimeZoneOffsetMinutes,
   isDailyReportDue,
   isValidIsoDateString,
   normalizeDailyReportTime,
@@ -3513,11 +3516,15 @@ app.get('/api/public/branding', (_req, res) => {
   const envSalonName = getEnvValue('SALON_NAME') || '';
   const isolationCtx = getSalonIsolationContext(db);
   const theme = detectSalonTheme(salonName);
+  const salonTimeZone = resolveReportTimeZone();
+  const salonTimeZoneOffset = formatUtcOffsetMinutes(getTimeZoneOffsetMinutes(new Date(), salonTimeZone));
   res.json({
     salonId: isolationCtx.salonId || 'default',
     salonName,
     envSalonName,
     theme,
+    salonTimeZone,
+    salonTimeZoneOffset,
     loginTitle: LOGIN_FORM_TITLE,
   });
 });
@@ -5708,6 +5715,8 @@ app.post('/api/reports/period-stats-pdf', async (req, res) => {
       anonymizedCalls: anonymizedCalls.map((c: any) => ({
         call_id: c.call_id,
         timestamp: c.timestamp,
+        started_at: c.started_at,
+        started_at_timezone: c.started_at_timezone,
         duration_seconds: c.duration_seconds || 0,
         type: c.type || 'incoming',
         operator_name: c.spoken_operator_name || c.operator_name || 'Не представился',
@@ -7820,6 +7829,7 @@ function executeHallInboxPoll() {
         credentialsSalonName: db.config?.credentials?.salonName,
       });
     },
+    getSalonTimeZone: () => resolveReportTimeZone(),
     getInboxPrefix: () => {
       const db = readDb();
       return getHallInboxPrefix(getEnvValue('HALL_INBOX_PREFIX') || db.config?.credentials?.hallInboxPrefix);
@@ -7851,6 +7861,9 @@ function executeHallInboxPoll() {
         hallId: params.hallId,
         deviceId: params.deviceId,
         startedAt: params.startedAt,
+        startedAtLocal: params.startedAtLocal,
+        startedAtTimezone: params.startedAtTimezone,
+        startedAtOffset: params.startedAtOffset,
         startedAtParseStatus: params.startedAtParsed ? 'parsed' : 'manual_required',
         ingestionChannel: 's3_inbox',
         salonId,
@@ -8015,6 +8028,20 @@ function runPostStartupMaintenance() {
     initHallInboxPollingScheduler();
   } catch (hallPollErr: any) {
     console.error('[Hall S3 Inbox] Ошибка запуска планировщика:', hallPollErr?.message || hallPollErr);
+  }
+
+  // Verify/enable Timeweb S3 bucket versioning and If-None-Match: * overwrite protection at startup when configured
+  try {
+    if (getArchiveS3Client()) {
+      probeAndConfigureHallBucketProtection({
+        inboxPrefix: getHallInboxPrefix(),
+        appendLog: (type, module, message, details) => appendLog(type, module as any, message, details),
+      }).catch((err: any) => {
+        console.warn('[S3 Protection] Фоновая проверка версионирования/If-None-Match завершилась ошибкой:', err?.message || err);
+      });
+    }
+  } catch {
+    // Non-fatal startup check
   }
 
   // 152-ФЗ: Синхронизация реестра согласий со всеми звонками в базе

@@ -4,6 +4,7 @@ import path from 'path';
 import { CallRecord } from '../types.js';
 import { anonymizeTranscript, maskPhone } from './anonymize.js';
 import { resolveSalonName } from './salonBranding.js';
+import { resolveReportTimeZone } from './vkDailyReport.js';
 
 function getFontPaths(): { regular: string; bold: string } {
   const localRegular = path.join(process.cwd(), 'fonts', 'LiberationSans-Regular.ttf');
@@ -21,7 +22,7 @@ function getFontPaths(): { regular: string; bold: string } {
   throw new Error('Шрифты с поддержкой кириллицы (LiberationSans) не найдены.');
 }
 
-function formatSamaraDate(dateStr?: string): string {
+function formatSamaraDate(dateStr?: string, timeZoneOverride?: string): string {
   if (!dateStr) return '—';
   try {
     const d = new Date(dateStr);
@@ -31,7 +32,7 @@ function formatSamaraDate(dateStr?: string): string {
       day: 'numeric',
       hour: '2-digit',
       minute: '2-digit',
-      timeZone: 'Europe/Samara',
+      timeZone: resolveReportTimeZone(timeZoneOverride),
     });
   } catch {
     return dateStr;
@@ -125,7 +126,7 @@ export function generateCallAuditPdf(call: CallRecord, userRole: string = 'manag
   doc.font('AppFont').text(call.call_id);
 
   doc.font('AppFontBold').text('Дата и время: ', col2X, tableY + 24, { continued: true });
-  doc.font('AppFont').text(formatSamaraDate(call.timestamp));
+  doc.font('AppFont').text(formatSamaraDate(call.started_at || call.timestamp, call.started_at_timezone));
 
   doc.font('AppFontBold').text('Длительность: ', col3X, tableY + 24, { continued: true });
   doc.font('AppFont').text(formatDuration(call.duration_seconds));
@@ -470,6 +471,8 @@ export interface PeriodStatsReportData {
   anonymizedCalls?: Array<{
     call_id: string;
     timestamp: string;
+    started_at?: string;
+    started_at_timezone?: string;
     duration_seconds: number;
     type: string;
     operator_name: string;
@@ -814,8 +817,8 @@ export function generatePeriodStatsPdf(data: PeriodStatsReportData, customSalonN
 
       let dtShort = item.timestamp || '—';
       try {
-        dtShort = new Date(item.timestamp).toLocaleString('ru-RU', {
-          timeZone: 'Europe/Samara',
+        dtShort = new Date(item.started_at || item.timestamp).toLocaleString('ru-RU', {
+          timeZone: resolveReportTimeZone(item.started_at_timezone),
           day: '2-digit',
           month: '2-digit',
           year: '2-digit',
@@ -1100,9 +1103,9 @@ export function generateCallsTablePdf(
       // Дата и время
       let dateText = '—';
       try {
-        const d = new Date(call.timestamp);
+        const d = new Date(call.started_at || call.timestamp);
         dateText = d.toLocaleString('ru-RU', {
-          timeZone: 'Europe/Samara',
+          timeZone: resolveReportTimeZone(call.started_at_timezone),
           day: '2-digit',
           month: '2-digit',
           hour: '2-digit',

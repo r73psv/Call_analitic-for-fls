@@ -24,6 +24,7 @@ interface CallListProps {
   userRole?: string;
   authToken?: string | null;
   salonId?: string;
+  salonTimeZone?: string;
   dateRange?: string;
   onDateRangeChange?: (nextDateRange: string) => void;
   isDateRangeLoading?: boolean;
@@ -155,6 +156,7 @@ export function CallList({
   userRole,
   authToken,
   salonId,
+  salonTimeZone = 'Europe/Samara',
   dateRange = 'all',
   onDateRangeChange,
   isDateRangeLoading = false,
@@ -274,13 +276,13 @@ export function CallList({
     return { counts, unrated };
   }, [uniqueCalls]);
 
-  // Форматирование даты в часовом поясе салона (Europe/Samara, YYYY-MM-DD)
-  const formatDateInSalonTz = (dateInput: Date | string): string => {
+  // Форматирование даты в часовом поясе салона (SALON_TIMEZONE, YYYY-MM-DD)
+  const formatDateInSalonTz = (dateInput: Date | string, timeZone?: string): string => {
     const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
     if (isNaN(d.getTime())) return '';
     try {
       return new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'Europe/Samara',
+        timeZone: timeZone || salonTimeZone || 'Europe/Samara',
         year: 'numeric',
         month: '2-digit',
         day: '2-digit',
@@ -428,10 +430,10 @@ export function CallList({
     return true;
   };
 
-  // Date range matching logic helper (сравнение календарной даты в часовом поясе салона Europe/Samara)
-  const matchesDate = (timestamp: string): boolean => {
+  // Date range matching logic helper (сравнение календарной даты в часовом поясе салона)
+  const matchesDate = (timestamp: string, callTz?: string): boolean => {
     if (datePreset === 'all' && !startDate && !endDate) return true;
-    const callYmd = formatDateInSalonTz(timestamp);
+    const callYmd = formatDateInSalonTz(timestamp, callTz || salonTimeZone);
     if (!callYmd) return true;
 
     if (startDate && callYmd < startDate) return false;
@@ -507,7 +509,7 @@ export function CallList({
       if (kw && !matchesSearch(kw)) return false;
 
       // 2. Date Filter (Параметр: диапазон дат)
-      if (!matchesDate(call.timestamp)) {
+      if (!matchesDate(call.started_at || call.timestamp, call.started_at_timezone)) {
         return false;
       }
 
@@ -607,7 +609,7 @@ export function CallList({
       seenIds.add(call.call_id);
       return true;
     });
-  }, [uniqueCalls, searchTerm, keywordFilter, datePreset, startDate, endDate, starFilter, starFilterMode, operatorFilter, scoreFilter, toneFilter, quickPreset, statusFilter, modelFilter, disputeFilter, tagFilter]);
+  }, [uniqueCalls, searchTerm, keywordFilter, datePreset, startDate, endDate, starFilter, starFilterMode, operatorFilter, scoreFilter, toneFilter, quickPreset, statusFilter, modelFilter, disputeFilter, tagFilter, salonTimeZone]);
 
   // Count active filters
   const activeFiltersCount = useMemo(() => {
@@ -659,14 +661,14 @@ export function CallList({
     return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
   };
 
-  const formatDate = (isoString: string) => {
+  const formatDate = (isoString: string, callTz?: string) => {
     const date = new Date(isoString);
     return date.toLocaleString('ru-RU', {
       month: 'short',
       day: 'numeric',
       hour: '2-digit',
       minute: '2-digit',
-      timeZone: 'Europe/Samara'
+      timeZone: callTz || salonTimeZone || 'Europe/Samara'
     });
   };
 
@@ -2132,7 +2134,7 @@ export function CallList({
                       </span>
                     )}
                   </div>
-                  <span>{formatDate(call.timestamp)}</span>
+                  <span>{formatDate(call.started_at || call.timestamp, call.started_at_timezone)}</span>
                 </div>
               </div>
             );

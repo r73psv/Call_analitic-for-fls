@@ -23,6 +23,7 @@ import {
   parseStartedAtFromFilename,
   validateHallAudioFile,
 } from './hallAudioIngestion.js';
+import { parseHallStartedAtInput, resolveReportTimeZone } from './vkDailyReport.js';
 
 export interface S3InboxObjectSummary {
   key: string;
@@ -83,6 +84,7 @@ export interface HallInboxPollerDeps {
   createS3Adapter?: () => HallS3InboxAdapter | null;
   getExistingCalls: () => CallRecord[];
   getSalonName?: () => string;
+  getSalonTimeZone?: () => string;
   getInboxPrefix?: () => string;
   getDurationSeconds?: (buffer: Buffer, filename: string) => number | undefined;
   appendLog: (
@@ -101,6 +103,9 @@ export interface HallInboxPollerDeps {
     hallId?: string;
     deviceId?: string;
     startedAt?: string;
+    startedAtLocal?: string;
+    startedAtTimezone?: string;
+    startedAtOffset?: string;
     startedAtParsed: boolean;
     sourceS3Key: string;
     processingS3Key: string;
@@ -273,8 +278,28 @@ function isManagedInboxSubfolder(inboxPrefix: string, key: string): boolean {
   return (
     key.startsWith(`${inboxPrefix}processing/`) ||
     key.startsWith(`${inboxPrefix}failed/`) ||
-    key.startsWith(`${inboxPrefix}archive/`)
+    key.startsWith(`${inboxPrefix}archive/`) ||
+    key.startsWith(`${inboxPrefix}_probe/`)
   );
+}
+
+function extractDeviceIdFromInboxKey(inboxPrefix: string, key: string): string | undefined {
+  if (!key.startsWith(inboxPrefix)) return undefined;
+  const relative = key.slice(inboxPrefix.length);
+  const parts = relative.split('/').filter(Boolean);
+  if (parts.length >= 2) {
+    const candidate = parts[0].trim();
+    if (
+      candidate &&
+      candidate !== 'processing' &&
+      candidate !== 'failed' &&
+      candidate !== 'archive' &&
+      candidate !== '_probe'
+    ) {
+      return candidate;
+    }
+  }
+  return undefined;
 }
 
 function readMetadataField(metadata: Record<string, string> | undefined, ...keys: string[]): string | undefined {
@@ -378,8 +403,16 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
         const hallSourceRaw = readMetadataField(downloaded.metadata, 'hall-source', 'hall_source', 'hallsource');
         const hallSource = normalizeHallSource(hallSourceRaw);
         const hallId = readMetadataField(downloaded.metadata, 'hall-id', 'hall_id', 'hallid');
-        const deviceId = readMetadataField(downloaded.metadata, 'device-id', 'device_id', 'deviceid');
+        const deviceId =
+          readMetadataField(downloaded.metadata, 'device-id', 'device_id', 'deviceid') ||
+          extractDeviceIdFromInboxKey(inboxPrefix, item.key);
         const metadataStartedAt = readMetadataField(downloaded.metadata, 'started-at', 'started_at', 'startedat');
+        const originalFilenameMeta = readMetadataField(
+          downloaded.metadata,
+          'original-filename',
+          'original_filename',
+          'originalfilename'
+        );
 
         // 3. Валидация (формат WAV/MP3, <=200MB, SHA-256 дедупликация, <=13ч, <=40 сегментов)
         const existingCalls = deps.getExistingCalls();
@@ -437,21 +470,32 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
         await moveObject(item.key, processingKey);
         currentKey = processingKey;
 
-        // 5. Определение started_at (из метаданных или имени файла)
+        // 5. Определение started_at в часовом поясе салона (из метаданных или имени файла)
+        const salonTimeZone = resolveReportTimeZone(deps.getSalonTimeZone?.());
         let resolvedStartedAt: string | undefined;
+        let resolvedStartedAtLocal: string | undefined;
+        let resolvedStartedAtTimezone: string | undefined;
+        let resolvedStartedAtOffset: string | undefined;
         let startedAtParsed = false;
 
         if (metadataStartedAt) {
-          const dt = new Date(metadataStartedAt);
-          if (!isNaN(dt.getTime())) {
-            resolvedStartedAt = dt.toISOString();
+          const parsedMeta = parseHallStartedAtInput(metadataStartedAt, salonTimeZone);
+          if (parsedMeta.valid) {
+            resolvedStartedAt = parsedMeta.utcIso;
+            resolvedStartedAtLocal = parsedMeta.localIsoWithOffset;
+            resolvedStartedAtTimezone = parsedMeta.timeZone;
+            resolvedStartedAtOffset = parsedMeta.offset;
             startedAtParsed = true;
           }
         }
         if (!startedAtParsed) {
-          const parsedFilename = parseStartedAtFromFilename(filename);
+          const filenameForStartedAt = originalFilenameMeta || filename;
+          const parsedFilename = parseStartedAtFromFilename(filenameForStartedAt, salonTimeZone);
           if (parsedFilename.parsed && parsedFilename.startedAt) {
             resolvedStartedAt = parsedFilename.startedAt;
+            resolvedStartedAtLocal = parsedFilename.startedAtLocal;
+            resolvedStartedAtTimezone = parsedFilename.startedAtTimezone;
+            resolvedStartedAtOffset = parsedFilename.startedAtOffset;
             startedAtParsed = true;
           }
         }
@@ -470,6 +514,9 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
           hallId,
           deviceId,
           startedAt: resolvedStartedAt,
+          startedAtLocal: resolvedStartedAtLocal,
+          startedAtTimezone: resolvedStartedAtTimezone,
+          startedAtOffset: resolvedStartedAtOffset,
           startedAtParsed,
           sourceS3Key: item.key,
           processingS3Key: processingKey,

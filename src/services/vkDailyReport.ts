@@ -128,7 +128,9 @@ const MASTER_PLACEHOLDERS = new Set([
  * Defaults to Europe/Samara (UTC+4), matching dashboard and PDF/CSV reports.
  */
 export function resolveReportTimeZone(override?: string): string {
-  const candidate = (override || process.env.SALON_TIMEZONE || DEFAULT_SALON_TIMEZONE).trim();
+  const envTimeZone =
+    typeof process !== 'undefined' && process.env ? process.env.SALON_TIMEZONE : undefined;
+  const candidate = (override || envTimeZone || DEFAULT_SALON_TIMEZONE).trim();
   if (!candidate) return DEFAULT_SALON_TIMEZONE;
   try {
     new Intl.DateTimeFormat('ru-RU', { timeZone: candidate }).format(new Date());
@@ -233,6 +235,238 @@ export function getLocalDateParts(date: Date = new Date(), timeZone?: string): L
       timeStr: `${hh}:${min}`,
     };
   }
+}
+
+export interface SalonTimestampCanonical {
+  utcIso: string;
+  localIsoWithOffset: string;
+  timeZone: string;
+  offset: string;
+  offsetMinutes: number;
+}
+
+/**
+ * Formats integer UTC offset minutes (e.g. 240 -> "+04:00", 120 -> "+02:00").
+ */
+export function formatUtcOffsetMinutes(offsetMinutes: number): string {
+  const sign = offsetMinutes >= 0 ? '+' : '-';
+  const abs = Math.abs(Math.round(offsetMinutes));
+  const hh = String(Math.floor(abs / 60)).padStart(2, '0');
+  const mm = String(abs % 60).padStart(2, '0');
+  return `${sign}${hh}:${mm}`;
+}
+
+/**
+ * Computes the UTC offset in minutes for the given Date in the target IANA timezone.
+ */
+export function getTimeZoneOffsetMinutes(date: Date = new Date(), timeZone?: string): number {
+  const tz = resolveReportTimeZone(timeZone);
+  try {
+    const truncatedMs = Math.floor(date.getTime() / 1000) * 1000;
+    const probe = new Date(truncatedMs);
+    const formatter = new Intl.DateTimeFormat('en-GB', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+    const parts = formatter.formatToParts(probe);
+    const get = (type: string) => parseInt(parts.find((p) => p.type === type)?.value || '0', 10);
+    const year = get('year');
+    const month = get('month');
+    const day = get('day');
+    const rawHour = get('hour');
+    const hour = rawHour === 24 ? 0 : rawHour;
+    const minute = get('minute');
+    const second = get('second');
+    const asUtcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+    return Math.round((asUtcMs - truncatedMs) / 60_000);
+  } catch {
+    return 240; // Europe/Samara (UTC+4) fallback
+  }
+}
+
+/**
+ * Converts a salon local wall-clock date/time into canonical UTC ISO ("...Z") and local ISO with offset ("...+04:00").
+ */
+export function zonedWallClockToSalonTimestamps(
+  parts: {
+    year: number;
+    month: number;
+    day: number;
+    hour: number;
+    minute: number;
+    second?: number;
+  },
+  timeZone?: string,
+  explicitOffsetMinutes?: number
+): SalonTimestampCanonical | null {
+  const { year, month, day, hour, minute } = parts;
+  const second = parts.second ?? 0;
+
+  const checkUtc = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    isNaN(checkUtc.getTime()) ||
+    checkUtc.getUTCFullYear() !== year ||
+    checkUtc.getUTCMonth() !== month - 1 ||
+    checkUtc.getUTCDate() !== day ||
+    checkUtc.getUTCHours() !== hour ||
+    checkUtc.getUTCMinutes() !== minute ||
+    checkUtc.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+
+  const tz = resolveReportTimeZone(timeZone);
+  const utcGuessMs = checkUtc.getTime();
+
+  let offsetMinutes: number;
+  if (typeof explicitOffsetMinutes === 'number' && Number.isFinite(explicitOffsetMinutes)) {
+    offsetMinutes = explicitOffsetMinutes;
+  } else {
+    // Two-pass convergence handles DST transitions accurately on the target date
+    const offsetPass1 = getTimeZoneOffsetMinutes(new Date(utcGuessMs), tz);
+    const candidateMs = utcGuessMs - offsetPass1 * 60_000;
+    const offsetPass2 = getTimeZoneOffsetMinutes(new Date(candidateMs), tz);
+    offsetMinutes = offsetPass2;
+  }
+
+  const finalUtcMs = utcGuessMs - offsetMinutes * 60_000;
+  const offset = formatUtcOffsetMinutes(offsetMinutes);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const localIsoWithOffset = `${year}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:${pad(second)}${offset}`;
+
+  return {
+    utcIso: new Date(finalUtcMs).toISOString(),
+    localIsoWithOffset,
+    timeZone: tz,
+    offset,
+    offsetMinutes,
+  };
+}
+
+/**
+ * Formats an existing Date instance into canonical UTC + salon local ISO with explicit offset.
+ */
+export function formatUtcToSalonLocalIso(date: Date, timeZone?: string): SalonTimestampCanonical {
+  const tz = resolveReportTimeZone(timeZone);
+  const offsetMinutes = getTimeZoneOffsetMinutes(date, tz);
+  const offset = formatUtcOffsetMinutes(offsetMinutes);
+  const shifted = new Date(date.getTime() + offsetMinutes * 60_000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const localIsoWithOffset =
+    `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}` +
+    `T${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())}${offset}`;
+  return {
+    utcIso: date.toISOString(),
+    localIsoWithOffset,
+    timeZone: tz,
+    offset,
+    offsetMinutes,
+  };
+}
+
+/**
+ * Frontend/UI helper: converts a naive datetime-local string (e.g. "2026-12-07T09:15")
+ * into ISO string with explicit salon timezone offset ("2026-12-07T09:15:00+04:00"),
+ * so manual input never depends on the browser's OS timezone.
+ */
+export function formatNaiveDateTimeInputWithSalonOffset(rawVal: string, timeZone?: string): string {
+  const trimmed = (rawVal || '').trim();
+  if (!trimmed) return '';
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+    return trimmed;
+  }
+  const parsed = parseHallStartedAtInput(trimmed, timeZone);
+  return parsed.valid ? parsed.localIsoWithOffset : trimmed;
+}
+
+/**
+ * Парсинг ручного `started_at` (для POST /api/hall/audio/batch, POST /api/hall/audio/:id/confirm, /recorder/upload и метаданных S3).
+ *
+ * ПРАВИЛО ОБРАБОТКИ ЧАСОВЫХ ПОЯСОВ:
+ * 1) Если строка содержит явное смещение (`+04:00`, `-03:00`) или суффикс `Z` — использовать её как есть и канонизировать в UTC.
+ * 2) Если строка наивная (без зоны, например `2026-12-07T09:15` или `07.12.2026 09:15`) —
+ *    трактовать её строго как локальное время салона и канонизировать через `SALON_TIMEZONE` (resolveReportTimeZone()),
+ *    а НЕ как серверное локальное время или UTC.
+ */
+export function parseHallStartedAtInput(
+  rawInput: string,
+  timeZone?: string
+): (SalonTimestampCanonical & { valid: true; hadExplicitZone: boolean }) | { valid: false } {
+  const trimmed = typeof rawInput === 'string' ? rawInput.trim() : '';
+  if (!trimmed) return { valid: false };
+
+  const tz = resolveReportTimeZone(timeZone);
+
+  // Check if string has an explicit timezone suffix after time (e.g. Z or +04:00 / -0500)
+  const explicitZoneMatch = trimmed.match(
+    /(?:T|\s)\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)$/i
+  );
+  if (explicitZoneMatch) {
+    const dt = new Date(trimmed);
+    if (isNaN(dt.getTime())) return { valid: false };
+    const canonical = formatUtcToSalonLocalIso(dt, tz);
+    return {
+      valid: true,
+      hadExplicitZone: true,
+      ...canonical,
+    };
+  }
+
+  // Naive ISO-like datetime: YYYY-MM-DD[T ]HH:mm(:ss)?(.sss)?
+  const isoNaive = trimmed.match(
+    /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?)?$/
+  );
+  if (isoNaive) {
+    const canonical = zonedWallClockToSalonTimestamps(
+      {
+        year: Number(isoNaive[1]),
+        month: Number(isoNaive[2]),
+        day: Number(isoNaive[3]),
+        hour: isoNaive[4] !== undefined ? Number(isoNaive[4]) : 0,
+        minute: isoNaive[5] !== undefined ? Number(isoNaive[5]) : 0,
+        second: isoNaive[6] !== undefined ? Number(isoNaive[6]) : 0,
+      },
+      tz
+    );
+    if (!canonical) return { valid: false };
+    return {
+      valid: true,
+      hadExplicitZone: false,
+      ...canonical,
+    };
+  }
+
+  // Naive Russian datetime: DD.MM.YYYY[ T]HH:mm(:ss)?
+  const ruNaive = trimmed.match(
+    /^(\d{1,2})\.(\d{1,2})\.(\d{4})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
+  );
+  if (ruNaive) {
+    const canonical = zonedWallClockToSalonTimestamps(
+      {
+        year: Number(ruNaive[3]),
+        month: Number(ruNaive[2]),
+        day: Number(ruNaive[1]),
+        hour: ruNaive[4] !== undefined ? Number(ruNaive[4]) : 0,
+        minute: ruNaive[5] !== undefined ? Number(ruNaive[5]) : 0,
+        second: ruNaive[6] !== undefined ? Number(ruNaive[6]) : 0,
+      },
+      tz
+    );
+    if (!canonical) return { valid: false };
+    return {
+      valid: true,
+      hadExplicitZone: false,
+      ...canonical,
+    };
+  }
+
+  return { valid: false };
 }
 
 export function formatIsoDateToRu(dateStr: string): string {

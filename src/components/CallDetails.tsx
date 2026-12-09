@@ -21,6 +21,7 @@ import { refineTranscriptRoles } from '../services/transcriptUtils.js';
 import { extractStructuredCallSummary } from '../services/summaryUtils.js';
 import { extractCallEvaluation, EVALUATION_CRITERIA_DEFINITIONS, harmonizeMistakesAndEvaluation, filterOutdatedReminderMistakes, reconcileMistakesWithCriteria } from '../services/evaluationUtils.js';
 import { resolveCallAdministratorName } from '../services/administratorIdentity.js';
+import { formatNaiveDateTimeInputWithSalonOffset, parseHallStartedAtInput } from '../services/vkDailyReport.js';
 
 const DICTIONARY_STATUS_FIELD_SET = new Set(['booking_status', 'call_outcome']);
 
@@ -60,6 +61,7 @@ interface CallDetailsProps {
   onDeleteCall?: (id: string) => Promise<void>;
   userRole?: string;
   activeSttModel?: SttProvider;
+  salonTimeZone?: string;
 }
 
 const PRESET_TAGS = [
@@ -105,7 +107,10 @@ export function CallDetails({
   onDeleteCall,
   userRole = 'admin',
   activeSttModel,
+  salonTimeZone = 'Europe/Samara',
 }: CallDetailsProps) {
+  const effectiveTimeZone = call.started_at_timezone || salonTimeZone || 'Europe/Samara';
+  const effectiveCallIso = call.started_at || call.timestamp;
   const [sendingVk, setSendingVk] = useState(false);
   const [sentVk, setSentVk] = useState(false);
   const [vkError, setVkError] = useState<string | null>(null);
@@ -208,11 +213,15 @@ export function CallDetails({
       setHallConfirmError('Укажите дату и время начала записи.');
       return;
     }
-    const parsed = new Date(hallConfirmStartedAt);
-    if (isNaN(parsed.getTime())) {
+    const parsed = parseHallStartedAtInput(hallConfirmStartedAt, effectiveTimeZone);
+    if (!parsed.valid) {
       setHallConfirmError('Некорректная дата и время.');
       return;
     }
+    const formattedWithOffset = formatNaiveDateTimeInputWithSalonOffset(
+      hallConfirmStartedAt,
+      effectiveTimeZone
+    );
     setIsConfirmingHall(true);
     setHallConfirmError(null);
     try {
@@ -227,7 +236,7 @@ export function CallDetails({
         method: 'POST',
         headers,
         body: JSON.stringify({
-          started_at: parsed.toISOString(),
+          started_at: formattedWithOffset,
           ...(hallConfirmHallId.trim() ? { hall_id: hallConfirmHallId.trim() } : {}),
           ...(hallConfirmDeviceId.trim() ? { device_id: hallConfirmDeviceId.trim() } : {}),
         }),
@@ -1302,13 +1311,13 @@ export function CallDetails({
 
           <div className="flex items-center gap-3">
             <div className="text-xs text-slate-500 font-medium">
-              {new Date(call.timestamp).toLocaleString('ru-RU', {
+              {new Date(effectiveCallIso).toLocaleString('ru-RU', {
                 year: 'numeric',
                 month: 'long',
                 day: 'numeric',
                 hour: '2-digit',
                 minute: '2-digit',
-                timeZone: 'Europe/Samara'
+                timeZone: effectiveTimeZone,
               })}
             </div>
             {onDeleteCall && (userRole === 'admin' || userRole === 'manager') && (
@@ -1578,13 +1587,13 @@ export function CallDetails({
           </div>
 
           <div className="text-xs text-slate-500 font-medium">
-            {new Date(call.timestamp).toLocaleString('ru-RU', {
+            {new Date(effectiveCallIso).toLocaleString('ru-RU', {
               year: 'numeric',
               month: 'long',
               day: 'numeric',
               hour: '2-digit',
               minute: '2-digit',
-              timeZone: 'Europe/Samara'
+              timeZone: effectiveTimeZone,
             })}
           </div>
         </div>
@@ -1777,35 +1786,52 @@ export function CallDetails({
               ? `${call.original_filename || call.client_name || 'Зальная запись'} · ${call.hall_source === 'petlichka' ? 'Петличка' : 'Диктофон'}`
               : `${call.client_phone_masked || call.client_name || 'Клиент'} ↔ ${resolveCallAdministratorName(call).name}`}
           </h1>
-          {call.source === 'hall' && (
-            <div className="mt-1 text-[11px] text-slate-500 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 tabular-nums">
-              <span className="font-semibold text-teal-800">Источник: Зал ({call.hall_source === 'petlichka' ? 'петличка' : 'диктофон'})</span>
-              {call.hall_id && (
-                <>
-                  <span className="text-slate-300">·</span>
-                  <span>Зал: {call.hall_id}</span>
-                </>
-              )}
-              {call.device_id && (
-                <>
-                  <span className="text-slate-300">·</span>
-                  <span>Устройство: {call.device_id}</span>
-                </>
-              )}
-              {call.segment_count && (
-                <>
-                  <span className="text-slate-300">·</span>
-                  <span>Сегментов: {call.segment_count}</span>
-                </>
-              )}
-              {call.audio_sha256 && (
-                <>
-                  <span className="text-slate-300">·</span>
-                  <span className="font-mono">SHA-256: {call.audio_sha256.slice(0, 12)}…</span>
-                </>
-              )}
-            </div>
-          )}
+          <div className="mt-1 text-[11px] text-slate-500 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 tabular-nums">
+            <span
+              id="call-details-local-time"
+              className="font-medium text-slate-600"
+              title={`Часовой пояс салона: ${effectiveTimeZone}${call.started_at_local ? ` (${call.started_at_local})` : ''}`}
+            >
+              {new Date(effectiveCallIso).toLocaleString('ru-RU', {
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+                timeZone: effectiveTimeZone,
+              })}
+            </span>
+            {call.source === 'hall' && (
+              <>
+                <span className="text-slate-300">·</span>
+                <span className="font-semibold text-teal-800">Источник: Зал ({call.hall_source === 'petlichka' ? 'петличка' : 'диктофон'})</span>
+                {call.hall_id && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span>Зал: {call.hall_id}</span>
+                  </>
+                )}
+                {call.device_id && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span>Устройство: {call.device_id}</span>
+                  </>
+                )}
+                {call.segment_count && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span>Сегментов: {call.segment_count}</span>
+                  </>
+                )}
+                {call.audio_sha256 && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span className="font-mono">SHA-256: {call.audio_sha256.slice(0, 12)}…</span>
+                  </>
+                )}
+              </>
+            )}
+          </div>
         </div>
 
         {/* Toolbar */}
@@ -1987,9 +2013,9 @@ export function CallDetails({
               : isMissingKeyError
               ? 'Пересчёт не выполнен: ключ авторизации GigaChat отсутствует или недействителен'
               : 'Пересчёт не выполнен — сохранён предыдущий анализ модели';
-            const savedAtSource = call.last_retry_at || call.timestamp;
+            const savedAtSource = call.last_retry_at || effectiveCallIso;
             const savedAtLabel = savedAtSource
-              ? new Date(savedAtSource).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
+              ? new Date(savedAtSource).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', timeZone: effectiveTimeZone })
               : null;
             const baseDetail = `Причина: ${effectiveReason}. Предыдущий успешный результат модели сохранён без изменений${
               savedAtLabel ? ` (отметка времени: ${savedAtLabel})` : ''
@@ -3188,7 +3214,7 @@ export function CallDetails({
                   </div>
                   {call.next_steps_generated_at ? (
                     <p className="text-[10px] text-slate-500">
-                      Сформировано ИИ: {new Date(call.next_steps_generated_at).toLocaleString('ru-RU', { timeZone: 'Europe/Samara', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })} (Самара)
+                      Сформировано ИИ: {new Date(call.next_steps_generated_at).toLocaleString('ru-RU', { timeZone: effectiveTimeZone, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
                     </p>
                   ) : (
                     <p className="text-[10px] text-slate-500">

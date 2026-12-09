@@ -5,9 +5,12 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import express from 'express';
+import { AddressInfo } from 'node:net';
 import { CallRecord, LogEntry } from '../../types.js';
 import {
   buildHallArchiveS3Key,
+  buildHallInboxRecorderS3Key,
   buildTimewebHallInboxIamPolicy,
   computeAudioSha256,
   detectHallAudioFormat,
@@ -20,6 +23,7 @@ import {
   HALL_MAX_FILE_SIZE_BYTES,
   normalizeHallSource,
   parseStartedAtFromFilename,
+  sanitizeHallDeviceId,
   validateHallAudioFile,
   verifyHallRecorderKeyCredentials,
 } from '../hallAudioIngestion.js';
@@ -34,9 +38,16 @@ import {
   decryptAudioBufferPayload,
   encryptAudioBufferPayload,
   ensureEncryptedS3Key,
+  probeAndConfigureHallBucketProtection,
 } from '../s3-archive.js';
+import { createHallRouter } from '../../routes/hall.js';
 import { runCleanup } from '../../store/cleanup.js';
 import type { AppDatabase } from '../../store/store.js';
+import {
+  formatNaiveDateTimeInputWithSalonOffset,
+  parseHallStartedAtInput,
+  resolveReportTimeZone,
+} from '../vkDailyReport.js';
 
 function createMockWavBuffer(options?: {
   durationSeconds?: number;
@@ -725,3 +736,457 @@ test('hallInboxPoller + TTL cleanup: poller writes .enc object and runCleanup re
   assert.equal(s3Bucket.has('salon/data/phone-archive/2026/12/08/phone-fresh_original.mp3.enc'), true);
   assert.equal(s3Bucket.size, 1); // Only the fresh recording remains in S3 bucket
 });
+
+test('SALON_TIMEZONE: regression for Europe/Samara, naive/explicit manual input, UI offset helper, and dynamic Europe/Kaliningrad switch', () => {
+  const originalTz = process.env.SALON_TIMEZONE;
+  try {
+    // (a) Регрессия для Ульяновска (Europe/Samara, UTC+4)
+    delete process.env.SALON_TIMEZONE;
+    assert.equal(resolveReportTimeZone(), 'Europe/Samara');
+
+    const ulyanovskFile = parseStartedAtFromFilename('REC_20261207_091530.wav');
+    assert.equal(ulyanovskFile.parsed, true);
+    assert.equal(ulyanovskFile.startedAt, '2026-12-07T05:15:30.000Z');
+    assert.equal(ulyanovskFile.startedAtLocal, '2026-12-07T09:15:30+04:00');
+    assert.equal(ulyanovskFile.startedAtTimezone, 'Europe/Samara');
+    assert.equal(ulyanovskFile.startedAtOffset, '+04:00');
+
+    // (b) Ручной ввод «07.12.2026 09:15» без зоны и datetime-local из UI
+    const naiveRu = parseHallStartedAtInput('07.12.2026 09:15');
+    assert.equal(naiveRu.valid, true);
+    if (naiveRu.valid) {
+      assert.equal(naiveRu.hadExplicitZone, false);
+      assert.equal(naiveRu.utcIso, '2026-12-07T05:15:00.000Z');
+      assert.equal(naiveRu.localIsoWithOffset, '2026-12-07T09:15:00+04:00');
+      assert.equal(naiveRu.timeZone, 'Europe/Samara');
+      assert.equal(naiveRu.offset, '+04:00');
+
+      const displayedLocal = new Date(naiveRu.utcIso).toLocaleTimeString('ru-RU', {
+        timeZone: naiveRu.timeZone,
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      assert.equal(displayedLocal, '09:15');
+    }
+
+    const naiveIso = parseHallStartedAtInput('2026-12-07T09:15');
+    assert.equal(naiveIso.valid, true);
+    if (naiveIso.valid) {
+      assert.equal(naiveIso.hadExplicitZone, false);
+      assert.equal(naiveIso.utcIso, '2026-12-07T05:15:00.000Z');
+      assert.equal(naiveIso.localIsoWithOffset, '2026-12-07T09:15:00+04:00');
+    }
+
+    // Явное смещение (+04:00 или Z) используется как есть и канонизируется в UTC
+    const explicitOffset = parseHallStartedAtInput('2026-12-07T09:15:00+04:00');
+    assert.equal(explicitOffset.valid, true);
+    if (explicitOffset.valid) {
+      assert.equal(explicitOffset.hadExplicitZone, true);
+      assert.equal(explicitOffset.utcIso, '2026-12-07T05:15:00.000Z');
+      assert.equal(explicitOffset.localIsoWithOffset, '2026-12-07T09:15:00+04:00');
+    }
+
+    const explicitUtc = parseHallStartedAtInput('2026-12-07T05:15:00.000Z');
+    assert.equal(explicitUtc.valid, true);
+    if (explicitUtc.valid) {
+      assert.equal(explicitUtc.hadExplicitZone, true);
+      assert.equal(explicitUtc.utcIso, '2026-12-07T05:15:00.000Z');
+      assert.equal(explicitUtc.localIsoWithOffset, '2026-12-07T09:15:00+04:00');
+    }
+
+    // Фронтенд-хелпер формирует строку со смещением салона
+    assert.equal(
+      formatNaiveDateTimeInputWithSalonOffset('2026-12-07T09:15', 'Europe/Samara'),
+      '2026-12-07T09:15:00+04:00'
+    );
+    assert.equal(
+      formatNaiveDateTimeInputWithSalonOffset('07.12.2026 09:15', 'Europe/Samara'),
+      '2026-12-07T09:15:00+04:00'
+    );
+
+    // (c) Смена SALON_TIMEZONE в env на Europe/Kaliningrad (UTC+2) без правки кода
+    process.env.SALON_TIMEZONE = 'Europe/Kaliningrad';
+    assert.equal(resolveReportTimeZone(), 'Europe/Kaliningrad');
+
+    const kaliningradFile = parseStartedAtFromFilename('REC_20261207_091530.wav');
+    assert.equal(kaliningradFile.parsed, true);
+    assert.equal(kaliningradFile.startedAt, '2026-12-07T07:15:30.000Z');
+    assert.equal(kaliningradFile.startedAtLocal, '2026-12-07T09:15:30+02:00');
+    assert.equal(kaliningradFile.startedAtTimezone, 'Europe/Kaliningrad');
+    assert.equal(kaliningradFile.startedAtOffset, '+02:00');
+
+    const kaliningradManual = parseHallStartedAtInput('07.12.2026 09:15');
+    assert.equal(kaliningradManual.valid, true);
+    if (kaliningradManual.valid) {
+      assert.equal(kaliningradManual.utcIso, '2026-12-07T07:15:00.000Z');
+      assert.equal(kaliningradManual.localIsoWithOffset, '2026-12-07T09:15:00+02:00');
+      assert.equal(kaliningradManual.timeZone, 'Europe/Kaliningrad');
+    }
+  } finally {
+    if (originalTz === undefined) {
+      delete process.env.SALON_TIMEZONE;
+    } else {
+      process.env.SALON_TIMEZONE = originalTz;
+    }
+  }
+});
+
+test('hallInbox S3 key template & IAM policy: hall-inbox/${device_id}/YYYYMMDD_HHMMSS_${uuid}<ext> and device-scoped resource', () => {
+  const safeDevice = sanitizeHallDeviceId('  REC/01:iphone ');
+  assert.equal(safeDevice, 'REC_01_iphone');
+
+  const key = buildHallInboxRecorderS3Key({
+    inboxPrefix: 'hall-inbox/',
+    deviceId: 'REC-01',
+    filename: 'REC_20261207_091530.wav',
+    startedAt: '2026-12-07T05:15:30.000Z',
+    timeZone: 'Europe/Samara',
+    uuid: '550e8400-e29b-41d4-a716-446655440000',
+  });
+  assert.equal(
+    key,
+    'hall-inbox/REC-01/20261207_091530_550e8400-e29b-41d4-a716-446655440000.wav'
+  );
+
+  const mp3Key = buildHallInboxRecorderS3Key({
+    deviceId: 'MIC-02',
+    filename: 'track.mp3',
+    startedAt: '2026-12-07T05:15:30.000Z',
+    timeZone: 'Europe/Kaliningrad',
+    uuid: 'uuid-123',
+  });
+  assert.equal(mp3Key, 'hall-inbox/MIC-02/20261207_071530_uuid-123.mp3');
+
+  const scopedPolicy = JSON.parse(
+    buildTimewebHallInboxIamPolicy('my-salon-bucket', 'hall-inbox/', 'REC-01')
+  );
+  assert.deepEqual(scopedPolicy.Statement[0].Action, ['s3:PutObject']);
+  assert.deepEqual(scopedPolicy.Statement[0].Resource, [
+    'arn:aws:s3:::my-salon-bucket/hall-inbox/REC-01/*',
+  ]);
+});
+
+test('probeAndConfigureHallBucketProtection: enables versioning + confirms 412 If-None-Match and falls back cleanly when unsupported', async () => {
+  // Case 1: Provider supports Get/PutBucketVersioning and If-None-Match: * -> 412 PreconditionFailed
+  const objects1 = new Map<string, Buffer>();
+  let versioningStatus1: 'Enabled' | undefined;
+  const logs1: LogEntry[] = [];
+
+  const supportedS3 = {
+    send: async (cmd: any) => {
+      const name = cmd?.constructor?.name;
+      if (name === 'GetBucketVersioningCommand') {
+        return { Status: versioningStatus1 };
+      }
+      if (name === 'PutBucketVersioningCommand') {
+        versioningStatus1 = cmd.input.VersioningConfiguration.Status;
+        return {};
+      }
+      if (name === 'PutObjectCommand') {
+        const key = cmd.input.Key as string;
+        if (cmd.input.IfNoneMatch === '*' && objects1.has(key)) {
+          const err: any = new Error('PreconditionFailed');
+          err.name = 'PreconditionFailed';
+          err.Code = 'PreconditionFailed';
+          err.$metadata = { httpStatusCode: 412 };
+          throw err;
+        }
+        objects1.set(key, Buffer.from(cmd.input.Body));
+        return {};
+      }
+      if (name === 'DeleteObjectCommand') {
+        objects1.delete(cmd.input.Key);
+        return {};
+      }
+      return {};
+    },
+  };
+
+  const resSupported = await probeAndConfigureHallBucketProtection({
+    s3Client: supportedS3 as any,
+    bucket: 'salon-hall-bucket',
+    endpoint: 'https://s3.timeweb.cloud',
+    inboxPrefix: 'hall-inbox/',
+    appendLog: (type, module, message, details) => {
+      logs1.push({
+        id: `log-${logs1.length}`,
+        timestamp: new Date().toISOString(),
+        type,
+        module,
+        message,
+        details,
+      });
+    },
+  });
+
+  assert.equal(resSupported.s3Configured, true);
+  assert.equal(resSupported.conditionalWriteSupported, true);
+  assert.equal(resSupported.conditionalWriteStatusCode, 412);
+  assert.equal(resSupported.versioningSupported, true);
+  assert.equal(resSupported.versioningStatus, 'Enabled');
+  assert.equal(resSupported.versioningEnabledByApp, true);
+  assert.equal(versioningStatus1, 'Enabled');
+  assert.equal(objects1.size, 0); // Probe object cleaned up
+  assert.equal(logs1.length, 1);
+  assert.equal(logs1[0].type, 'success');
+
+  // Case 2: Provider rejects versioning & ignores If-None-Match: *
+  const objects2 = new Map<string, Buffer>();
+  const logs2: LogEntry[] = [];
+  const unsupportedS3 = {
+    send: async (cmd: any) => {
+      const name = cmd?.constructor?.name;
+      if (name === 'GetBucketVersioningCommand') {
+        const err: any = new Error('NotImplemented');
+        err.Code = 'NotImplemented';
+        throw err;
+      }
+      if (name === 'PutObjectCommand') {
+        objects2.set(cmd.input.Key, Buffer.from(cmd.input.Body));
+        return {};
+      }
+      if (name === 'DeleteObjectCommand') {
+        objects2.delete(cmd.input.Key);
+        return {};
+      }
+      return {};
+    },
+  };
+
+  const resUnsupported = await probeAndConfigureHallBucketProtection({
+    s3Client: unsupportedS3 as any,
+    bucket: 'salon-fallback-bucket',
+    inboxPrefix: 'hall-inbox/',
+    appendLog: (type, module, message, details) => {
+      logs2.push({
+        id: `log-${logs2.length}`,
+        timestamp: new Date().toISOString(),
+        type,
+        module,
+        message,
+        details,
+      });
+    },
+  });
+
+  assert.equal(resUnsupported.conditionalWriteSupported, false);
+  assert.equal(resUnsupported.conditionalWriteStatusCode, 200);
+  assert.equal(resUnsupported.versioningSupported, false);
+  assert.equal(resUnsupported.versioningStatus, 'Unsupported');
+  assert.ok(resUnsupported.protectionSummary.includes('hall-inbox/${device_id}/YYYYMMDD_HHMMSS_${uuid}<ext>'));
+  assert.equal(objects2.size, 0);
+  assert.equal(logs2.length, 1);
+  assert.equal(logs2[0].type, 'warning');
+});
+
+test('PUT/POST /api/hall/recorder/upload: same filename twice from same device creates 2 objects, SHA-256 duplicate returns 409, key collision returns 412', async () => {
+  const issued = generateHallRecorderKeyPair({
+    hallId: 'hall-main',
+    deviceId: 'REC-01',
+    defaultHallSource: 'dictaphone',
+    inboxPrefix: 'hall-inbox/',
+  });
+
+  let storeState: AppDatabase = {
+    calls: [],
+    logs: [],
+    config: {
+      activeModel: 'GigaChat:Ultra',
+      default_gigachat_model: 'GigaChat:Ultra',
+      megafon: { apiVersion: 'json_rpc', token: '', webhookUrl: '', autoImport: false, active: false },
+      vk: { token: '', chatId: '', enabled: false, template: '' },
+      yclients: { partnerToken: '', userToken: '', salonId: '', enabled: false },
+      hallRecorderAuth: issued.config,
+    },
+  };
+
+  const mockBucket = new Map<string, { body: Buffer; metadata: Record<string, string>; ifNoneMatch?: string }>();
+  const systemLogs: LogEntry[] = [];
+  const uuidQueue = [
+    '11111111-1111-4111-8111-111111111111',
+    '22222222-2222-4222-8222-222222222222',
+    '11111111-1111-4111-8111-111111111111', // deliberate key collision test (same timestamp + uuid)
+  ];
+
+  const app = express();
+  app.use(
+    '/api/hall',
+    createHallRouter({
+      readDb: () => storeState,
+      writeDb: (next) => {
+        storeState = next;
+      },
+      readConfigStore: async () => storeState,
+      writeConfigStore: async (next) => {
+        storeState = next;
+      },
+      appendLog: (type, module, message, details) => {
+        systemLogs.push({
+          id: `sys-${systemLogs.length}`,
+          timestamp: new Date().toISOString(),
+          type,
+          module,
+          message,
+          details,
+        });
+      },
+      saveAudioToCache: () => {},
+      triggerPipeline: () => {},
+      sendVkAlert: async () => {},
+      runInboxPollNow: async () => ({
+        polledAt: new Date().toISOString(),
+        inboxPrefix: 'hall-inbox/',
+        configured: true,
+        scannedCount: 0,
+        processedCount: 0,
+        awaitingConfirmationCount: 0,
+        duplicateCount: 0,
+        failedCount: 0,
+        outcomes: [],
+        errors: [],
+      }),
+      getSalonName: () => 'Test Salon',
+      generateUuid: () => uuidQueue.shift() || '99999999-9999-4999-8999-999999999999',
+      getRecorderS3Client: () => ({
+        bucket: 'salon-hall-bucket',
+        s3: {
+          send: async (cmd: any) => {
+            const key = cmd.input.Key as string;
+            if (cmd.input.IfNoneMatch === '*' && mockBucket.has(key)) {
+              const err: any = new Error('At least one of the pre-conditions you specified did not hold');
+              err.name = 'PreconditionFailed';
+              err.Code = 'PreconditionFailed';
+              err.$metadata = { httpStatusCode: 412 };
+              throw err;
+            }
+            mockBucket.set(key, {
+              body: Buffer.from(cmd.input.Body),
+              metadata: cmd.input.Metadata || {},
+              ifNoneMatch: cmd.input.IfNoneMatch,
+            });
+            return {};
+          },
+        },
+      }),
+    })
+  );
+
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}/api/hall/recorder/upload`;
+    const authHeader = `Bearer ${issued.plainKeyId}:${issued.plainSecretKey}`;
+
+    const wav1 = createMockWavBuffer({ durationSeconds: 45, dataTagPayload: 'take-1-same-filename' });
+    const wav2 = createMockWavBuffer({ durationSeconds: 45, dataTagPayload: 'take-2-same-filename' });
+    const wav3 = createMockWavBuffer({ durationSeconds: 45, dataTagPayload: 'take-3-collision-test' });
+
+    // 1. First upload via PUT raw binary with identical filename REC_20261207_091530.wav (no explicit device_id -> from token)
+    const res1 = await fetch(baseUrl, {
+      method: 'PUT',
+      headers: {
+        Authorization: authHeader,
+        'Content-Type': 'audio/wav',
+        'X-Filename': 'REC_20261207_091530.wav',
+        'X-Started-At': '2026-12-07T09:15:30+04:00',
+      },
+      body: new Uint8Array(wav1),
+    });
+    assert.equal(res1.status, 201);
+    const body1: any = await res1.json();
+    assert.equal(body1.deviceId, 'REC-01');
+    assert.equal(body1.ifNoneMatch, '*');
+    assert.equal(
+      body1.s3Key,
+      'hall-inbox/REC-01/20261207_091530_11111111-1111-4111-8111-111111111111.wav'
+    );
+
+    // Register processed call record in DB with wav1 SHA-256 (simulating poller ingestion)
+    storeState.calls.push({
+      call_id: 'hall-ingested-1',
+      timestamp: '2026-12-07T05:15:30.000Z',
+      duration_seconds: 45,
+      model_used: 'GigaChat:Ultra',
+      transcript: 'ok',
+      summary: 'ok',
+      key_facts: {
+        is_dispute: false,
+        dispute_reason: null,
+        promises: [],
+        tone_client: 'нейтральный',
+        tone_manager: 'нейтральный',
+        call_outcome: 'консультация',
+      },
+      trigger_phrases: [],
+      recommendations: [],
+      operator_score: null,
+      operator_comment: '',
+      status: 'completed',
+      source: 'hall',
+      hall_source: 'dictaphone',
+      audio_sha256: body1.sha256,
+    });
+
+    // 2. Second upload with the EXACT SAME filename from the SAME device (different audio content) -> must create a 2nd distinct object
+    const res2 = await fetch(baseUrl, {
+      method: 'PUT',
+      headers: {
+        Authorization: authHeader,
+        'Content-Type': 'audio/wav',
+        'X-Filename': 'REC_20261207_091530.wav',
+        'X-Started-At': '2026-12-07T09:15:30+04:00',
+      },
+      body: new Uint8Array(wav2),
+    });
+    assert.equal(res2.status, 201);
+    const body2: any = await res2.json();
+    assert.notEqual(body2.s3Key, body1.s3Key);
+    assert.equal(
+      body2.s3Key,
+      'hall-inbox/REC-01/20261207_091530_22222222-2222-4222-8222-222222222222.wav'
+    );
+    assert.equal(mockBucket.size, 2);
+    assert.equal(mockBucket.get(body1.s3Key)?.body.equals(wav1), true);
+    assert.equal(mockBucket.get(body2.s3Key)?.body.equals(wav2), true);
+    assert.equal(mockBucket.get(body1.s3Key)?.ifNoneMatch, '*');
+    assert.equal(mockBucket.get(body2.s3Key)?.ifNoneMatch, '*');
+
+    // 3. Re-uploading wav1 bytes (SHA-256 duplicate) -> still rejected with 409 Conflict
+    const formDup = new FormData();
+    formDup.append('file', new Blob([new Uint8Array(wav1)], { type: 'audio/wav' }), 'REC_20261207_091530.wav');
+    const resDup = await fetch(baseUrl, {
+      method: 'POST',
+      headers: { Authorization: authHeader },
+      body: formDup,
+    });
+    assert.equal(resDup.status, 409);
+    const bodyDup: any = await resDup.json();
+    assert.equal(bodyDup.errorCode, 'duplicate_sha256');
+    assert.equal(bodyDup.duplicateCallId, 'hall-ingested-1');
+
+    // 4. Forced key collision (same timestamp + uuid as body1.s3Key) -> S3 If-None-Match: * blocks overwrite and returns 412
+    const resCollision = await fetch(baseUrl, {
+      method: 'PUT',
+      headers: {
+        Authorization: authHeader,
+        'Content-Type': 'audio/wav',
+        'X-Filename': 'REC_20261207_091530.wav',
+        'X-Started-At': '2026-12-07T09:15:30+04:00',
+      },
+      body: new Uint8Array(wav3),
+    });
+    assert.equal(resCollision.status, 412);
+    const bodyCollision: any = await resCollision.json();
+    assert.equal(bodyCollision.errorCode, 'precondition_failed_412');
+    assert.equal(bodyCollision.s3Key, body1.s3Key);
+    // Original object at body1.s3Key remained untouched
+    assert.equal(mockBucket.get(body1.s3Key)?.body.equals(wav1), true);
+    assert.ok(systemLogs.some((l) => l.type === 'warning' && l.message.includes('412')));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+

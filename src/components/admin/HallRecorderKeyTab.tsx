@@ -70,6 +70,16 @@ export function HallRecorderKeyTab({ authToken, onConfigUpdated }: HallRecorderK
   const [s3SecretKey, setS3SecretKey] = useState<string>('');
   const [s3InboxPrefix, setS3InboxPrefix] = useState<string>('hall-inbox/');
   const [savingS3, setSavingS3] = useState<boolean>(false);
+  const [verifyingS3, setVerifyingS3] = useState<boolean>(false);
+  const [s3ProbeResult, setS3ProbeResult] = useState<{
+    checkedAt: string;
+    s3Configured: boolean;
+    conditionalWriteSupported: boolean | null;
+    conditionalWriteStatusCode?: number | null;
+    versioningSupported: boolean | null;
+    versioningStatus: string;
+    protectionSummary: string;
+  } | null>(null);
 
   const buildHeaders = (withJson = false): Record<string, string> => {
     const h: Record<string, string> = {
@@ -216,6 +226,28 @@ export function HallRecorderKeyTab({ authToken, onConfigUpdated }: HallRecorderK
     }
   };
 
+  const handleVerifyS3Protection = async () => {
+    if (verifyingS3) return;
+    setVerifyingS3(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/admin/hall-recorder-key/verify-s3-protection', {
+        method: 'POST',
+        headers: buildHeaders(true),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data?.error || `Ошибка проверки S3 (${res.status})`);
+        return;
+      }
+      setS3ProbeResult(data);
+    } catch (err: any) {
+      setError(err?.message || 'Ошибка проверки S3-защиты.');
+    } finally {
+      setVerifyingS3(false);
+    }
+  };
+
   return (
     <div className="space-y-6 text-left" id="admin-hall-recorder-key-tab">
       <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
@@ -331,8 +363,16 @@ export function HallRecorderKeyTab({ authToken, onConfigUpdated }: HallRecorderK
               </div>
             </div>
 
+            <div className="text-[11px] text-amber-950">
+              Ключ объекта в S3 формируется сервером строго по шаблону{' '}
+              <span className="font-mono font-semibold">
+                {`${issuedSecretOnce.prefix}\${device_id}/YYYYMMDD_HHMMSS_\${uuid}<ext>`}
+              </span>{' '}
+              с заголовком <span className="font-mono font-semibold">If-None-Match: *</span> (поддерживаются PUT и POST).
+            </div>
+
             <div className="bg-slate-900 text-slate-100 rounded-lg p-3 font-mono text-[11px] overflow-x-auto">
-              {`curl -X POST "<URL_СЕРВЕРА>${issuedSecretOnce.endpointPath}" \\\n  -H "Authorization: Bearer ${issuedSecretOnce.plainKeyId}:${issuedSecretOnce.plainSecretKey}" \\\n  -F "hall_source=dictaphone" \\\n  -F "file=@REC_20261207_091530.wav"`}
+              {`curl -X PUT "<URL_СЕРВЕРА>${issuedSecretOnce.endpointPath}" \\\n  -H "Authorization: Bearer ${issuedSecretOnce.plainKeyId}:${issuedSecretOnce.plainSecretKey}" \\\n  -F "hall_source=dictaphone" \\\n  -F "file=@REC_20261207_091530.wav"`}
             </div>
           </div>
         )}
@@ -461,6 +501,39 @@ export function HallRecorderKeyTab({ authToken, onConfigUpdated }: HallRecorderK
           <pre className="bg-slate-900 text-slate-100 rounded-lg p-3.5 text-[11px] font-mono overflow-x-auto">
             {status?.iamPolicyJson || '{}'}
           </pre>
+        </div>
+
+        <div className="pt-3 border-t border-slate-100 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-slate-500">
+              Защита от перезаписи: шаблон <span className="font-mono text-slate-700">hall-inbox/{'${device_id}'}/YYYYMMDD_HHMMSS_{'${uuid}'}&lt;ext&gt;</span>, <span className="font-mono text-slate-700">If-None-Match: *</span> (412) и версионирование бакета.
+            </span>
+            <button
+              type="button"
+              id="hall-verify-s3-protection-btn"
+              onClick={handleVerifyS3Protection}
+              disabled={verifyingS3}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 disabled:opacity-50 text-[11px] font-semibold text-slate-800 flex items-center gap-1.5"
+            >
+              <RefreshCw className={`w-3 h-3 ${verifyingS3 ? 'animate-spin' : ''}`} />
+              <span>{verifyingS3 ? 'Проверка Timeweb S3...' : 'Проверить If-None-Match и версионирование'}</span>
+            </button>
+          </div>
+          {s3ProbeResult && (
+            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-700 space-y-1">
+              <div>
+                <strong>Условная запись (If-None-Match: *):</strong>{' '}
+                {s3ProbeResult.conditionalWriteSupported === true
+                  ? `Подтверждена (HTTP ${s3ProbeResult.conditionalWriteStatusCode || 412})`
+                  : s3ProbeResult.conditionalWriteSupported === false
+                  ? `Не сработала (HTTP ${s3ProbeResult.conditionalWriteStatusCode ?? '—'}) — защищено UUID-шаблоном`
+                  : 'S3 не настроен'}
+                {' · '}
+                <strong>Версионирование:</strong> {s3ProbeResult.versioningStatus}
+              </div>
+              <div className="text-slate-500">{s3ProbeResult.protectionSummary}</div>
+            </div>
+          )}
         </div>
       </div>
     </div>

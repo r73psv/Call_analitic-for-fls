@@ -222,10 +222,13 @@ export default function App() {
     salonId?: string;
     salonName: string;
     envSalonName?: string;
+    salonTimeZone?: string;
+    salonTimeZoneOffset?: string;
     theme: SalonThemeId;
   } | null>(null);
 
   const currentSalonId = (currentUser?.salon_id || publicBranding?.salonId || '').trim();
+  const salonTimeZone = (publicBranding?.salonTimeZone || 'Europe/Samara').trim();
 
   useEffect(() => {
     let active = true;
@@ -240,6 +243,8 @@ export default function App() {
           salonId: typeof data.salonId === 'string' && data.salonId.trim() ? data.salonId.trim() : undefined,
           salonName: resolvedName,
           envSalonName: typeof data.envSalonName === 'string' ? data.envSalonName : '',
+          salonTimeZone: typeof data.salonTimeZone === 'string' && data.salonTimeZone.trim() ? data.salonTimeZone.trim() : 'Europe/Samara',
+          salonTimeZoneOffset: typeof data.salonTimeZoneOffset === 'string' ? data.salonTimeZoneOffset : undefined,
           theme: data.theme === 'liq28' ? 'liq28' : detectSalonTheme(resolvedName),
         });
       })
@@ -1132,6 +1137,7 @@ export default function App() {
                     userRole={userRole}
                     authToken={authToken}
                     salonId={currentSalonId}
+                    salonTimeZone={salonTimeZone}
                     dateRange={callsDateRange}
                     onDateRangeChange={setCallsDateRange}
                     isDateRangeLoading={isRefreshingCalls}
@@ -1159,6 +1165,7 @@ export default function App() {
                       onDeleteCall={handleDeleteCall}
                       userRole={userRole}
                       activeSttModel={config?.transcriptionModel}
+                      salonTimeZone={salonTimeZone}
                     />
                   ) : (
                     <div className="bg-white border border-slate-100 rounded-2xl shadow-xs py-16 flex flex-col items-center justify-center p-8 text-center text-slate-400">
@@ -1190,6 +1197,7 @@ export default function App() {
                     authToken={authToken}
                     userRole={userRole}
                     salonId={currentSalonId}
+                    salonTimeZone={salonTimeZone}
                     onRefreshCalls={() => loadData(true)}
                     onSelectCall={(id) => {
                       setSelectedCallId(id);

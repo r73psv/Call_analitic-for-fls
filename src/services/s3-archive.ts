@@ -5,11 +5,19 @@
 
 import * as fs from 'fs';
 import path from 'path';
-import { S3Client, GetObjectCommand, PutObjectCommand, HeadBucketCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import {
+  S3Client,
+  GetObjectCommand,
+  PutObjectCommand,
+  HeadBucketCommand,
+  DeleteObjectCommand,
+  GetBucketVersioningCommand,
+  PutBucketVersioningCommand,
+} from '@aws-sdk/client-s3';
 import { NodeHttpHandler } from '@smithy/node-http-handler';
 import { encrypt, decrypt } from '../store/crypto-store.js';
 import { readStore, writeStore, readStoreSync } from '../store/store.js';
-import { CallRecord, S3ArchiveBatch, S3ArchiveStatus } from '../types.js';
+import { CallRecord, LogEntry, S3ArchiveBatch, S3ArchiveStatus } from '../types.js';
 
 export interface S3ClientArchiveInfo {
   s3: S3Client;
@@ -744,4 +752,196 @@ export async function deletePendingTranscriptionAudio(meta: {
       // ignore cleanup failure
     }
   }
+}
+
+/**
+ * Проверяет, является ли ошибка S3 ответом 412 PreconditionFailed (сработал заголовок If-None-Match: *).
+ */
+export function isS3PreconditionFailedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const anyErr = err as {
+    $metadata?: { httpStatusCode?: number };
+    statusCode?: number;
+    Code?: string;
+    code?: string;
+    name?: string;
+    message?: string;
+  };
+  const httpCode = anyErr.$metadata?.httpStatusCode ?? anyErr.statusCode;
+  if (httpCode === 412) return true;
+  const code = String(anyErr.Code || anyErr.code || anyErr.name || '');
+  if (/PreconditionFailed/i.test(code)) return true;
+  return /412|PreconditionFailed/i.test(String(anyErr.message || ''));
+}
+
+export interface HallBucketProtectionProbeResult {
+  checkedAt: string;
+  s3Configured: boolean;
+  bucket?: string;
+  endpoint?: string;
+  conditionalWriteSupported: boolean | null;
+  conditionalWriteStatusCode?: number | null;
+  versioningSupported: boolean | null;
+  versioningStatus: 'Enabled' | 'Suspended' | 'Disabled' | 'Unsupported' | 'NotConfigured';
+  versioningEnabledByApp: boolean;
+  protectionSummary: string;
+  error?: string;
+}
+
+/**
+ * Проверяет поддержку условной записи (`If-None-Match: *` → 412 PreconditionFailed)
+ * и бакетного версионирования в Timeweb S3. При поддержке версионирования автоматически
+ * включает его (`Status: Enabled`) для бакета с зальными записями; если версионирование
+ * или условная запись не поддерживаются, фиксирует это в SystemLogs с указанием защиты
+ * шаблоном ключа `hall-inbox/${device_id}/YYYYMMDD_HHMMSS_${uuid}<ext>`.
+ */
+export async function probeAndConfigureHallBucketProtection(options?: {
+  s3Client?: Pick<S3Client, 'send'>;
+  bucket?: string;
+  endpoint?: string;
+  inboxPrefix?: string;
+  appendLog?: (
+    type: LogEntry['type'],
+    module: LogEntry['module'],
+    message: string,
+    details?: string
+  ) => void;
+}): Promise<HallBucketProtectionProbeResult> {
+  const checkedAt = new Date().toISOString();
+  const clientInfo = options?.s3Client && options?.bucket
+    ? {
+        s3: options.s3Client,
+        bucket: options.bucket,
+        endpoint: options.endpoint || 'https://s3.timeweb.cloud',
+        keyPrefix: '',
+      }
+    : getArchiveS3Client();
+
+  const logFn = options?.appendLog;
+
+  if (!clientInfo) {
+    const summary =
+      'S3 Timeweb не настроен: проверка версионирования и If-None-Match отложена; серверный шаблон ключа hall-inbox/${device_id}/YYYYMMDD_HHMMSS_${uuid}<ext> активен по умолчанию.';
+    logFn?.('info', 'hall', `[S3 Protection] ${summary}`);
+    return {
+      checkedAt,
+      s3Configured: false,
+      conditionalWriteSupported: null,
+      conditionalWriteStatusCode: null,
+      versioningSupported: null,
+      versioningStatus: 'NotConfigured',
+      versioningEnabledByApp: false,
+      protectionSummary: summary,
+    };
+  }
+
+  let versioningSupported: boolean | null = null;
+  let versioningStatus: HallBucketProtectionProbeResult['versioningStatus'] = 'Disabled';
+  let versioningEnabledByApp = false;
+  let versioningDetail = '';
+
+  try {
+    const curVer = await clientInfo.s3.send(
+      new GetBucketVersioningCommand({ Bucket: clientInfo.bucket })
+    );
+    if (curVer.Status === 'Enabled') {
+      versioningSupported = true;
+      versioningStatus = 'Enabled';
+      versioningDetail = 'Версионирование бакета уже включено (Status=Enabled).';
+    } else {
+      await clientInfo.s3.send(
+        new PutBucketVersioningCommand({
+          Bucket: clientInfo.bucket,
+          VersioningConfiguration: { Status: 'Enabled' },
+        })
+      );
+      versioningSupported = true;
+      versioningStatus = 'Enabled';
+      versioningEnabledByApp = true;
+      versioningDetail = 'Версионирование бакета поддерживается Timeweb S3 и успешно включено (Status=Enabled).';
+    }
+  } catch (verErr: any) {
+    versioningSupported = false;
+    versioningStatus = 'Unsupported';
+    versioningDetail = `Версионирование бакета недоступно (${verErr?.Code || verErr?.name || verErr?.message || 'error'}): защита от затирания обеспечивается шаблоном ключа hall-inbox/\${device_id}/YYYYMMDD_HHMMSS_\${uuid}<ext>.`;
+  }
+
+  // Проверка условной записи If-None-Match: * -> повторная запись того же ключа обязана вернуть 412
+  const cleanInbox = (options?.inboxPrefix || 'hall-inbox/').replace(/^\/+/, '');
+  const prefixWithSlash = cleanInbox.endsWith('/') ? cleanInbox : `${cleanInbox}/`;
+  const probeKey = `${prefixWithSlash}_probe/if_none_match_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.txt`;
+  let conditionalWriteSupported: boolean | null = null;
+  let conditionalWriteStatusCode: number | null = null;
+  let conditionalDetail = '';
+
+  try {
+    await clientInfo.s3.send(
+      new PutObjectCommand({
+        Bucket: clientInfo.bucket,
+        Key: probeKey,
+        Body: Buffer.from('probe-if-none-match-1', 'utf8'),
+        ContentType: 'text/plain',
+        IfNoneMatch: '*',
+      })
+    );
+
+    try {
+      await clientInfo.s3.send(
+        new PutObjectCommand({
+          Bucket: clientInfo.bucket,
+          Key: probeKey,
+          Body: Buffer.from('probe-if-none-match-2', 'utf8'),
+          ContentType: 'text/plain',
+          IfNoneMatch: '*',
+        })
+      );
+      // Повторный PutObject без 412 — провайдер проигнорировал If-None-Match: *
+      conditionalWriteSupported = false;
+      conditionalWriteStatusCode = 200;
+      conditionalDetail =
+        'Timeweb S3 принял повторный PutObject с If-None-Match: * без кода 412 (условная запись не сработала; коллизии исключаются UUID-шаблоном ключа).';
+    } catch (condErr: any) {
+      if (isS3PreconditionFailedError(condErr)) {
+        conditionalWriteSupported = true;
+        conditionalWriteStatusCode = 412;
+        conditionalDetail =
+          'Условная запись If-None-Match: * подтверждена: повторный PutObject того же ключа вернул 412 PreconditionFailed.';
+      } else {
+        conditionalWriteSupported = false;
+        conditionalWriteStatusCode = condErr?.$metadata?.httpStatusCode || null;
+        conditionalDetail = `Ошибка проверки If-None-Match: * (${condErr?.message || condErr}).`;
+      }
+    }
+  } catch (initProbeErr: any) {
+    conditionalWriteSupported = false;
+    conditionalWriteStatusCode = initProbeErr?.$metadata?.httpStatusCode || null;
+    conditionalDetail = `Не удалось выполнить пробный PutObject с If-None-Match: * (${initProbeErr?.message || initProbeErr}).`;
+  } finally {
+    await clientInfo.s3
+      .send(new DeleteObjectCommand({ Bucket: clientInfo.bucket, Key: probeKey }))
+      .catch(() => {});
+  }
+
+  const protectionSummary = `${conditionalDetail} ${versioningDetail}`.trim();
+  const logType: LogEntry['type'] =
+    conditionalWriteSupported && versioningSupported ? 'success' : 'warning';
+  logFn?.(
+    logType,
+    'hall',
+    `[S3 Protection] Бакет "${clientInfo.bucket}": ${protectionSummary}`,
+    `conditionalWriteSupported=${String(conditionalWriteSupported)} (HTTP=${String(conditionalWriteStatusCode)}), versioningStatus=${versioningStatus}`
+  );
+
+  return {
+    checkedAt,
+    s3Configured: true,
+    bucket: clientInfo.bucket,
+    endpoint: clientInfo.endpoint,
+    conditionalWriteSupported,
+    conditionalWriteStatusCode,
+    versioningSupported,
+    versioningStatus,
+    versioningEnabledByApp,
+    protectionSummary,
+  };
 }

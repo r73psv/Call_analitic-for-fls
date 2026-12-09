@@ -291,6 +291,9 @@ export interface CallRecord {
   hall_id?: string;
   device_id?: string;
   started_at?: string;
+  started_at_local?: string;
+  started_at_timezone?: string;
+  started_at_offset?: string;
   audio_sha256?: string;
   original_filename?: string;
   file_size_bytes?: number;

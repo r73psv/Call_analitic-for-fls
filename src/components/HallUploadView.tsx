@@ -18,10 +18,13 @@ import {
   Upload,
 } from 'lucide-react';
 import { CallRecord, HallAudioSource, UserRole } from '../types.js';
+import { formatNaiveDateTimeInputWithSalonOffset, parseHallStartedAtInput } from '../services/vkDailyReport.js';
 
 interface HallInboxStatusResponse {
   s3Configured: boolean;
   inboxPrefix: string;
+  salonTimeZone?: string;
+  salonTimeZoneOffset?: string;
   limits: {
     maxFileSizeBytes: number;
     maxFileSizeMb: number;
@@ -81,6 +84,7 @@ interface HallUploadViewProps {
   authToken?: string | null;
   userRole: UserRole;
   salonId?: string;
+  salonTimeZone?: string;
   onRefreshCalls: () => Promise<void> | void;
   onSelectCall: (callId: string) => void;
   onCallUpdated: (call: CallRecord) => void;
@@ -119,6 +123,7 @@ export function HallUploadView({
   authToken,
   userRole,
   salonId,
+  salonTimeZone,
   onRefreshCalls,
   onSelectCall,
   onCallUpdated,
@@ -139,6 +144,8 @@ export function HallUploadView({
   const [confirmInputs, setConfirmInputs] = useState<Record<string, string>>({});
   const [confirmBusyId, setConfirmBusyId] = useState<string | null>(null);
   const [confirmError, setConfirmError] = useState<string | null>(null);
+
+  const effectiveSalonTimeZone = inboxStatus?.salonTimeZone || salonTimeZone || 'Europe/Samara';
 
   const awaitingConfirmationCalls = useMemo(
     () =>
@@ -202,9 +209,11 @@ export function HallUploadView({
       if (hallId.trim()) formData.append('hall_id', hallId.trim());
       if (deviceId.trim()) formData.append('device_id', deviceId.trim());
       if (fallbackStartedAt.trim()) {
-        const dt = new Date(fallbackStartedAt);
-        if (!isNaN(dt.getTime())) {
-          formData.append('started_at', dt.toISOString());
+        // Отправляем ручное время вместе со смещением часового пояса салона (YYYY-MM-DDTHH:mm:ss+04:00),
+        // чтобы оно не зависело от часового пояса браузера.
+        const parsedManual = parseHallStartedAtInput(fallbackStartedAt, effectiveSalonTimeZone);
+        if (parsedManual.valid) {
+          formData.append('started_at', formatNaiveDateTimeInputWithSalonOffset(fallbackStartedAt, effectiveSalonTimeZone));
         }
       }
       for (const f of selectedFiles) {
@@ -263,11 +272,15 @@ export function HallUploadView({
       setConfirmError('Укажите дату и время начала записи перед подтверждением.');
       return;
     }
-    const parsed = new Date(rawVal);
-    if (isNaN(parsed.getTime())) {
+    const parsed = parseHallStartedAtInput(rawVal, call.started_at_timezone || effectiveSalonTimeZone);
+    if (!parsed.valid) {
       setConfirmError('Некорректная дата/время.');
       return;
     }
+    const formattedWithOffset = formatNaiveDateTimeInputWithSalonOffset(
+      rawVal,
+      call.started_at_timezone || effectiveSalonTimeZone
+    );
 
     setConfirmBusyId(call.call_id);
     setConfirmError(null);
@@ -278,7 +291,7 @@ export function HallUploadView({
           ...buildAuthHeaders(),
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ started_at: parsed.toISOString() }),
+        body: JSON.stringify({ started_at: formattedWithOffset }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -746,7 +759,15 @@ export function HallUploadView({
                     </span>
                   </div>
                   <div className="text-[11px] text-slate-400 tabular-nums">
-                    {new Date(call.timestamp).toLocaleString('ru-RU')} · {formatDurationRu(call.duration_seconds)} · {call.hall_ingestion_channel === 's3_inbox' ? 'S3 hall-inbox/' : 'Ручная загрузка'}
+                    {new Date(call.started_at || call.timestamp).toLocaleString('ru-RU', {
+                      timeZone: call.started_at_timezone || effectiveSalonTimeZone,
+                      day: '2-digit',
+                      month: '2-digit',
+                      year: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}{' '}
+                    · {formatDurationRu(call.duration_seconds)} · {call.hall_ingestion_channel === 's3_inbox' ? 'S3 hall-inbox/' : 'Ручная загрузка'}
                   </div>
                 </div>
                 <div className="text-[11px] font-semibold shrink-0">

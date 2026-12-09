@@ -11,9 +11,15 @@ import { PutObjectCommand } from '@aws-sdk/client-s3';
 import { CallRecord, HallAudioSource, LogEntry } from '../types.js';
 import { readStore, writeStore } from '../store/store.js';
 import { getCurrentUser, logAccess, requireRole, resolveInstanceSalonId } from './auth.js';
-import { getArchiveS3Client, uploadEncryptedAudioOriginalToS3, downloadEncryptedAudioOriginalFromS3 } from '../services/s3-archive.js';
+import {
+  getArchiveS3Client,
+  uploadEncryptedAudioOriginalToS3,
+  downloadEncryptedAudioOriginalFromS3,
+  isS3PreconditionFailedError,
+} from '../services/s3-archive.js';
 import {
   buildHallArchiveS3Key,
+  buildHallInboxRecorderS3Key,
   formatHallLongRecordingVkAlert,
   getHallInboxPrefix,
   getHallRuntimeLimits,
@@ -23,10 +29,17 @@ import {
   HallValidationResult,
   normalizeHallSource,
   parseStartedAtFromFilename,
+  sanitizeHallDeviceId,
   validateHallAudioFile,
   verifyHallRecorderKeyCredentials,
 } from '../services/hallAudioIngestion.js';
 import { getHallInboxPollerState, HallInboxPollResult } from '../services/hallInboxPoller.js';
+import {
+  formatUtcOffsetMinutes,
+  getTimeZoneOffsetMinutes,
+  parseHallStartedAtInput,
+  resolveReportTimeZone,
+} from '../services/vkDailyReport.js';
 
 export interface HallRouterDeps {
   readDb: () => any;
@@ -47,6 +60,14 @@ export interface HallRouterDeps {
   sendVkAlert: (message: string) => Promise<void>;
   runInboxPollNow: () => Promise<HallInboxPollResult>;
   getSalonName: () => string;
+  getRecorderS3Client?: () => {
+    s3: { send: (cmd: any) => Promise<any> };
+    bucket: string;
+    keyPrefix?: string;
+  } | null;
+  generateUuid?: () => string;
+  readConfigStore?: typeof readStore;
+  writeConfigStore?: typeof writeStore;
 }
 
 const hallUpload = multer({
@@ -123,6 +144,9 @@ export function buildAndStoreHallCallRecord(params: {
   hallId?: string;
   deviceId?: string;
   startedAt?: string;
+  startedAtLocal?: string;
+  startedAtTimezone?: string;
+  startedAtOffset?: string;
   startedAtParseStatus: 'parsed' | 'manual_required' | 'confirmed';
   ingestionChannel: 'manual_batch' | 's3_inbox' | 'recorder_api';
   salonId: string;
@@ -177,6 +201,9 @@ export function buildAndStoreHallCallRecord(params: {
     hall_id: params.hallId?.trim() || undefined,
     device_id: params.deviceId?.trim() || undefined,
     started_at: params.startedAt,
+    started_at_local: params.startedAtLocal,
+    started_at_timezone: params.startedAtTimezone,
+    started_at_offset: params.startedAtOffset,
     audio_sha256: params.validation.sha256,
     original_filename: cleanFilename,
     file_size_bytes: params.validation.fileSizeBytes,
@@ -238,15 +265,25 @@ export function createHallRouter(deps: HallRouterDeps): Router {
         const manualStartedAtRaw =
           typeof req.body?.started_at === 'string' ? req.body.started_at.trim() : '';
 
+        // Правило часовых поясов для ручного started_at:
+        // - строка с явным смещением (+04:00) или Z канонизируется в UTC как есть;
+        // - наивная строка (без зоны) трактуется как локальное время салона (SALON_TIMEZONE), а не как UTC.
+        const salonTimeZone = resolveReportTimeZone();
         let manualStartedAtIso: string | undefined;
+        let manualStartedAtLocal: string | undefined;
+        let manualStartedAtTimezone: string | undefined;
+        let manualStartedAtOffset: string | undefined;
         if (manualStartedAtRaw) {
-          const parsedManual = new Date(manualStartedAtRaw);
-          if (isNaN(parsedManual.getTime())) {
+          const parsedManual = parseHallStartedAtInput(manualStartedAtRaw, salonTimeZone);
+          if (!parsedManual.valid) {
             return res.status(400).json({
-              error: 'Некорректный формат поля started_at. Используйте формат даты/времени ISO 8601.',
+              error: 'Некорректный формат поля started_at. Используйте ISO 8601 (с зоной или в локальном времени салона) или ДД.ММ.ГГГГ ЧЧ:ММ.',
             });
           }
-          manualStartedAtIso = parsedManual.toISOString();
+          manualStartedAtIso = parsedManual.utcIso;
+          manualStartedAtLocal = parsedManual.localIsoWithOffset;
+          manualStartedAtTimezone = parsedManual.timeZone;
+          manualStartedAtOffset = parsedManual.offset;
         }
 
         const user = getCurrentUser(req);
@@ -340,16 +377,25 @@ export function createHallRouter(deps: HallRouterDeps): Router {
 
           batchSeenHashes.add(validation.sha256);
 
-          // Определение started_at из имени файла (REC_20261207_091530.wav) или ручного fallback
-          const parsedFromName = parseStartedAtFromFilename(safeFilename);
+          // Определение started_at из имени файла (REC_20261207_091530.wav в SALON_TIMEZONE) или ручного fallback
+          const parsedFromName = parseStartedAtFromFilename(safeFilename, salonTimeZone);
           let resolvedStartedAt: string | undefined;
+          let resolvedStartedAtLocal: string | undefined;
+          let resolvedStartedAtTimezone: string | undefined;
+          let resolvedStartedAtOffset: string | undefined;
           let startedAtParseStatus: 'parsed' | 'manual_required' | 'confirmed' = 'manual_required';
 
           if (parsedFromName.parsed && parsedFromName.startedAt) {
             resolvedStartedAt = parsedFromName.startedAt;
+            resolvedStartedAtLocal = parsedFromName.startedAtLocal;
+            resolvedStartedAtTimezone = parsedFromName.startedAtTimezone;
+            resolvedStartedAtOffset = parsedFromName.startedAtOffset;
             startedAtParseStatus = 'parsed';
           } else if (manualStartedAtIso) {
             resolvedStartedAt = manualStartedAtIso;
+            resolvedStartedAtLocal = manualStartedAtLocal;
+            resolvedStartedAtTimezone = manualStartedAtTimezone;
+            resolvedStartedAtOffset = manualStartedAtOffset;
             startedAtParseStatus = 'confirmed';
           }
 
@@ -372,6 +418,9 @@ export function createHallRouter(deps: HallRouterDeps): Router {
             hallId,
             deviceId,
             startedAt: resolvedStartedAt,
+            startedAtLocal: resolvedStartedAtLocal,
+            startedAtTimezone: resolvedStartedAtTimezone,
+            startedAtOffset: resolvedStartedAtOffset,
             startedAtParseStatus,
             ingestionChannel: 'manual_batch',
             salonId,
@@ -511,8 +560,11 @@ export function createHallRouter(deps: HallRouterDeps): Router {
           return res.status(400).json({ error: 'Укажите дату и время начала записи (started_at).' });
         }
 
-        const parsedDate = new Date(startedAtRaw);
-        if (isNaN(parsedDate.getTime())) {
+        // Правило часовых поясов для ручного подтверждения started_at:
+        // - строка с явным смещением (+04:00) или Z канонизируется в UTC как есть;
+        // - наивная строка без зоны трактуется строго как локальное время салона (SALON_TIMEZONE), а не как UTC.
+        const parsedStarted = parseHallStartedAtInput(startedAtRaw);
+        if (!parsedStarted.valid) {
           return res.status(400).json({ error: 'Некорректный формат даты и времени started_at.' });
         }
 
@@ -532,7 +584,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
           return res.status(403).json({ error: 'Нет доступа к записи другого филиала.' });
         }
 
-        const startedAtIso = parsedDate.toISOString();
+        const startedAtIso = parsedStarted.utcIso;
         const updatedHallId =
           typeof req.body?.hall_id === 'string' && req.body.hall_id.trim()
             ? req.body.hall_id.trim()
@@ -548,6 +600,9 @@ export function createHallRouter(deps: HallRouterDeps): Router {
 
         const sourceLabel = getHallSourceLabel(updatedHallSource);
         call.started_at = startedAtIso;
+        call.started_at_local = parsedStarted.localIsoWithOffset;
+        call.started_at_timezone = parsedStarted.timeZone;
+        call.started_at_offset = parsedStarted.offset;
         call.timestamp = startedAtIso;
         call.hall_id = updatedHallId;
         call.device_id = updatedDeviceId;
@@ -595,23 +650,75 @@ export function createHallRouter(deps: HallRouterDeps): Router {
   );
 
   /**
-   * POST /api/hall/recorder/upload
-   * Загрузка файла с телефона-рекордера по отдельному write-only ключу (права только на запись в hall-inbox/, 152-ФЗ).
+   * Middleware для PUT/POST /api/hall/recorder/upload:
+   * поддерживает как multipart/form-data (поле file/files), так и прямой бинарный PUT (audio/wav, audio/mpeg).
    */
-  router.post(
-    '/recorder/upload',
-    handleMulterUpload(
-      hallUpload.fields([
-        { name: 'file', maxCount: 1 },
-        { name: 'files', maxCount: 1 },
-      ])
-    ),
-    async (req: Request, res: Response) => {
-      try {
-        const store = await readStore();
-        const { keyId, secret } = extractRecorderCredentials(req);
+  const parseRecorderUploadMiddleware = (req: Request, res: Response, next: NextFunction) => {
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (contentType.includes('multipart/form-data')) {
+      return handleMulterUpload(
+        hallUpload.fields([
+          { name: 'file', maxCount: 1 },
+          { name: 'files', maxCount: 1 },
+        ])
+      )(req, res, next);
+    }
 
-        if (!verifyHallRecorderKeyCredentials(store.config.hallRecorderAuth, keyId, secret)) {
+    // Raw binary body support (для прямого PUT /api/hall/recorder/upload)
+    if (Buffer.isBuffer(req.body)) {
+      return next();
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let aborted = false;
+
+    req.on('data', (chunk: Buffer) => {
+      if (aborted) return;
+      totalBytes += chunk.length;
+      if (totalBytes > HALL_MAX_FILE_SIZE_BYTES) {
+        aborted = true;
+        res.status(413).json({
+          error: 'Размер загружаемого файла превышает лимит 200 МБ.',
+        });
+        req.destroy();
+        return;
+      }
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+
+    req.on('end', () => {
+      if (aborted) return;
+      (req as any).rawRecorderBuffer = Buffer.concat(chunks);
+      next();
+    });
+
+    req.on('error', (err) => {
+      if (aborted) return;
+      res.status(400).json({ error: `Ошибка чтения тела запроса: ${err.message}` });
+    });
+  };
+
+  /**
+   * PUT / POST /api/hall/recorder/upload
+   * Загрузка файла с телефона-рекордера по отдельному write-only ключу (или авторизованной сессии):
+   *   - ключ объекта в S3: hall-inbox/${device_id}/YYYYMMDD_HHMMSS_${uuid}<ext>
+   *   - device_id обязателен (приоритетно из токена ключа; для файлов без device_id — из токена/сессии)
+   *   - If-None-Match: * при PutObject (при коллизии ключа возвращает 412 PreconditionFailed)
+   */
+  const handleRecorderUpload = async (req: Request, res: Response) => {
+    try {
+      const readCfg = deps.readConfigStore ?? readStore;
+      const writeCfg = deps.writeConfigStore ?? writeStore;
+      const store = await readCfg();
+      const { keyId, secret } = extractRecorderCredentials(req);
+      const sessionUser = getCurrentUser(req);
+
+      let authCfg = store.config.hallRecorderAuth;
+      let authChannel: 'recorder_key' | 'session' = 'recorder_key';
+
+      if (keyId || secret) {
+        if (!verifyHallRecorderKeyCredentials(authCfg, keyId, secret)) {
           deps.appendLog(
             'warning',
             'hall',
@@ -621,130 +728,256 @@ export function createHallRouter(deps: HallRouterDeps): Router {
             error: 'Недействительный или отключённый ключ загрузки рекордера.',
           });
         }
-
-        const filesMap = (req.files || {}) as Record<string, Express.Multer.File[]>;
-        const file =
-          (Array.isArray(filesMap.file) ? filesMap.file[0] : undefined) ||
-          (Array.isArray(filesMap.files) ? filesMap.files[0] : undefined);
-
-        if (!file) {
-          return res.status(400).json({ error: 'Аудиофайл не передан в запросе (поле file).' });
-        }
-
-        const originalName = Buffer.from(file.originalname || 'recording.wav', 'latin1').toString('utf8');
-        const safeFilename = path
-          .basename(originalName || 'recording.wav')
-          .replace(/[^a-zA-Z0-9._-]/g, '_');
-
-        const authCfg = store.config.hallRecorderAuth!;
-        const hallSource = normalizeHallSource(
-          typeof req.body?.hall_source === 'string'
-            ? req.body.hall_source
-            : authCfg.defaultHallSource || 'dictaphone'
+      } else if (
+        sessionUser &&
+        (sessionUser.role === 'admin' || sessionUser.role === 'manager' || sessionUser.role === 'operator')
+      ) {
+        authChannel = 'session';
+      } else {
+        deps.appendLog(
+          'warning',
+          'hall',
+          `[Recorder API] Отклонена попытка загрузки без учётных данных рекордера или сессии (IP=${req.ip || 'unknown'}).`
         );
-        const hallId =
-          (typeof req.body?.hall_id === 'string' && req.body.hall_id.trim()) || authCfg.hallId || '';
-        const deviceId =
-          (typeof req.body?.device_id === 'string' && req.body.device_id.trim()) || authCfg.deviceId || '';
-        const startedAtRaw = typeof req.body?.started_at === 'string' ? req.body.started_at.trim() : '';
-
-        const db = deps.readDb();
-        const validation = validateHallAudioFile({
-          buffer: file.buffer,
-          filename: safeFilename,
-          mimeType: file.mimetype,
-          existingCalls: Array.isArray(db.calls) ? db.calls : [],
+        return res.status(401).json({
+          error: 'Требуется действующий write-only ключ рекордера или авторизованная сессия.',
         });
+      }
 
-        if (!validation.valid) {
-          deps.appendLog(
-            validation.errorCode === 'duplicate_sha256' ? 'warning' : 'error',
-            'hall',
-            `[Recorder API] Отклонён файл "${safeFilename}" (key=${keyId}): ${validation.errorMessage}`,
-            `sha256=${validation.sha256 || 'n/a'}`
-          );
+      const filesMap = (req.files || {}) as Record<string, Express.Multer.File[]>;
+      const multipartFile =
+        (Array.isArray(filesMap.file) ? filesMap.file[0] : undefined) ||
+        (Array.isArray(filesMap.files) ? filesMap.files[0] : undefined);
 
-          if (validation.triggerVkAlert) {
-            const vkText = formatHallLongRecordingVkAlert({
-              filename: safeFilename,
-              durationSeconds: validation.durationSeconds,
-              hallId: hallId || undefined,
-              deviceId: deviceId || undefined,
-              hallSource,
-              salonName: deps.getSalonName(),
-            });
-            await deps.sendVkAlert(vkText).catch(() => {});
-          }
+      const rawBuffer: Buffer | undefined = multipartFile?.buffer
+        ? multipartFile.buffer
+        : Buffer.isBuffer(req.body)
+        ? req.body
+        : Buffer.isBuffer((req as any).rawRecorderBuffer)
+        ? (req as any).rawRecorderBuffer
+        : undefined;
 
-          const statusCode = validation.errorCode === 'duplicate_sha256' ? 409 : 400;
-          return res.status(statusCode).json({
-            error: validation.errorMessage,
-            errorCode: validation.errorCode,
-            sha256: validation.sha256,
-            duplicateCallId: validation.duplicateCallId,
+      if (!rawBuffer || rawBuffer.length === 0) {
+        return res.status(400).json({ error: 'Аудиофайл не передан в запросе (поле file или бинарное тело).' });
+      }
+
+      const headerFilename =
+        typeof req.headers['x-filename'] === 'string'
+          ? req.headers['x-filename']
+          : typeof req.headers['x-file-name'] === 'string'
+          ? req.headers['x-file-name']
+          : typeof req.query?.filename === 'string'
+          ? req.query.filename
+          : '';
+
+      const rawOriginalName = multipartFile?.originalname
+        ? Buffer.from(multipartFile.originalname, 'latin1').toString('utf8')
+        : headerFilename || 'recording.wav';
+
+      const safeFilename = path
+        .basename(rawOriginalName || 'recording.wav')
+        .replace(/[^a-zA-Z0-9._-]/g, '_');
+
+      const rawMimeType =
+        multipartFile?.mimetype ||
+        (typeof req.headers['content-type'] === 'string' ? req.headers['content-type'].split(';')[0].trim() : '');
+
+      const reqHallSource =
+        typeof req.body?.hall_source === 'string'
+          ? req.body.hall_source
+          : typeof req.headers['x-hall-source'] === 'string'
+          ? req.headers['x-hall-source']
+          : typeof req.query?.hall_source === 'string'
+          ? req.query.hall_source
+          : undefined;
+
+      const hallSource = normalizeHallSource(
+        reqHallSource || authCfg?.defaultHallSource || 'dictaphone'
+      );
+
+      const reqHallId =
+        (typeof req.body?.hall_id === 'string' && req.body.hall_id.trim()) ||
+        (typeof req.headers['x-hall-id'] === 'string' && req.headers['x-hall-id'].trim()) ||
+        (typeof req.query?.hall_id === 'string' && req.query.hall_id.trim()) ||
+        '';
+      const hallId = reqHallId || authCfg?.hallId || '';
+
+      const reqDeviceId =
+        (typeof req.body?.device_id === 'string' && req.body.device_id.trim()) ||
+        (typeof req.headers['x-device-id'] === 'string' && req.headers['x-device-id'].trim()) ||
+        (typeof req.query?.device_id === 'string' && req.query.device_id.trim()) ||
+        '';
+
+      // device_id обязателен: приоритет — device_id, привязанный к токену ключа;
+      // при отсутствии device_id в запросе — устройство из токена (deviceId/keyId) или сессии.
+      const tokenBoundDeviceId = authChannel === 'recorder_key' ? (authCfg?.deviceId || '').trim() : '';
+      const sessionFallbackDeviceId =
+        authChannel === 'recorder_key'
+          ? (authCfg?.keyId || '').trim()
+          : (sessionUser?.username || sessionUser?.id || '').trim();
+      const rawResolvedDeviceId = tokenBoundDeviceId || reqDeviceId || sessionFallbackDeviceId;
+      const resolvedDeviceId = sanitizeHallDeviceId(rawResolvedDeviceId);
+
+      if (!resolvedDeviceId) {
+        return res.status(400).json({
+          error: 'device_id обязателен для загрузки (задайте device_id в токене ключа рекордера, сессии или запросе).',
+        });
+      }
+
+      const startedAtRaw =
+        (typeof req.body?.started_at === 'string' && req.body.started_at.trim()) ||
+        (typeof req.headers['x-started-at'] === 'string' && req.headers['x-started-at'].trim()) ||
+        (typeof req.query?.started_at === 'string' && req.query.started_at.trim()) ||
+        '';
+
+      const salonTimeZone = resolveReportTimeZone();
+      let normalizedStartedAtForMeta = '';
+      let keyStampUtcIso: string | undefined;
+      if (startedAtRaw) {
+        const parsedRecStarted = parseHallStartedAtInput(startedAtRaw, salonTimeZone);
+        if (!parsedRecStarted.valid) {
+          return res.status(400).json({ error: 'Некорректный формат поля started_at.' });
+        }
+        normalizedStartedAtForMeta = parsedRecStarted.localIsoWithOffset;
+        keyStampUtcIso = parsedRecStarted.utcIso;
+      }
+
+      const db = deps.readDb();
+      const validation = validateHallAudioFile({
+        buffer: rawBuffer,
+        filename: safeFilename,
+        mimeType: rawMimeType,
+        existingCalls: Array.isArray(db.calls) ? db.calls : [],
+      });
+
+      if (!validation.valid) {
+        deps.appendLog(
+          validation.errorCode === 'duplicate_sha256' ? 'warning' : 'error',
+          'hall',
+          `[Recorder API] Отклонён файл "${safeFilename}" (device=${resolvedDeviceId}, key=${authCfg?.keyId || sessionUser?.username || 'session'}): ${validation.errorMessage}`,
+          `sha256=${validation.sha256 || 'n/a'}`
+        );
+
+        if (validation.triggerVkAlert) {
+          const vkText = formatHallLongRecordingVkAlert({
+            filename: safeFilename,
+            durationSeconds: validation.durationSeconds,
+            hallId: hallId || undefined,
+            deviceId: resolvedDeviceId,
+            hallSource,
+            salonName: deps.getSalonName(),
           });
+          await deps.sendVkAlert(vkText).catch(() => {});
         }
 
-        const s3Client = getArchiveS3Client();
-        if (!s3Client) {
-          return res.status(503).json({
-            error: 'S3-хранилище Timeweb не настроено на сервере для приёма файлов в hall-inbox/.',
-          });
-        }
+        const statusCode = validation.errorCode === 'duplicate_sha256' ? 409 : 400;
+        return res.status(statusCode).json({
+          error: validation.errorMessage,
+          errorCode: validation.errorCode,
+          sha256: validation.sha256,
+          duplicateCallId: validation.duplicateCallId,
+        });
+      }
 
-        const inboxPrefix = getHallInboxPrefix(authCfg.prefix);
-        const targetS3Key = `${inboxPrefix}${Date.now()}_${safeFilename}`;
-        const mimeType =
-          file.mimetype && file.mimetype !== 'application/octet-stream'
-            ? file.mimetype
-            : validation.format === 'wav'
-            ? 'audio/wav'
-            : 'audio/mpeg';
+      const s3Client = deps.getRecorderS3Client ? deps.getRecorderS3Client() : getArchiveS3Client();
+      if (!s3Client) {
+        return res.status(503).json({
+          error: 'S3-хранилище Timeweb не настроено на сервере для приёма файлов в hall-inbox/.',
+        });
+      }
 
+      const inboxPrefix = getHallInboxPrefix(
+        authCfg?.prefix || store.config.credentials?.hallInboxPrefix
+      );
+      const serverUuid = deps.generateUuid ? deps.generateUuid() : crypto.randomUUID();
+      const targetS3Key = buildHallInboxRecorderS3Key({
+        inboxPrefix,
+        deviceId: resolvedDeviceId,
+        filename: safeFilename,
+        startedAt: keyStampUtcIso || new Date(),
+        timeZone: salonTimeZone,
+        uuid: serverUuid,
+      });
+
+      const mimeType =
+        rawMimeType && rawMimeType !== 'application/octet-stream' && !rawMimeType.includes('multipart')
+          ? rawMimeType
+          : validation.format === 'wav'
+          ? 'audio/wav'
+          : 'audio/mpeg';
+
+      try {
         await s3Client.s3.send(
           new PutObjectCommand({
             Bucket: s3Client.bucket,
             Key: targetS3Key,
-            Body: file.buffer,
+            Body: rawBuffer,
             ContentType: mimeType,
+            IfNoneMatch: '*',
             Metadata: {
               source: 'hall',
               'hall-source': hallSource,
               'hall-id': hallId,
-              'device-id': deviceId,
-              'started-at': startedAtRaw,
+              'device-id': resolvedDeviceId,
+              'started-at': normalizedStartedAtForMeta,
+              'original-filename': safeFilename,
+              'server-uuid': serverUuid,
               sha256: validation.sha256,
-              'uploader-key-id': authCfg.keyId,
+              'uploader-key-id': authCfg?.keyId || sessionUser?.username || 'session',
             },
           })
         );
+      } catch (s3Err: any) {
+        if (isS3PreconditionFailedError(s3Err)) {
+          deps.appendLog(
+            'warning',
+            'hall',
+            `[Recorder API] Условная запись If-None-Match: * заблокировала перезапись ключа "${targetS3Key}" (HTTP 412 PreconditionFailed).`,
+            `deviceId=${resolvedDeviceId}, sha256=${validation.sha256}`
+          );
+          return res.status(412).json({
+            error: 'Перезапись существующего объекта в S3 заблокирована (412 PreconditionFailed, If-None-Match: *).',
+            errorCode: 'precondition_failed_412',
+            s3Key: targetS3Key,
+            deviceId: resolvedDeviceId,
+          });
+        }
+        throw s3Err;
+      }
 
+      if (authChannel === 'recorder_key' && authCfg) {
         authCfg.lastUsedAt = new Date().toISOString();
         authCfg.uploadCount = (authCfg.uploadCount || 0) + 1;
         store.config.hallRecorderAuth = authCfg;
-        await writeStore(store);
-
-        deps.appendLog(
-          'success',
-          'hall',
-          `[Recorder API] Принят файл "${safeFilename}" в ${targetS3Key} (key=${authCfg.keyId}, ${validation.segmentCount} сегм.).`,
-          `sha256=${validation.sha256}, hallId=${hallId || '—'}, deviceId=${deviceId || '—'}`
-        );
-
-        return res.status(201).json({
-          success: true,
-          s3Key: targetS3Key,
-          sha256: validation.sha256,
-          durationSeconds: validation.durationSeconds,
-          segmentCount: validation.segmentCount,
-          status: 'queued_in_s3_inbox',
-        });
-      } catch (err: any) {
-        deps.appendLog('error', 'hall', `[Recorder API] Ошибка загрузки: ${err?.message || err}`);
-        return res.status(500).json({ error: err?.message || 'Ошибка приёма записи с рекордера.' });
+        await writeCfg(store);
       }
+
+      deps.appendLog(
+        'success',
+        'hall',
+        `[Recorder API] Принят файл "${safeFilename}" в ${targetS3Key} (device=${resolvedDeviceId}, If-None-Match=*, ${validation.segmentCount} сегм.).`,
+        `sha256=${validation.sha256}, hallId=${hallId || '—'}, uuid=${serverUuid}`
+      );
+
+      return res.status(201).json({
+        success: true,
+        s3Key: targetS3Key,
+        deviceId: resolvedDeviceId,
+        uuid: serverUuid,
+        ifNoneMatch: '*',
+        sha256: validation.sha256,
+        durationSeconds: validation.durationSeconds,
+        segmentCount: validation.segmentCount,
+        status: 'queued_in_s3_inbox',
+      });
+    } catch (err: any) {
+      deps.appendLog('error', 'hall', `[Recorder API] Ошибка загрузки: ${err?.message || err}`);
+      return res.status(500).json({ error: err?.message || 'Ошибка приёма записи с рекордера.' });
     }
-  );
+  };
+
+  router.post('/recorder/upload', parseRecorderUploadMiddleware, handleRecorderUpload);
+  router.put('/recorder/upload', parseRecorderUploadMiddleware, handleRecorderUpload);
 
   /**
    * GET /api/hall/inbox/status
@@ -762,11 +995,17 @@ export function createHallRouter(deps: HallRouterDeps): Router {
         const s3Configured = Boolean(getArchiveS3Client());
         const limits = getHallRuntimeLimits();
         const pollerState = getHallInboxPollerState();
-        const store = await readStore();
+        const readCfg = deps.readConfigStore ?? readStore;
+        const store = await readCfg();
+
+        const salonTimeZone = resolveReportTimeZone();
+        const salonTimeZoneOffset = formatUtcOffsetMinutes(getTimeZoneOffsetMinutes(new Date(), salonTimeZone));
 
         return res.json({
           s3Configured,
           inboxPrefix: limits.inboxPrefix,
+          salonTimeZone,
+          salonTimeZoneOffset,
           limits: {
             maxFileSizeBytes: limits.maxFileSizeBytes,
             maxFileSizeMb: Math.round(limits.maxFileSizeBytes / (1024 * 1024)),

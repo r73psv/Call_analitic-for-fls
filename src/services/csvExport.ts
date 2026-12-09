@@ -2,6 +2,7 @@ import { CallRecord } from '../types.js';
 import { anonymizeTranscript, maskPhone } from './anonymize.js';
 import type { PeriodStatsReportData } from './pdfReport.js';
 import { resolveSalonName } from './salonBranding.js';
+import { resolveReportTimeZone } from './vkDailyReport.js';
 
 function sanitizeFormulaCell(raw: string): string {
   // Нейтрализация CSV Formula Injection (=, +, @, \t, \r, а также '-' если это не обычное число/дефис)
@@ -47,11 +48,11 @@ export function generateCallCsv(call: CallRecord, userRole: string = 'manager', 
     transcript = anonymizeTranscript(transcript);
   }
 
-  // Местное время (Europe/Samara, UTC+4)
+  const callTz = resolveReportTimeZone(call.started_at_timezone);
   let dateFormatted = call.timestamp;
   try {
-    dateFormatted = new Date(call.timestamp).toLocaleString('ru-RU', {
-      timeZone: 'Europe/Samara',
+    dateFormatted = new Date(call.started_at || call.timestamp).toLocaleString('ru-RU', {
+      timeZone: callTz,
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
@@ -89,7 +90,7 @@ export function generateCallCsv(call: CallRecord, userRole: string = 'manager', 
   // Блок 2: Ключ - Значение (для удобного построчного чтения)
   const details: [string, string, string][] = [
     ['ID звонка', call.call_id, 'Уникальный номер сессии'],
-    ['Дата и время (местное)', dateFormatted, 'Europe/Samara (UTC+4)'],
+    ['Дата и время (местное)', dateFormatted, callTz],
     ['Длительность', durationText, `${call.duration_seconds || 0} сек.`],
     ['Тип вызова', call.type === 'outgoing' ? 'Исходящий' : 'Входящий', 'Направление звонка'],
     ['Статус звонка', call.status || 'completed', 'Технический статус соединения'],
@@ -325,8 +326,8 @@ export function generateCallsTableCsv(
 
     let dateFormatted = call.timestamp;
     try {
-      dateFormatted = new Date(call.timestamp).toLocaleString('ru-RU', {
-        timeZone: 'Europe/Samara',
+      dateFormatted = new Date(call.started_at || call.timestamp).toLocaleString('ru-RU', {
+        timeZone: resolveReportTimeZone(call.started_at_timezone),
         year: 'numeric',
         month: '2-digit',
         day: '2-digit',
@@ -626,8 +627,8 @@ export function generatePeriodStatsCsv(
 
     let dateFormatted = call.timestamp || '';
     try {
-      dateFormatted = new Date(call.timestamp).toLocaleString('ru-RU', {
-        timeZone: 'Europe/Samara',
+      dateFormatted = new Date(call.started_at || call.timestamp).toLocaleString('ru-RU', {
+        timeZone: resolveReportTimeZone(call.started_at_timezone),
         year: 'numeric',
         month: '2-digit',
         day: '2-digit',

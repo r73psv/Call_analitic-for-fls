@@ -7,6 +7,7 @@ import crypto from 'crypto';
 import path from 'path';
 import { CallRecord, HallAudioSource, HallRecorderKeyConfig } from '../types.js';
 import { detectAudioFormat, getAudioDuration } from './speechkit.js';
+import { resolveReportTimeZone, zonedWallClockToSalonTimestamps } from './vkDailyReport.js';
 
 export const HALL_MAX_FILE_SIZE_BYTES = 200 * 1024 * 1024; // 200 МБ
 export const HALL_DEFAULT_MAX_SEGMENTS = 40;
@@ -27,6 +28,9 @@ export type HallAudioFileFormat = 'wav' | 'mp3';
 export interface ParsedFilenameStartedAt {
   parsed: boolean;
   startedAt?: string;
+  startedAtLocal?: string;
+  startedAtTimezone?: string;
+  startedAtOffset?: string;
   matchedPattern?: string;
 }
 
@@ -164,6 +168,8 @@ export function detectHallAudioFormat(
 
 /**
  * Парсинг даты и времени начала записи `started_at` из имени файла.
+ * В имени файла записано локальное время салона; смещение вычисляется динамически
+ * из `SALON_TIMEZONE` через `resolveReportTimeZone()` на конкретную дату записи.
  * Поддерживает форматы:
  * - REC_20261207_091530.wav
  * - REC-2026-12-07_09-15-30.mp3
@@ -172,7 +178,7 @@ export function detectHallAudioFormat(
  */
 export function parseStartedAtFromFilename(
   filename: string,
-  tzOffsetMinutes: number = 240 // Europe/Samara (UTC+4) по умолчанию
+  timeZoneOrOffset?: string | number
 ): ParsedFilenameStartedAt {
   const baseName = path.basename(filename || '').trim();
   if (!baseName) return { parsed: false };
@@ -194,20 +200,24 @@ export function parseStartedAtFromFilename(
   const minute = Number(match[5]);
   const second = Number(match[6]);
 
-  // Проверка реального календарного числа (например 31 февраля не допускается)
-  const checkUtc = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
-  if (
-    checkUtc.getUTCFullYear() !== year ||
-    checkUtc.getUTCMonth() !== month - 1 ||
-    checkUtc.getUTCDate() !== day
-  ) {
+  const timeZone = typeof timeZoneOrOffset === 'string' ? resolveReportTimeZone(timeZoneOrOffset) : resolveReportTimeZone();
+  const explicitOffsetMinutes = typeof timeZoneOrOffset === 'number' ? timeZoneOrOffset : undefined;
+
+  const converted = zonedWallClockToSalonTimestamps(
+    { year, month, day, hour, minute, second },
+    timeZone,
+    explicitOffsetMinutes
+  );
+  if (!converted) {
     return { parsed: false };
   }
 
-  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second) - tzOffsetMinutes * 60_000;
   return {
     parsed: true,
-    startedAt: new Date(utcMs).toISOString(),
+    startedAt: converted.utcIso,
+    startedAtLocal: converted.localIsoWithOffset,
+    startedAtTimezone: converted.timeZone,
+    startedAtOffset: converted.offset,
     matchedPattern: `${match[1]}-${match[2]}-${match[3]} ${match[4]}:${match[5]}:${match[6]}`,
   };
 }
@@ -358,6 +368,91 @@ export function validateHallAudioFile(params: {
 }
 
 /**
+ * Санитизирует идентификатор устройства для безопасного использования в S3-пути hall-inbox/${device_id}/...
+ */
+export function sanitizeHallDeviceId(raw?: string | null): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '');
+}
+
+/**
+ * Формирует уникальный S3-ключ для загрузки с телефона-рекордера:
+ *   hall-inbox/${device_id}/YYYYMMDD_HHMMSS_${uuid}<ext>
+ * Исключает коллизии и перезапись при одновременных/повторных загрузках с одного или разных устройств.
+ */
+export function buildHallInboxRecorderS3Key(params: {
+  inboxPrefix?: string;
+  deviceId: string;
+  filename: string;
+  startedAt?: string | Date;
+  timeZone?: string;
+  uuid?: string;
+}): string {
+  const cleanInbox = getHallInboxPrefix(params.inboxPrefix).replace(/^\/+/, '');
+  const safeDeviceId = sanitizeHallDeviceId(params.deviceId);
+  if (!safeDeviceId) {
+    throw new Error('device_id обязателен для формирования ключа загрузки рекордера в hall-inbox/.');
+  }
+
+  const dt =
+    params.startedAt instanceof Date
+      ? params.startedAt
+      : params.startedAt
+      ? new Date(params.startedAt)
+      : new Date();
+  const safeDate = isNaN(dt.getTime()) ? new Date() : dt;
+  const tz = resolveReportTimeZone(params.timeZone);
+
+  let yyyy: string;
+  let mm: string;
+  let dd: string;
+  let hh: string;
+  let min: string;
+  let sec: string;
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(safeDate);
+    const get = (type: string) => parts.find((p) => p.type === type)?.value || '00';
+    yyyy = get('year');
+    mm = get('month');
+    dd = get('day');
+    const rawHour = get('hour');
+    hh = rawHour === '24' ? '00' : rawHour.padStart(2, '0');
+    min = get('minute').padStart(2, '0');
+    sec = get('second').padStart(2, '0');
+  } catch {
+    const shifted = new Date(safeDate.getTime() + 4 * 3600 * 1000);
+    yyyy = String(shifted.getUTCFullYear());
+    mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+    dd = String(shifted.getUTCDate()).padStart(2, '0');
+    hh = String(shifted.getUTCHours()).padStart(2, '0');
+    min = String(shifted.getUTCMinutes()).padStart(2, '0');
+    sec = String(shifted.getUTCSeconds()).padStart(2, '0');
+  }
+
+  const cleanUuid =
+    String(params.uuid || crypto.randomUUID())
+      .trim()
+      .replace(/[^a-zA-Z0-9-]/g, '') || crypto.randomUUID();
+
+  const rawExt = path.extname(params.filename || '').toLowerCase();
+  const safeExt = rawExt === '.mp3' ? '.mp3' : rawExt === '.wav' ? '.wav' : '.wav';
+
+  return `${cleanInbox}${safeDeviceId}/${yyyy}${mm}${dd}_${hh}${min}${sec}_${cleanUuid}${safeExt}`;
+}
+
+/**
  * Формирует безопасное имя S3-ключа для перемещения файла в архивную структуру после обработки.
  */
 export function buildHallArchiveS3Key(params: {
@@ -405,11 +500,17 @@ export function formatHallLongRecordingVkAlert(details: {
 }
 
 /**
- * Формирует минимально необходимую IAM-политику S3 (только s3:PutObject в hall-inbox/*, 152-ФЗ).
+ * Формирует минимально необходимую IAM-политику S3 (только s3:PutObject в hall-inbox/* или hall-inbox/${device_id}/*, 152-ФЗ).
  */
-export function buildTimewebHallInboxIamPolicy(bucketName: string, inboxPrefix?: string): string {
+export function buildTimewebHallInboxIamPolicy(
+  bucketName: string,
+  inboxPrefix?: string,
+  deviceId?: string
+): string {
   const bucket = (bucketName || '<BUCKET_NAME>').trim();
   const cleanInbox = getHallInboxPrefix(inboxPrefix).replace(/^\/+/, '');
+  const safeDevice = sanitizeHallDeviceId(deviceId);
+  const scopedPath = safeDevice ? `${cleanInbox}${safeDevice}/*` : `${cleanInbox}*`;
   const policy = {
     Version: '2012-10-17',
     Statement: [
@@ -417,7 +518,7 @@ export function buildTimewebHallInboxIamPolicy(bucketName: string, inboxPrefix?:
         Sid: 'AllowHallRecorderPutObjectInboxOnly152FZ',
         Effect: 'Allow',
         Action: ['s3:PutObject'],
-        Resource: [`arn:aws:s3:::${bucket}/${cleanInbox}*`],
+        Resource: [`arn:aws:s3:::${bucket}/${scopedPath}`],
       },
     ],
   };

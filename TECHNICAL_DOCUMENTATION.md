@@ -542,3 +542,27 @@ docker logs -f callqa-production
 
 
 
+
+
+---
+
+## 12. Защита S3-загрузки зальных записей от перезаписи (`hall-inbox/`)
+
+### 12.1. Обязательный шаблон ключа прямой загрузки рекордера
+Все файлы, загружаемые через эндпоинт рекордера (`PUT /api/hall/recorder/upload` и `POST /api/hall/recorder/upload`), сохраняются сервером в Timeweb S3 по строгому шаблону (`buildHallInboxRecorderS3Key`):
+
+```text
+hall-inbox/${device_id}/YYYYMMDD_HHMMSS_${uuid}<ext>
+```
+
+- **`device_id` обязателен:** берётся приоритетно из привязки выданного write-only токена (`hallRecorderAuth.deviceId`); если файл загружен без поля `device_id`, используется идентификатор устройства/ключа из токена (`hallRecorderAuth.keyId`) или текущей авторизованной сессии (`user.username || user.id`).
+- **`YYYYMMDD_HHMMSS`:** локальная метка времени салона в часовом поясе `SALON_TIMEZONE` с точностью до секунды.
+- **`uuid`:** генерируется на сервере через `crypto.randomUUID()` для каждой загрузки, что исключает коллизии даже при повторной отправке файлов с одинаковым именем в одну и ту же секунду.
+- **IAM-политика Timeweb (`buildTimewebHallInboxIamPolicy`):** ограничивает права рекордера только действием `s3:PutObject` в префикс `hall-inbox/${device_id}/*` (или `hall-inbox/*`, если `device_id` на ключе не зафиксирован).
+
+### 12.2. Условная запись `If-None-Match: *` и проверка Timeweb S3
+- При каждом `PutObjectCommand` в `PUT/POST /api/hall/recorder/upload` сервер передаёт заголовок `IfNoneMatch: '*'`.
+- Если в S3 уже существует объект с тем же ключом, S3 возвращает `412 PreconditionFailed`; сервер перехватывает ответ (`isS3PreconditionFailedError`), возвращает клиенту HTTP `412` (`errorCode: 'precondition_failed_412'`) и фиксирует событие в `SystemLogs` (модуль `hall`).
+- Перед загрузкой в S3 по-прежнему выполняется дедупликация содержимого по криптографическому хэшу `SHA-256` (повторный файл отклоняется с HTTP `409`).
+- **Проверка поддержки Timeweb S3 (`probeAndConfigureHallBucketProtection` / `POST /api/admin/hall-recorder-key/verify-s3-protection`):** выполняет автоматическую проверку условной записи (двойной `PutObjectCommand` с `IfNoneMatch: '*'` на временном `_probe/`-ключе с ожиданием `412 PreconditionFailed`) и проверку/включение бакетного версионирования (`GetBucketVersioningCommand` → `PutBucketVersioningCommand` со статусом `Enabled`). Результаты записываются в `SystemLogs`.
+- **Поведение при неподдерживаемом версионировании или отсутствии 412 на стороне бакета:** если бакет/тариф S3 возвращает ошибку на `PutBucketVersioning` или игнорирует `If-None-Match: *`, защита от перезаписи гарантируется серверным шаблоном ключа `hall-inbox/${device_id}/YYYYMMDD_HHMMSS_${uuid}<ext>` на входе и уникальным `call_id` в `hall-archive/YYYY/MM/DD/${hall_id}/${call_id}_${filename}.enc` в архиве.

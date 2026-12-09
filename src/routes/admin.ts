@@ -18,7 +18,12 @@ import { invalidateAuthorizedKeyCache, getAuthorizedKeyInfo, getIamToken, testYa
 import { setStoreEncryptionKey, isStoreEncryptionKeyConfigured } from '../store/crypto-store.js';
 import { scanTempFiles, cleanTempFiles, runCleanupNow } from '../store/cleanup.js';
 import { getDefaultSystemPrompt, clearCrmMastersCache, getCrmMastersWithSource } from '../services/gigachat.js';
-import { archiveCallsToS3, getS3ArchiveStatus, listS3Archives } from '../services/s3-archive.js';
+import {
+  archiveCallsToS3,
+  getS3ArchiveStatus,
+  listS3Archives,
+  probeAndConfigureHallBucketProtection,
+} from '../services/s3-archive.js';
 import { testTbankVoiceKitConnection, isTbankVoiceKitConfigured } from '../services/tbank-voicekit.js';
 import { testGigaAmConnection, getGigaAmConfig, isGigaAmConfigured, normalizeGigaamVariant, normalizeGigaAmEndpointUrl } from '../services/gigaam-asr.js';
 import { resolveActiveSttProvider, normalizeSttProvider } from '../services/transcriptionService.js';
@@ -1485,7 +1490,7 @@ adminRouter.get('/hall-recorder-key', async (_req: Request, res: Response) => {
         hallS3UploadKeyId: (getEnvValue('HALL_S3_UPLOAD_KEY_ID') || creds.hallS3UploadKeyId || '').trim(),
         hasSecretKey: Boolean((getEnvValue('HALL_S3_UPLOAD_SECRET_KEY') || creds.hallS3UploadSecretKey || '').trim()),
       },
-      iamPolicyJson: buildTimewebHallInboxIamPolicy(bucketName, inboxPrefix),
+      iamPolicyJson: buildTimewebHallInboxIamPolicy(bucketName, inboxPrefix, auth?.deviceId),
     });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
@@ -1629,6 +1634,63 @@ adminRouter.post('/hall-recorder-key/save-s3', async (req: Request, res: Respons
     return res.json({ success: true });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /api/admin/hall-recorder-key/verify-s3-protection
+ * Проверяет поддержку условной записи (If-None-Match: * -> 412) и бакетного версионирования
+ * в Timeweb S3, при поддержке включает версионирование бакета и фиксирует результат в SystemLogs.
+ */
+adminRouter.post('/hall-recorder-key/verify-s3-protection', async (req: Request, res: Response) => {
+  try {
+    const store = await readStore();
+    const currentUser = getCurrentUser(req);
+    const creds = store.config.credentials || {};
+    const inboxPrefix = getHallInboxPrefix(
+      getEnvValue('HALL_INBOX_PREFIX') || creds.hallInboxPrefix || store.config.hallRecorderAuth?.prefix
+    );
+
+    const pendingLogs: LogEntry[] = [];
+    const probeResult = await probeAndConfigureHallBucketProtection({
+      inboxPrefix,
+      appendLog: (type, module, message, details) => {
+        pendingLogs.push({
+          id: `log-s3-prot-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: new Date().toISOString(),
+          type,
+          module,
+          message,
+          details,
+        });
+      },
+    });
+
+    if (pendingLogs.length > 0) {
+      if (!Array.isArray(store.logs)) store.logs = [];
+      for (const entry of pendingLogs) {
+        store.logs.unshift(entry);
+      }
+      if (store.logs.length > 500) store.logs = store.logs.slice(0, 500);
+      await writeStore(store);
+    }
+
+    await logAccess(
+      currentUser?.username || 'Главный Администратор',
+      'write',
+      'Проверка защиты S3 бакета от перезаписи (If-None-Match и Versioning)',
+      req.ip || '127.0.0.1',
+      {
+        category: 'settings',
+        role: currentUser?.role || 'admin',
+        userId: currentUser?.id,
+        details: `conditionalWrite=${String(probeResult.conditionalWriteSupported)}, versioning=${probeResult.versioningStatus}`,
+      }
+    );
+
+    return res.json(probeResult);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Ошибка проверки S3 защиты.' });
   }
 });
 
