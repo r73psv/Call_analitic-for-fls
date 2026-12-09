@@ -8,8 +8,9 @@ import crypto from 'crypto';
 import { NextFunction, Request, Response, Router } from 'express';
 import multer from 'multer';
 import { PutObjectCommand } from '@aws-sdk/client-s3';
-import { CallRecord, HallAudioSource, LogEntry } from '../types.js';
+import { CallRecord, HallAudioSource, HallPairTrackMeta, LogEntry } from '../types.js';
 import { readStore, writeStore } from '../store/store.js';
+import { computeHallSttBillingStats } from '../services/callUtils.js';
 import { getCurrentUser, logAccess, requireRole, resolveInstanceSalonId } from './auth.js';
 import {
   getArchiveS3Client,
@@ -26,8 +27,10 @@ import {
   getHallSourceLabel,
   HALL_CONFIRMATION_STATUS_LABEL,
   HALL_MAX_FILE_SIZE_BYTES,
+  HALL_MISSING_PAIR_NOTE,
   HallValidationResult,
   normalizeHallSource,
+  parsePcRecorderFilename,
   parseStartedAtFromFilename,
   sanitizeHallDeviceId,
   validateHallAudioFile,
@@ -75,6 +78,7 @@ export interface HallRouterDeps {
   writeConfigStore?: typeof writeStore;
   pipelineQueue?: HallSequentialPipelineQueue;
   auditAccess?: typeof logAccess;
+  onHallConsent?: (call: CallRecord) => Promise<void> | void;
 }
 
 const hallUpload = multer({
@@ -159,6 +163,7 @@ export function buildAndStoreHallCallRecord(params: {
   salonId: string;
   sourceS3Key?: string;
   archiveS3Key?: string;
+  roleSource?: 'channels' | 'diarization' | 'device' | 'mixed';
 }): CallRecord {
   const callId = generateHallCallId();
   const audioUrl = `/api/megafon-ats/record-proxy?callId=${encodeURIComponent(callId)}`;
@@ -205,6 +210,7 @@ export function buildAndStoreHallCallRecord(params: {
     transcription_status: requiresConfirmation ? HALL_CONFIRMATION_STATUS_LABEL : undefined,
     source: 'hall',
     hall_source: params.hallSource,
+    role_source: params.roleSource,
     hall_id: params.hallId?.trim() || undefined,
     device_id: params.deviceId?.trim() || undefined,
     started_at: params.startedAt,
@@ -223,7 +229,10 @@ export function buildAndStoreHallCallRecord(params: {
     type: 'incoming',
     is_answered: true,
     salon_id: params.salonId,
-    consent_status: 'not_applicable',
+    // Регламент согласия в зале единый для всех источников (диктофон, петличка, ПК-рекордер):
+    // информационная табличка «Ведётся аудиозапись» -> ConsentLog (consent_method: 'hall_signage').
+    consent_status: 'active',
+    consent_method: 'hall_signage',
   };
 
   params.saveAudioToCache(params.buffer, params.mimeType, callId, audioUrl);
@@ -234,6 +243,375 @@ export function buildAndStoreHallCallRecord(params: {
   params.writeDb(db);
 
   return newRecord;
+}
+
+export interface HallPairIngestResult {
+  record: CallRecord;
+  waitingForPair: boolean;
+  paired: boolean;
+  readyForPipeline: boolean;
+  rxChannel?: 'rx1' | 'rx2';
+}
+
+/**
+ * Принимает валидированный файл зальной записи с поддержкой парной группировки ПК-рекордера:
+ * - если имя файла соответствует `seg_YYYYMMDD_HHMM_rx1.wav` / `seg_YYYYMMDD_HHMM_rx2.wav`:
+ *   * `rx1` -> Менеджер (`device_id: pc-rx1`), `rx2` -> Гость (`device_id: pc-rx2`), `role_source: 'device'`;
+ *   * треки с одинаковой стартовой минутой (`pairKey = YYYYMMDD_HHMM`) и `salon_id` объединяются в одну логическую запись;
+ *   * если пришёл первый трек — запись переходит в ожидание `waiting_pair` на `HALL_PAIR_WAIT_MINUTES`;
+ *   * если пришёл парный трек — запись объединяется (`hall_pair_status: 'paired'`) и готова к последовательному ASR.
+ * - для остальных источников (`dictaphone`, `petlichka`) полностью сохраняется прежний поток `buildAndStoreHallCallRecord`.
+ */
+export function ingestHallFileWithPairing(params: {
+  readDb: () => any;
+  writeDb: (data: any) => void;
+  saveAudioToCache: (buffer: Buffer, mimeType: string, callId?: string | null, audioUrl?: string | null) => void;
+  buffer: Buffer;
+  filename: string;
+  mimeType: string;
+  validation: HallValidationResult;
+  hallSource: HallAudioSource;
+  hallId?: string;
+  deviceId?: string;
+  startedAt?: string;
+  startedAtLocal?: string;
+  startedAtTimezone?: string;
+  startedAtOffset?: string;
+  startedAtParseStatus: 'parsed' | 'manual_required' | 'confirmed';
+  ingestionChannel: 'manual_batch' | 's3_inbox' | 'recorder_api';
+  salonId: string;
+  salonTimeZone?: string;
+  sourceS3Key?: string;
+  archiveS3Key?: string;
+  nowMs?: number;
+  pairWaitMinutes?: number;
+  onHallConsent?: (call: CallRecord) => Promise<void> | void;
+}): HallPairIngestResult {
+  const cleanFilename = path.basename(params.filename || 'recording.wav');
+  const pcParsed = parsePcRecorderFilename(cleanFilename, params.salonTimeZone);
+
+  if (!pcParsed.matched || !pcParsed.rxChannel || !pcParsed.pairKey || !pcParsed.deviceId) {
+    const record = buildAndStoreHallCallRecord(params);
+    if (params.onHallConsent) {
+      Promise.resolve(params.onHallConsent(record)).catch(() => {});
+    }
+    return {
+      record,
+      waitingForPair: false,
+      paired: false,
+      readyForPipeline: !record.requires_confirmation,
+    };
+  }
+
+  const nowMs = params.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const rxChannel = pcParsed.rxChannel;
+  const pairKey = pcParsed.pairKey;
+  const effectiveDeviceId = pcParsed.deviceId;
+  const effectiveStartedAt =
+    params.startedAtParseStatus === 'confirmed' && params.startedAt
+      ? params.startedAt
+      : pcParsed.startedAt || params.startedAt || nowIso;
+  const effectiveStartedAtLocal =
+    params.startedAtParseStatus === 'confirmed' && params.startedAtLocal
+      ? params.startedAtLocal
+      : pcParsed.startedAtLocal || params.startedAtLocal;
+  const effectiveStartedAtTimezone =
+    params.startedAtParseStatus === 'confirmed' && params.startedAtTimezone
+      ? params.startedAtTimezone
+      : pcParsed.startedAtTimezone || params.startedAtTimezone;
+  const effectiveStartedAtOffset =
+    params.startedAtParseStatus === 'confirmed' && params.startedAtOffset
+      ? params.startedAtOffset
+      : pcParsed.startedAtOffset || params.startedAtOffset;
+
+  const db = params.readDb();
+  if (!Array.isArray(db.calls)) db.calls = [];
+
+  const partnerIdx = db.calls.findIndex(
+    (c: CallRecord) =>
+      c.source === 'hall' &&
+      c.hall_source === 'pc_recorder' &&
+      c.hall_pair_key === pairKey &&
+      c.salon_id === params.salonId &&
+      c.hall_pair_status === 'waiting_pair' &&
+      !c.hall_pair_tracks?.[rxChannel]
+  );
+
+  const trackMetaBase: Omit<HallPairTrackMeta, 'cacheCallId'> = {
+    rxChannel,
+    deviceId: effectiveDeviceId,
+    filename: cleanFilename,
+    sha256: params.validation.sha256,
+    mimeType: params.mimeType,
+    durationSeconds: Math.round(params.validation.durationSeconds || 0),
+    fileSizeBytes: params.validation.fileSizeBytes,
+    segmentCount: params.validation.segmentCount,
+    sourceS3Key: params.sourceS3Key,
+    archiveS3Key: params.archiveS3Key,
+    receivedAt: nowIso,
+  };
+
+  if (partnerIdx !== -1) {
+    const existing: CallRecord = db.calls[partnerIdx];
+    const callId = existing.call_id;
+    const trackCacheId = `${callId}__${rxChannel}`;
+    const trackMeta: HallPairTrackMeta = {
+      ...trackMetaBase,
+      cacheCallId: trackCacheId,
+    };
+
+    params.saveAudioToCache(params.buffer, params.mimeType, trackCacheId, null);
+    if (rxChannel === 'rx1') {
+      // Для проигрывателя в карточке держим основным трек менеджера (rx1)
+      params.saveAudioToCache(params.buffer, params.mimeType, callId, existing.audio_url || null);
+    }
+
+    const updatedTracks = {
+      ...(existing.hall_pair_tracks || {}),
+      [rxChannel]: trackMeta,
+    };
+    const rx1Meta = updatedTracks.rx1;
+    const rx2Meta = updatedTracks.rx2;
+    const totalSegments = (rx1Meta?.segmentCount || 0) + (rx2Meta?.segmentCount || 0);
+    const totalDuration = Math.max(rx1Meta?.durationSeconds || 0, rx2Meta?.durationSeconds || 0);
+    const totalSize = (rx1Meta?.fileSizeBytes || 0) + (rx2Meta?.fileSizeBytes || 0);
+    const combinedFilenames = [rx1Meta?.filename, rx2Meta?.filename].filter(Boolean).join(' + ');
+    const mergedHashes = Array.from(
+      new Set([
+        ...(existing.hall_pair_sha256s || (existing.audio_sha256 ? [existing.audio_sha256] : [])),
+        params.validation.sha256,
+      ])
+    );
+
+    existing.hall_source = 'pc_recorder';
+    existing.role_source = 'device';
+    existing.device_id = 'pc-rx1+pc-rx2';
+    existing.operator_name = 'ПК-рекордер (pc-rx1 + pc-rx2)';
+    existing.client_phone_masked = 'pc-rx1+pc-rx2';
+    existing.hall_pair_tracks = updatedTracks;
+    existing.hall_pair_sha256s = mergedHashes;
+    existing.hall_pair_status = 'paired';
+    existing.hall_pair_wait_until = undefined;
+    existing.hall_missing_pair_track = false;
+    existing.hall_missing_pair_note = undefined;
+    existing.duration_seconds = totalDuration;
+    existing.file_size_bytes = totalSize;
+    existing.segment_count = totalSegments;
+    existing.original_filename = combinedFilenames || cleanFilename;
+    existing.requires_confirmation = false;
+    existing.status = 'processing';
+    existing.transcription_status = `Зальная запись: расшифровка 0/${totalSegments} сегментов`;
+    existing.transcript = 'Обработка парной зальной записи ПК-рекордера (rx1 + rx2)...';
+    existing.summary = 'Оба трека ПК-рекордера (rx1 + rx2) получены и поставлены в очередь расшифровки и синхронизации.';
+    existing.operator_comment =
+      'Пара треков ПК-рекордера (rx1=Менеджер, rx2=Гость) собрана — запуск последовательной расшифровки и синхронизации по контрольной отметке.';
+    existing.consent_status = 'active';
+    existing.consent_method = 'hall_signage';
+
+    db.calls[partnerIdx] = existing;
+    params.writeDb(db);
+
+    return {
+      record: existing,
+      waitingForPair: false,
+      paired: true,
+      readyForPipeline: true,
+      rxChannel,
+    };
+  }
+
+  // Первый трек пары — создаём запись в режиме ожидания парного трека (HALL_PAIR_WAIT_MINUTES)
+  const callId = generateHallCallId();
+  const audioUrl = `/api/megafon-ats/record-proxy?callId=${encodeURIComponent(callId)}`;
+  const trackCacheId = `${callId}__${rxChannel}`;
+  const trackMeta: HallPairTrackMeta = {
+    ...trackMetaBase,
+    cacheCallId: trackCacheId,
+  };
+  const waitMinutes = params.pairWaitMinutes ?? getHallRuntimeLimits().pairWaitMinutes;
+  const waitUntilIso = new Date(nowMs + waitMinutes * 60_000).toISOString();
+  const expectedPartner = rxChannel === 'rx1' ? 'rx2' : 'rx1';
+  const hallDisplay = params.hallId ? `Зал ${params.hallId}` : 'Зал';
+  const roleLabel = rxChannel === 'rx1' ? 'Менеджер' : 'Гость';
+  const deviceDisplay = `ПК-рекордер (${effectiveDeviceId})`;
+
+  const newRecord: CallRecord = {
+    call_id: callId,
+    timestamp: effectiveStartedAt,
+    duration_seconds: Math.round(params.validation.durationSeconds || 0),
+    model_used: 'GigaChat:Ultra',
+    transcript: `Получен трек ${effectiveDeviceId} (${roleLabel}). Ожидание парного трека ${expectedPartner} (таймаут ${waitMinutes} мин)...`,
+    summary: `ПК-рекордер: получен трек ${effectiveDeviceId}, ожидание парного трека ${expectedPartner}.`,
+    booking_status: 'консультация',
+    key_facts: {
+      is_dispute: false,
+      dispute_reason: null,
+      promises: [],
+      tone_client: 'нейтральный',
+      tone_manager: 'нейтральный',
+      call_outcome: 'консультация',
+      booking_status: 'консультация',
+      client_issue: `${hallDisplay} — ${deviceDisplay}`,
+    },
+    trigger_phrases: [],
+    recommendations: [],
+    operator_score: null,
+    operator_comment: `Ожидание парного трека (${expectedPartner}) до ${waitMinutes} мин. Если второй трек не поступит, запись будет обработана как одиночный трек с пометкой «${HALL_MISSING_PAIR_NOTE}» без оценки.`,
+    client_name: hallDisplay,
+    operator_name: deviceDisplay,
+    client_phone_masked: effectiveDeviceId,
+    audio_url: audioUrl,
+    status: 'needs_transcription',
+    transcription_status: `Ожидает парный трек (${expectedPartner}, до ${waitMinutes} мин)`,
+    source: 'hall',
+    hall_source: 'pc_recorder',
+    role_source: 'device',
+    hall_id: params.hallId?.trim() || undefined,
+    device_id: effectiveDeviceId,
+    started_at: effectiveStartedAt,
+    started_at_local: effectiveStartedAtLocal,
+    started_at_timezone: effectiveStartedAtTimezone,
+    started_at_offset: effectiveStartedAtOffset,
+    audio_sha256: params.validation.sha256,
+    original_filename: cleanFilename,
+    file_size_bytes: params.validation.fileSizeBytes,
+    segment_count: params.validation.segmentCount,
+    requires_confirmation: false,
+    started_at_parse_status: params.startedAtParseStatus === 'confirmed' ? 'confirmed' : 'parsed',
+    hall_inbox_s3_key: params.sourceS3Key,
+    hall_archive_s3_key: params.archiveS3Key,
+    hall_ingestion_channel: params.ingestionChannel,
+    hall_pair_key: pairKey,
+    hall_pair_status: 'waiting_pair',
+    hall_pair_wait_until: waitUntilIso,
+    hall_pair_tracks: {
+      [rxChannel]: trackMeta,
+    },
+    hall_pair_sha256s: [params.validation.sha256],
+    type: 'incoming',
+    is_answered: true,
+    salon_id: params.salonId,
+    consent_status: 'active',
+    consent_method: 'hall_signage',
+  };
+
+  params.saveAudioToCache(params.buffer, params.mimeType, trackCacheId, null);
+  params.saveAudioToCache(params.buffer, params.mimeType, callId, audioUrl);
+
+  db.calls.unshift(newRecord);
+  params.writeDb(db);
+
+  if (params.onHallConsent) {
+    Promise.resolve(params.onHallConsent(newRecord)).catch(() => {});
+  }
+
+  return {
+    record: newRecord,
+    waitingForPair: true,
+    paired: false,
+    readyForPipeline: false,
+    rxChannel,
+  };
+}
+
+/**
+ * Сохраняет зашифрованный архивный ключ S3 (.enc) для зальной записи и конкретного трека ПК-рекордера (`rx1` / `rx2`).
+ */
+export function setHallTrackArchiveKey(params: {
+  readDb: () => any;
+  writeDb: (data: any) => void;
+  callId: string;
+  archiveS3Key: string;
+  encrypted?: boolean;
+  rxChannel?: 'rx1' | 'rx2';
+}): void {
+  const db = params.readDb();
+  const idx = (db.calls || []).findIndex((c: CallRecord) => c.call_id === params.callId);
+  if (idx === -1) return;
+
+  const call: CallRecord = db.calls[idx];
+  if (params.rxChannel && call.hall_pair_tracks?.[params.rxChannel]) {
+    call.hall_pair_tracks[params.rxChannel]!.archiveS3Key = params.archiveS3Key;
+  }
+  if (!call.hall_archive_s3_key || !params.rxChannel || params.rxChannel === 'rx1') {
+    call.hall_archive_s3_key = params.archiveS3Key;
+  }
+  if (params.encrypted) {
+    call.audio_archive_encrypted = true;
+  }
+  db.calls[idx] = call;
+  params.writeDb(db);
+}
+
+/**
+ * Проверяет записи ПК-рекордера в статусе `waiting_pair`, чей таймаут `HALL_PAIR_WAIT_MINUTES` истёк,
+ * переводит их в одиночную обработку с пометкой «второй трек не получен» (без оценки, класс H-B/фрагмент)
+ * и ставит в последовательную очередь ASR.
+ */
+export function releaseExpiredWaitingHallPairs(params: {
+  readDb: () => any;
+  writeDb: (data: any) => void;
+  appendLog: (
+    type: LogEntry['type'],
+    module: LogEntry['module'],
+    message: string,
+    details?: string
+  ) => void;
+  enqueueCall: (callId: string) => void;
+  nowMs?: number;
+}): CallRecord[] {
+  const nowMs = params.nowMs ?? Date.now();
+  const db = params.readDb();
+  if (!Array.isArray(db.calls)) return [];
+
+  const released: CallRecord[] = [];
+  let changed = false;
+
+  for (let i = 0; i < db.calls.length; i++) {
+    const call: CallRecord = db.calls[i];
+    if (
+      call.source !== 'hall' ||
+      call.hall_source !== 'pc_recorder' ||
+      call.hall_pair_status !== 'waiting_pair' ||
+      !call.hall_pair_wait_until
+    ) {
+      continue;
+    }
+
+    const deadlineMs = Date.parse(call.hall_pair_wait_until);
+    if (!Number.isFinite(deadlineMs) || nowMs < deadlineMs) {
+      continue;
+    }
+
+    const segTotal = call.segment_count || 1;
+    call.hall_pair_status = 'single_track_timeout';
+    call.hall_missing_pair_track = true;
+    call.hall_missing_pair_note = HALL_MISSING_PAIR_NOTE;
+    call.operator_score = null;
+    call.status = 'processing';
+    call.transcription_status = `Зальная запись: расшифровка 0/${segTotal} сегментов (${HALL_MISSING_PAIR_NOTE})`;
+    call.transcript = `Парный трек не поступил за отведённое время (${HALL_MISSING_PAIR_NOTE}). Запуск расшифровки одиночного трека ${call.device_id || 'pc-rx'}...`;
+    call.operator_comment = `Второй трек не получен — оценка не выставляется. Запуск расшифровки одиночного трека (${call.device_id || 'pc-rx'}).`;
+
+    db.calls[i] = call;
+    released.push(call);
+    changed = true;
+  }
+
+  if (changed) {
+    params.writeDb(db);
+    for (const call of released) {
+      params.appendLog(
+        'warning',
+        'hall',
+        `[Hall Pair Timeout] Для записи ПК-рекордера ${call.call_id} (${call.hall_pair_key || 'n/a'}, трек ${call.device_id || 'pc-rx'}) истёк таймаут ожидания парного трека — запуск обработки одиночного трека («${HALL_MISSING_PAIR_NOTE}», без оценки).`
+      );
+      params.enqueueCall(call.call_id);
+    }
+  }
+
+  return released;
 }
 
 export function createHallRouter(deps: HallRouterDeps): Router {
@@ -310,18 +688,22 @@ export function createHallRouter(deps: HallRouterDeps): Router {
 
         const results: Array<{
           filename: string;
-          status: 'accepted' | 'awaiting_confirmation' | 'duplicate' | 'rejected';
+          status: 'accepted' | 'waiting_pair' | 'awaiting_confirmation' | 'duplicate' | 'rejected';
           callId?: string;
           sha256?: string;
           segmentCount?: number;
           durationSeconds?: number;
           startedAt?: string;
           requiresConfirmation?: boolean;
+          paired?: boolean;
+          waitingForPair?: boolean;
+          rxChannel?: 'rx1' | 'rx2';
           archiveS3Key?: string;
           error?: string;
         }> = [];
 
         let accepted = 0;
+        let waitingPair = 0;
         let awaitingConfirmation = 0;
         let duplicates = 0;
         let rejected = 0;
@@ -391,7 +773,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
 
           batchSeenHashes.add(validation.sha256);
 
-          // Определение started_at из имени файла (REC_20261207_091530.wav в SALON_TIMEZONE) или ручного fallback
+          // Определение started_at из имени файла (REC_20261207_091530.wav или seg_20261207_0915_rx1.wav в SALON_TIMEZONE)
           const parsedFromName = parseStartedAtFromFilename(safeFilename, salonTimeZone);
           let resolvedStartedAt: string | undefined;
           let resolvedStartedAtLocal: string | undefined;
@@ -413,6 +795,11 @@ export function createHallRouter(deps: HallRouterDeps): Router {
             startedAtParseStatus = 'confirmed';
           }
 
+          const effectiveHallSource: HallAudioSource = parsedFromName.pcRecorder?.matched
+            ? 'pc_recorder'
+            : hallSource;
+          const effectiveDeviceId = parsedFromName.pcRecorder?.deviceId || deviceId;
+
           const mimeType =
             file.mimetype && file.mimetype !== 'application/octet-stream'
               ? file.mimetype
@@ -420,7 +807,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
               ? 'audio/wav'
               : 'audio/mpeg';
 
-          const record = buildAndStoreHallCallRecord({
+          const ingested = ingestHallFileWithPairing({
             readDb: deps.readDb,
             writeDb: deps.writeDb,
             saveAudioToCache: deps.saveAudioToCache,
@@ -428,9 +815,9 @@ export function createHallRouter(deps: HallRouterDeps): Router {
             filename: safeFilename,
             mimeType,
             validation,
-            hallSource,
+            hallSource: effectiveHallSource,
             hallId,
-            deviceId,
+            deviceId: effectiveDeviceId,
             startedAt: resolvedStartedAt,
             startedAtLocal: resolvedStartedAtLocal,
             startedAtTimezone: resolvedStartedAtTimezone,
@@ -438,10 +825,17 @@ export function createHallRouter(deps: HallRouterDeps): Router {
             startedAtParseStatus,
             ingestionChannel: 'manual_batch',
             salonId,
+            salonTimeZone,
+            onHallConsent: deps.onHallConsent,
           });
+          const record = ingested.record;
 
-          // Сразу актуализируем список existingCalls на случай других файлов в пакете
-          existingCalls.unshift(record);
+          // Актуализируем список existingCalls из БД, чтобы парные файлы и SHA-256 внутри одного пакета виделись сразу
+          const latestCallsSnapshot = deps.readDb().calls;
+          if (Array.isArray(latestCallsSnapshot)) {
+            existingCalls.length = 0;
+            existingCalls.push(...latestCallsSnapshot);
+          }
 
           // Если настроено S3 Timeweb, сохраняем копию оригинала в архивную структуру с клиентским шифрованием AES-256-GCM (.enc)
           let archiveS3Key: string | undefined;
@@ -449,7 +843,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
             try {
               const targetArchiveKey = buildHallArchiveS3Key({
                 keyPrefix: s3Client.keyPrefix,
-                startedAt: resolvedStartedAt,
+                startedAt: record.started_at || resolvedStartedAt,
                 hallId,
                 callId: record.call_id,
                 filename: safeFilename,
@@ -462,21 +856,22 @@ export function createHallRouter(deps: HallRouterDeps): Router {
                 sha256: validation.sha256,
                 metadata: {
                   source: 'hall',
-                  'hall-source': hallSource,
+                  'hall-source': effectiveHallSource,
                   'hall-id': hallId || '',
-                  'device-id': deviceId || '',
+                  'device-id': effectiveDeviceId || '',
                   'call-id': record.call_id,
                   sha256: validation.sha256,
                 },
               });
               archiveS3Key = uploadedEnc.s3Key;
-              const updatedDb = deps.readDb();
-              const idx = (updatedDb.calls || []).findIndex((c: CallRecord) => c.call_id === record.call_id);
-              if (idx !== -1) {
-                updatedDb.calls[idx].hall_archive_s3_key = archiveS3Key;
-                updatedDb.calls[idx].audio_archive_encrypted = true;
-                deps.writeDb(updatedDb);
-              }
+              setHallTrackArchiveKey({
+                readDb: deps.readDb,
+                writeDb: deps.writeDb,
+                callId: record.call_id,
+                archiveS3Key,
+                encrypted: true,
+                rxChannel: ingested.rxChannel,
+              });
             } catch (s3Err: any) {
               deps.appendLog(
                 'warning',
@@ -487,12 +882,33 @@ export function createHallRouter(deps: HallRouterDeps): Router {
             }
           }
 
-          if (record.requires_confirmation) {
+          if (ingested.waitingForPair) {
+            waitingPair += 1;
+            deps.appendLog(
+              'info',
+              'hall',
+              `[Hall Batch] Принят трек ПК-рекордера "${safeFilename}" (${effectiveDeviceId}, ID=${record.call_id}) — ожидание парного трека (pairKey=${record.hall_pair_key}).`,
+              `user=${user?.username || 'unknown'}, sha256=${validation.sha256}`
+            );
+            results.push({
+              filename: safeFilename,
+              status: 'waiting_pair',
+              callId: record.call_id,
+              sha256: validation.sha256,
+              segmentCount: validation.segmentCount,
+              durationSeconds: validation.durationSeconds,
+              startedAt: record.started_at || resolvedStartedAt,
+              requiresConfirmation: false,
+              waitingForPair: true,
+              rxChannel: ingested.rxChannel,
+              archiveS3Key,
+            });
+          } else if (record.requires_confirmation) {
             awaitingConfirmation += 1;
             deps.appendLog(
               'warning',
               'hall',
-              `[Hall Batch] Загружен файл "${safeFilename}" (${getHallSourceLabel(hallSource)}, ID=${record.call_id}) — требуется подтверждение started_at в UI.`,
+              `[Hall Batch] Загружен файл "${safeFilename}" (${getHallSourceLabel(effectiveHallSource)}, ID=${record.call_id}) — требуется подтверждение started_at в UI.`,
               `user=${user?.username || 'unknown'}, sha256=${validation.sha256}`
             );
             results.push({
@@ -510,8 +926,10 @@ export function createHallRouter(deps: HallRouterDeps): Router {
             deps.appendLog(
               'success',
               'hall',
-              `[Hall Batch] Принят файл "${safeFilename}" (${getHallSourceLabel(hallSource)}, ${validation.segmentCount} сегм., ID=${record.call_id}) — поставлен в последовательную очередь обработки.`,
-              `user=${user?.username || 'unknown'}, startedAt=${resolvedStartedAt}, sha256=${validation.sha256}`
+              ingested.paired
+                ? `[Hall Batch] Собрана пара треков ПК-рекордера "${safeFilename}" (ID=${record.call_id}, всего ${record.segment_count} сегм.) — поставлена в последовательную очередь обработки.`
+                : `[Hall Batch] Принят файл "${safeFilename}" (${getHallSourceLabel(effectiveHallSource)}, ${validation.segmentCount} сегм., ID=${record.call_id}) — поставлен в последовательную очередь обработки.`,
+              `user=${user?.username || 'unknown'}, startedAt=${record.started_at || resolvedStartedAt}, sha256=${validation.sha256}`
             );
             pipelineQueue.enqueue(record.call_id, { channel: 'manual_batch' });
             results.push({
@@ -519,10 +937,12 @@ export function createHallRouter(deps: HallRouterDeps): Router {
               status: 'accepted',
               callId: record.call_id,
               sha256: validation.sha256,
-              segmentCount: validation.segmentCount,
-              durationSeconds: validation.durationSeconds,
-              startedAt: resolvedStartedAt,
+              segmentCount: record.segment_count || validation.segmentCount,
+              durationSeconds: record.duration_seconds || validation.durationSeconds,
+              startedAt: record.started_at || resolvedStartedAt,
               requiresConfirmation: false,
+              paired: ingested.paired,
+              rxChannel: ingested.rxChannel,
               archiveS3Key,
             });
           }
@@ -537,7 +957,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
             category: 'call',
             role: user?.role,
             userId: user?.id,
-            details: `Всего: ${uploadedFiles.length}, принято: ${accepted}, требует подтверждения: ${awaitingConfirmation}, дубликатов: ${duplicates}, отклонено: ${rejected}`,
+            details: `Всего: ${uploadedFiles.length}, принято: ${accepted}, ожидает пару: ${waitingPair}, требует подтверждения: ${awaitingConfirmation}, дубликатов: ${duplicates}, отклонено: ${rejected}`,
           }
         );
 
@@ -546,6 +966,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
           summary: {
             total: uploadedFiles.length,
             accepted,
+            waitingPair,
             awaitingConfirmation,
             duplicates,
             rejected,
@@ -1016,6 +1437,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
         const calls: CallRecord[] = Array.isArray(db.calls) ? db.calls : [];
         const hallCalls = calls.filter((c) => c.source === 'hall');
         const awaitingConfirmationCount = hallCalls.filter((c) => c.requires_confirmation).length;
+        const waitingPairsCount = hallCalls.filter((c) => c.hall_pair_status === 'waiting_pair').length;
         const s3Configured = Boolean(getArchiveS3Client());
         const limits = getHallRuntimeLimits();
         const pollerState = getHallInboxPollerState();
@@ -1037,13 +1459,17 @@ export function createHallRouter(deps: HallRouterDeps): Router {
             segmentSeconds: limits.segmentSeconds,
             overlapSeconds: limits.overlapSeconds,
             maxDurationHours: Math.round(limits.maxDurationSeconds / 3600),
+            pairWaitMinutes: limits.pairWaitMinutes,
+            coverageGapMinutes: limits.coverageGapMinutes,
           },
           poller: pollerState,
           pipelineQueue: pipelineQueue.getStatus(),
           hallCallsCount: hallCalls.length,
           awaitingConfirmationCount,
+          waitingPairsCount,
           recorderAuthConfigured: Boolean(store.config.hallRecorderAuth?.enabled),
           recorderUploadCount: store.config.hallRecorderAuth?.uploadCount || 0,
+          hallSttBilling: computeHallSttBillingStats(hallCalls),
         });
       } catch (err: any) {
         return res.status(500).json({ error: err?.message || 'Ошибка получения статуса hall-inbox.' });
@@ -1112,37 +1538,48 @@ export function createHallRouter(deps: HallRouterDeps): Router {
           });
         }
 
-        if (!call.hall_archive_s3_key) {
+        const requestedTrack =
+          req.query?.track === 'rx1' || req.query?.track === 'rx2' ? req.query.track : undefined;
+        const targetS3Key = requestedTrack
+          ? call.hall_pair_tracks?.[requestedTrack]?.archiveS3Key
+          : call.hall_archive_s3_key;
+        const targetOriginalName = requestedTrack
+          ? call.hall_pair_tracks?.[requestedTrack]?.filename
+          : call.original_filename;
+
+        if (!targetS3Key) {
           return res.status(404).json({
-            error: 'Для данной зальной записи отсутствует архивный ключ S3.',
+            error: requestedTrack
+              ? `Для трека ${requestedTrack} зальной записи отсутствует архивный ключ S3.`
+              : 'Для данной зальной записи отсутствует архивный ключ S3.',
           });
         }
 
-        const fallbackMime = call.original_filename?.toLowerCase().endsWith('.wav') ? 'audio/wav' : 'audio/mpeg';
-        const decrypted = await downloadEncryptedAudioOriginalFromS3(call.hall_archive_s3_key, fallbackMime);
+        const fallbackMime = targetOriginalName?.toLowerCase().endsWith('.wav') ? 'audio/wav' : 'audio/mpeg';
+        const decrypted = await downloadEncryptedAudioOriginalFromS3(targetS3Key, fallbackMime);
 
         const rawName = path.basename(
-          decrypted.originalFilename || call.original_filename || `${call.call_id}.wav`
+          decrypted.originalFilename || targetOriginalName || `${call.call_id}.wav`
         );
         const safeDownloadName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_') || `${call.call_id}.wav`;
 
         deps.appendLog(
           'info',
           'hall',
-          `[S3 Decrypt Access] Пользователь ${user?.username || 'unknown'} (${user?.role || 'unknown'}) расшифровал оригинал зальной записи ${call.call_id}.`,
-          `s3Key=${call.hall_archive_s3_key}, encrypted=${decrypted.wasEncrypted}, IP=${req.ip || '127.0.0.1'}`
+          `[S3 Decrypt Access] Пользователь ${user?.username || 'unknown'} (${user?.role || 'unknown'}) расшифровал оригинал зальной записи ${call.call_id}${requestedTrack ? ` (${requestedTrack})` : ''}.`,
+          `s3Key=${targetS3Key}, encrypted=${decrypted.wasEncrypted}, IP=${req.ip || '127.0.0.1'}`
         );
 
         await auditAccess(
           user?.username || 'Управляющий',
           'read',
-          `Расшифровка оригинала зальной записи ${call.call_id} из S3`,
+          `Расшифровка оригинала зальной записи ${call.call_id}${requestedTrack ? ` (${requestedTrack})` : ''} из S3`,
           req.ip || '127.0.0.1',
           {
             category: 'call',
             role: user?.role,
             userId: user?.id,
-            details: `s3Key=${call.hall_archive_s3_key}, sizeBytes=${decrypted.buffer.length}, encrypted=${decrypted.wasEncrypted}`,
+            details: `s3Key=${targetS3Key}, sizeBytes=${decrypted.buffer.length}, encrypted=${decrypted.wasEncrypted}`,
           }
         );
 

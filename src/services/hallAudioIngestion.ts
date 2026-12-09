@@ -17,13 +17,34 @@ export const HALL_SEGMENTATION_THRESHOLD_SECONDS = 1800; // 30 минут
 export const HALL_MAX_DURATION_SECONDS = 13 * 3600; // 13 часов (46800 сек)
 export const HALL_DEFAULT_INBOX_PREFIX = 'hall-inbox/';
 export const HALL_INBOX_POLL_INTERVAL_MS = 5 * 60 * 1000; // 5 минут
+export const HALL_DEFAULT_PAIR_WAIT_MINUTES = 120; // Ожидание парного трека ПК-рекордера (мин)
+export const HALL_DEFAULT_COVERAGE_GAP_MINUTES = 20; // Порог «паузы покрытия» (подзарядка передатчика, мин)
 
 export const HALL_LONG_RECORDING_ERROR =
   'Запись длиннее 13 часов — вероятно, диктофон забыли выключить';
 
 export const HALL_CONFIRMATION_STATUS_LABEL = 'Требует подтверждения';
+export const HALL_MISSING_PAIR_NOTE = 'второй трек не получен';
+export const HALL_COVERAGE_PAUSE_LABEL = 'пауза покрытия';
+export const HALL_INCOMPLETE_COVERAGE_LABEL = 'неполное покрытие смены';
 
 export type HallAudioFileFormat = 'wav' | 'mp3';
+export type PcRecorderRxChannel = 'rx1' | 'rx2';
+
+export interface ParsedPcRecorderFilename {
+  matched: boolean;
+  rxChannel?: PcRecorderRxChannel;
+  deviceId?: 'pc-rx1' | 'pc-rx2';
+  role?: 'Менеджер' | 'Гость';
+  roleSource?: 'device';
+  hallSource?: 'pc_recorder';
+  pairKey?: string;
+  startedAt?: string;
+  startedAtLocal?: string;
+  startedAtTimezone?: string;
+  startedAtOffset?: string;
+  matchedPattern?: string;
+}
 
 export interface ParsedFilenameStartedAt {
   parsed: boolean;
@@ -32,6 +53,7 @@ export interface ParsedFilenameStartedAt {
   startedAtTimezone?: string;
   startedAtOffset?: string;
   matchedPattern?: string;
+  pcRecorder?: ParsedPcRecorderFilename;
 }
 
 export interface HallValidationResult {
@@ -57,6 +79,8 @@ export function getHallRuntimeLimits() {
   const segmentSecRaw = parseInt(process.env.HALL_SEGMENT_SECONDS || '', 10);
   const overlapSecRaw = parseInt(process.env.HALL_SEGMENT_OVERLAP || '', 10);
   const maxSegRaw = parseInt(process.env.HALL_MAX_SEGMENTS || '', 10);
+  const pairWaitMinRaw = parseInt(process.env.HALL_PAIR_WAIT_MINUTES || '', 10);
+  const coverageGapMinRaw = parseInt(process.env.HALL_COVERAGE_GAP_MINUTES || '', 10);
 
   const segmentSeconds =
     Number.isFinite(segmentSecRaw) && segmentSecRaw >= 60 ? segmentSecRaw : HALL_DEFAULT_SEGMENT_SECONDS;
@@ -66,12 +90,22 @@ export function getHallRuntimeLimits() {
       : HALL_DEFAULT_SEGMENT_OVERLAP;
   const maxSegments =
     Number.isFinite(maxSegRaw) && maxSegRaw >= 1 ? maxSegRaw : HALL_DEFAULT_MAX_SEGMENTS;
+  const pairWaitMinutes =
+    Number.isFinite(pairWaitMinRaw) && pairWaitMinRaw >= 1
+      ? pairWaitMinRaw
+      : HALL_DEFAULT_PAIR_WAIT_MINUTES;
+  const coverageGapMinutes =
+    Number.isFinite(coverageGapMinRaw) && coverageGapMinRaw >= 1
+      ? coverageGapMinRaw
+      : HALL_DEFAULT_COVERAGE_GAP_MINUTES;
 
   return {
     maxFileSizeBytes: HALL_MAX_FILE_SIZE_BYTES,
     maxSegments,
     segmentSeconds,
     overlapSeconds,
+    pairWaitMinutes,
+    coverageGapMinutes,
     maxDurationSeconds: HALL_MAX_DURATION_SECONDS,
     inboxPrefix: getHallInboxPrefix(),
   };
@@ -88,11 +122,23 @@ export function normalizeHallSource(raw?: string | null): HallAudioSource {
   if (val === 'petlichka' || val === 'lapel' || val === 'петличка') {
     return 'petlichka';
   }
+  if (
+    val === 'pc_recorder' ||
+    val === 'pc-recorder' ||
+    val === 'pc' ||
+    val === 'пк-рекордер' ||
+    val === 'пк' ||
+    val === 'laptop'
+  ) {
+    return 'pc_recorder';
+  }
   return 'dictaphone';
 }
 
 export function getHallSourceLabel(source?: HallAudioSource | string): string {
-  return source === 'petlichka' ? 'Петличка' : 'Диктофон';
+  if (source === 'petlichka') return 'Петличка';
+  if (source === 'pc_recorder') return 'ПК-рекордер';
+  return 'Диктофон';
 }
 
 /**
@@ -103,14 +149,33 @@ export function computeAudioSha256(buffer: Buffer): string {
 }
 
 /**
- * Поиск ранее загруженной записи по SHA-256 хэшу аудиофайла.
+ * Поиск ранее загруженной записи по SHA-256 хэшу аудиофайла
+ * (учитывает как одиночные файлы, так и оба трека пары rx1/rx2 ПК-рекордера).
  */
 export function findDuplicateHallRecord(calls: CallRecord[], sha256: string): CallRecord | null {
   if (!sha256 || !Array.isArray(calls)) return null;
   const cleanHash = sha256.trim().toLowerCase();
   return (
-    calls.find((c) => typeof c.audio_sha256 === 'string' && c.audio_sha256.trim().toLowerCase() === cleanHash) ||
-    null
+    calls.find((c) => {
+      if (typeof c.audio_sha256 === 'string' && c.audio_sha256.trim().toLowerCase() === cleanHash) {
+        return true;
+      }
+      if (
+        Array.isArray(c.hall_pair_sha256s) &&
+        c.hall_pair_sha256s.some((h) => typeof h === 'string' && h.trim().toLowerCase() === cleanHash)
+      ) {
+        return true;
+      }
+      const rx1Hash = c.hall_pair_tracks?.rx1?.sha256;
+      if (typeof rx1Hash === 'string' && rx1Hash.trim().toLowerCase() === cleanHash) {
+        return true;
+      }
+      const rx2Hash = c.hall_pair_tracks?.rx2?.sha256;
+      if (typeof rx2Hash === 'string' && rx2Hash.trim().toLowerCase() === cleanHash) {
+        return true;
+      }
+      return false;
+    }) || null
   );
 }
 
@@ -167,6 +232,70 @@ export function detectHallAudioFormat(
 }
 
 /**
+ * Парсер формата ПК-рекордера (ноутбук ресепшена с двумя USB-приёмниками 2.4 ГГц, ffmpeg dshow -> rclone):
+ *   - `seg_YYYYMMDD_HHMM_rx1.wav` -> трек менеджера (`device_id: "pc-rx1"`, `role: "Менеджер"`, `role_source: "device"`)
+ *   - `seg_YYYYMMDD_HHMM_rx2.wav` -> трек стойки/гостя (`device_id: "pc-rx2"`, `role: "Гость"`, `role_source: "device"`)
+ *
+ * Правило часового пояса:
+ *   Время `YYYYMMDD_HHMM` в имени файла трактуется строго как локальное время салона (`SALON_TIMEZONE`,
+ *   например UTC+4 Ульяновск / Europe/Samara), а не как наивное серверное UTC-время.
+ *   ВАЖНО (регламент эксплуатации): на ноутбуке ресепшена должны быть включены автоматическая синхронизация
+ *   времени (NTP) и корректный часовой пояс Windows — это условие корректной группировки пар rx1/rx2.
+ */
+export function parsePcRecorderFilename(
+  filename: string,
+  timeZoneOrOffset?: string | number
+): ParsedPcRecorderFilename {
+  const baseName = path.basename(filename || '').trim();
+  if (!baseName) return { matched: false };
+
+  const match = baseName.match(
+    /(?:^|[^a-zA-Z0-9])seg_(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])_([01]\d|2[0-3])([0-5]\d)_(rx1|rx2)\.(wav|mp3)$/i
+  );
+  if (!match) {
+    return { matched: false };
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const rxChannel = match[6].toLowerCase() as PcRecorderRxChannel;
+
+  const timeZone =
+    typeof timeZoneOrOffset === 'string'
+      ? resolveReportTimeZone(timeZoneOrOffset)
+      : resolveReportTimeZone();
+  const explicitOffsetMinutes = typeof timeZoneOrOffset === 'number' ? timeZoneOrOffset : undefined;
+
+  const converted = zonedWallClockToSalonTimestamps(
+    { year, month, day, hour, minute, second: 0 },
+    timeZone,
+    explicitOffsetMinutes
+  );
+  if (!converted) {
+    return { matched: false };
+  }
+
+  const pairKey = `${match[1]}${match[2]}${match[3]}_${match[4]}${match[5]}`;
+  return {
+    matched: true,
+    rxChannel,
+    deviceId: rxChannel === 'rx1' ? 'pc-rx1' : 'pc-rx2',
+    role: rxChannel === 'rx1' ? 'Менеджер' : 'Гость',
+    roleSource: 'device',
+    hallSource: 'pc_recorder',
+    pairKey,
+    startedAt: converted.utcIso,
+    startedAtLocal: converted.localIsoWithOffset,
+    startedAtTimezone: converted.timeZone,
+    startedAtOffset: converted.offset,
+    matchedPattern: `${match[1]}-${match[2]}-${match[3]} ${match[4]}:${match[5]}:00 (${rxChannel})`,
+  };
+}
+
+/**
  * Парсинг даты и времени начала записи `started_at` из имени файла.
  * В имени файла записано локальное время салона; смещение вычисляется динамически
  * из `SALON_TIMEZONE` через `resolveReportTimeZone()` на конкретную дату записи.
@@ -175,6 +304,7 @@ export function detectHallAudioFormat(
  * - REC-2026-12-07_09-15-30.mp3
  * - 20261207_091530.wav
  * - hall1_20261207-091530.wav
+ * - seg_20261207_0915_rx1.wav / seg_20261207_0915_rx2.wav (ПК-рекордер)
  */
 export function parseStartedAtFromFilename(
   filename: string,
@@ -182,6 +312,20 @@ export function parseStartedAtFromFilename(
 ): ParsedFilenameStartedAt {
   const baseName = path.basename(filename || '').trim();
   if (!baseName) return { parsed: false };
+
+  // Формат ПК-рекордера: seg_YYYYMMDD_HHMM_rx1.wav / seg_YYYYMMDD_HHMM_rx2.wav
+  const pcParsed = parsePcRecorderFilename(baseName, timeZoneOrOffset);
+  if (pcParsed.matched && pcParsed.startedAt) {
+    return {
+      parsed: true,
+      startedAt: pcParsed.startedAt,
+      startedAtLocal: pcParsed.startedAtLocal,
+      startedAtTimezone: pcParsed.startedAtTimezone,
+      startedAtOffset: pcParsed.startedAtOffset,
+      matchedPattern: pcParsed.matchedPattern,
+      pcRecorder: pcParsed,
+    };
+  }
 
   // Pattern 1: YYYYMMDD[_- ]HHMMSS
   const compactMatch = baseName.match(/(?:^|[^0-9])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[_\-\sT]([01]\d|2[0-3])([0-5]\d)([0-5]\d)(?:[^0-9]|$)/);

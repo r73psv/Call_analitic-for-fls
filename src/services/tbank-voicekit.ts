@@ -324,7 +324,16 @@ async function transcribeMonoChannelWithTbank(
   return out;
 }
 
-export async function transcribeWithTbankVoiceKit(audioBuffer: Buffer): Promise<string> {
+export interface TbankTranscribeOptions {
+  skipRoleRefinement?: boolean;
+  isPreparedWav?: boolean;
+  onTimedUtterances?: (utterances: TimedUtterance[]) => void;
+}
+
+export async function transcribeWithTbankVoiceKit(
+  audioBuffer: Buffer,
+  options?: TbankTranscribeOptions
+): Promise<string> {
   const creds = getTbankVoiceKitCredentials();
   if (!creds.apiKey || !creds.secretKey) {
     throw new Error(
@@ -334,7 +343,7 @@ export async function transcribeWithTbankVoiceKit(audioBuffer: Buffer): Promise<
 
   const audioFormat = detectAudioFormat(audioBuffer);
   const duration = getAudioDuration(audioBuffer);
-  const channels = probeAudioChannels(audioBuffer);
+  const channels = options?.isPreparedWav ? 1 : probeAudioChannels(audioBuffer);
   console.log(
     `[T-Bank VoiceKit] Подготовка аудио (${Math.round(audioBuffer.length / 1024)} КБ, ${duration.toFixed(1)} сек., каналов: ${channels}, формат: ${audioFormat})`
   );
@@ -360,7 +369,9 @@ export async function transcribeWithTbankVoiceKit(audioBuffer: Buffer): Promise<
       const enc = getEncodingConfig(audioFormat);
       const rawText = await recognizeSync(audioBuffer, enc.encoding, enc.sample_rate_hertz, creds);
       if (rawText.trim()) {
-        return fixDuplicatedTranscript(refineTranscriptRoles(rawText.trim()));
+        const clean = rawText.trim();
+        options?.onTimedUtterances?.([{ text: clean, start: 0, end: duration }]);
+        return options?.skipRoleRefinement ? clean : fixDuplicatedTranscript(refineTranscriptRoles(clean));
       }
     } catch (directErr: any) {
       const directStatus = extractHttpStatus(directErr);
@@ -372,7 +383,9 @@ export async function transcribeWithTbankVoiceKit(audioBuffer: Buffer): Promise<
       if (pcm && pcm.length > 0) {
         const rawText = await recognizeSync(pcm, 'LINEAR16', 16000, creds);
         if (rawText.trim()) {
-          return fixDuplicatedTranscript(refineTranscriptRoles(rawText.trim()));
+          const clean = rawText.trim();
+          options?.onTimedUtterances?.([{ text: clean, start: 0, end: duration }]);
+          return options?.skipRoleRefinement ? clean : fixDuplicatedTranscript(refineTranscriptRoles(clean));
         }
       }
     }
@@ -383,19 +396,26 @@ export async function transcribeWithTbankVoiceKit(audioBuffer: Buffer): Promise<
   const chunks = splitAudioIntoLinear16Chunks(audioBuffer);
   if (chunks.length > 0) {
     const chunkTexts: string[] = [];
+    const timedUtts: TimedUtterance[] = [];
+    let chunkOffsetSec = 0;
     for (let i = 0; i < chunks.length; i++) {
+      const chunkDur = getAudioDuration(chunks[i]) || SEGMENT_SECONDS;
       try {
         const text = await recognizeSync(chunks[i], 'LINEAR16', 16000, creds);
         if (text && text.trim()) {
-          chunkTexts.push(text.trim());
+          const clean = text.trim();
+          chunkTexts.push(clean);
+          timedUtts.push({ text: clean, start: chunkOffsetSec, end: chunkOffsetSec + chunkDur });
         }
       } catch (chunkErr: any) {
         console.warn(`[T-Bank VoiceKit] Ошибка распознавания сегмента ${i + 1}/${chunks.length}:`, chunkErr.message);
       }
+      chunkOffsetSec += chunkDur;
     }
     if (chunkTexts.length > 0) {
       const fullText = chunkTexts.join('\n');
-      return fixDuplicatedTranscript(refineTranscriptRoles(fullText));
+      options?.onTimedUtterances?.(timedUtts);
+      return options?.skipRoleRefinement ? fullText : fixDuplicatedTranscript(refineTranscriptRoles(fullText));
     }
   }
 
@@ -404,17 +424,22 @@ export async function transcribeWithTbankVoiceKit(audioBuffer: Buffer): Promise<
   if (pcmFallback && pcmFallback.length > 0) {
     const text = await recognizeSync(pcmFallback, 'LINEAR16', 16000, creds);
     if (text.trim()) {
-      return fixDuplicatedTranscript(refineTranscriptRoles(text.trim()));
+      const clean = text.trim();
+      options?.onTimedUtterances?.([{ text: clean, start: 0, end: duration }]);
+      return options?.skipRoleRefinement ? clean : fixDuplicatedTranscript(refineTranscriptRoles(clean));
     }
   }
 
   return '';
 }
 
-export async function transcribeWithTbankVoiceKitRetry(audioBuffer: Buffer): Promise<string> {
+export async function transcribeWithTbankVoiceKitRetry(
+  audioBuffer: Buffer,
+  options?: TbankTranscribeOptions
+): Promise<string> {
   try {
     return await withSttRetry(
-      () => transcribeWithTbankVoiceKit(audioBuffer),
+      () => transcribeWithTbankVoiceKit(audioBuffer, options),
       {
         providerName: 'T-Bank VoiceKit',
         operationName: 'transcribe',

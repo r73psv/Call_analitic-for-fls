@@ -26,7 +26,7 @@ import {
   isGenericAtsOperatorLabel,
   normalizeAdministratorFirstName,
 } from './administratorIdentity.js';
-import { GigaChatModel, AnalysisResult, CallRecord, NextStepItem, KeyFacts, TokenUsage, ContextClarification, StructuredCallSummary, CallEvaluationCriterion, CallEvaluation } from '../types.js';
+import { GigaChatModel, AnalysisResult, CallRecord, NextStepItem, KeyFacts, TokenUsage, ContextClarification, StructuredCallSummary, CallEvaluationCriterion, CallEvaluation, HallAudioCoverageReport } from '../types.js';
 import {
   VERIFIER_PROMPT,
   CRITERIA_VERIFIER_PROMPT,
@@ -2221,9 +2221,101 @@ export type GigaChatLogCallback = (
  * Выполняет анализ через GigaChat с очередью FIFO (параллелизм = 1)
  * и экспоненциальной задержкой retry (особенно при ошибках 429 Too Many Requests).
  */
+export interface AnalyzeWithRetryHallContext {
+  isHall?: boolean;
+  coverage?: HallAudioCoverageReport;
+}
+
 export interface AnalyzeWithRetryOptions {
   throwOnUnavailable?: boolean;
   _timestampWarned?: boolean;
+  hallContext?: AnalyzeWithRetryHallContext;
+}
+
+/**
+ * Формирует строгую инструкцию для LLM при наличии технических пауз покрытия в зальной записи
+ * (подзарядка беспроводного передатчика / отход от микрофона).
+ * По аналогии с запретом штрафов для H-B запрещает трактовать паузы как молчание менеджера
+ * или оставление гостя без внимания, а также запрещает снижать балл / менять класс из-за покрытия.
+ */
+export function buildHallCoveragePromptBlock(coverage?: HallAudioCoverageReport): string {
+  if (!coverage || !coverage.hasAnyPauses) return '';
+
+  const lines: string[] = [
+    '[ЗАЛЬНАЯ ЗАПИСЬ — ПРАВИЛО ПОКРЫТИЯ АУДИО (BATTERY COVERAGE)]',
+    `В записи зафиксированы технические интервалы без распознанной речи длиннее ${coverage.gapThresholdMinutes} мин («пауза покрытия» — вероятная подзарядка беспроводного передатчика или отход от микрофона).`,
+    `Фактическое покрытие: ${coverage.coveragePct}% (${(coverage.coveredSeconds / 3600).toFixed(1)} ч из ${(coverage.expectedDurationSeconds / 3600).toFixed(1)} ч).`,
+  ];
+
+  if (coverage.pauses.length > 0) {
+    const formatted = coverage.pauses
+      .slice(0, 8)
+      .map((p) => `${p.startTimecode}–${p.endTimecode} (${Math.round(p.durationSec / 60)} мин)`)
+      .join(', ');
+    lines.push(`Общие паузы покрытия: ${formatted}.`);
+  }
+  if (coverage.perChannelMonitored && coverage.channels) {
+    if (coverage.channels.manager.pauses.length > 0) {
+      const mList = coverage.channels.manager.pauses
+        .slice(0, 6)
+        .map((p) => `${p.startTimecode}–${p.endTimecode} (${Math.round(p.durationSec / 60)} мин)`)
+        .join(', ');
+      lines.push(`Паузы покрытия только по каналу Менеджера (канал Гостя продолжал запись): ${mList}.`);
+    }
+    if (coverage.channels.guest.pauses.length > 0) {
+      const gList = coverage.channels.guest.pauses
+        .slice(0, 6)
+        .map((p) => `${p.startTimecode}–${p.endTimecode} (${Math.round(p.durationSec / 60)} мин)`)
+        .join(', ');
+      lines.push(`Паузы покрытия по каналу Гостя: ${gList}.`);
+    }
+  }
+
+  lines.push(
+    'СТРОГИЙ ЗАПРЕТ (по тому же правилу, что и запрет штрафов для H-B):',
+    '1. НИКОГДА не интерпретируй паузу покрытия как «менеджер молчал», «гость остался без внимания» или «игнорирование гостя».',
+    '2. НЕ добавляй в ошибки (operator_mistakes), резюме (transcript_summary) или комментарий замечания за отсутствие речи в интервалах паузы покрытия.',
+    '3. НЕ снижай и НЕ обнуляй оценку (operator_score) и НЕ переводи запись в H-A/H-B из-за неполного покрытия смены — оценивай СТРОГО фактическую распознанную речь.'
+  );
+
+  return lines.join('\n');
+}
+
+/**
+ * Пост-обработка результата анализа для зальных записей с паузами покрытия:
+ * вычищает случайные формулировки модели вида «менеджер молчал» / «гость остался без внимания»,
+ * НЕ изменяя класс записи и НЕ изменяя числовую оценку operator_score.
+ */
+export function applyHallCoverageGuardToAnalysisResult(
+  result: AnalysisResult,
+  hallContext?: AnalyzeWithRetryHallContext
+): AnalysisResult {
+  if (!hallContext?.isHall || !hallContext.coverage?.hasAnyPauses) {
+    return result;
+  }
+
+  const filteredMistakes = filterHallCoverageMisinterpretationMistakes(
+    Array.isArray(result.operator_mistakes) ? result.operator_mistakes : []
+  );
+  const cleanedSummary = sanitizeHallCoverageMisinterpretations(result.transcript_summary || '');
+  const cleanedComment = sanitizeHallCoverageMisinterpretations(result.operator_comment || '');
+
+  const updatedEvaluation = result.evaluation
+    ? {
+        ...result.evaluation,
+        summary_verdict: result.evaluation.summary_verdict
+          ? sanitizeHallCoverageMisinterpretations(result.evaluation.summary_verdict)
+          : result.evaluation.summary_verdict,
+      }
+    : result.evaluation;
+
+  return {
+    ...result,
+    operator_mistakes: filteredMistakes,
+    transcript_summary: cleanedSummary,
+    operator_comment: cleanedComment,
+    ...(updatedEvaluation ? { evaluation: updatedEvaluation } : {}),
+  };
 }
 
 export async function analyzeWithRetry(
@@ -2407,7 +2499,9 @@ export async function analyzeWithGigaChat(
       callDurationSeconds,
       customSalonName,
       classAReason,
-      callTimestamp
+      callTimestamp,
+      undefined,
+      options?.hallContext
     );
   }
 
@@ -2427,7 +2521,16 @@ export async function analyzeWithGigaChat(
       throw err;
     }
     // Если GigaChat не настроен — возвращаем локальный резервный анализ с явным указанием причины и строгим списком мастеров YClients.
-    return generateLocalFallbackAnalysis(transcript, model, callDurationSeconds, customSalonName, reason, callTimestamp, crmMasters);
+    return generateLocalFallbackAnalysis(
+      transcript,
+      model,
+      callDurationSeconds,
+      customSalonName,
+      reason,
+      callTimestamp,
+      crmMasters,
+      options?.hallContext
+    );
   }
 
   const token = await getGigaChatToken();
@@ -2454,6 +2557,12 @@ export async function analyzeWithGigaChat(
     if (!systemPromptContent.includes('МЕТАДАННЫЕ ЗВОНКА:')) {
       systemPromptContent = `${systemPromptContent}\n\n${metadataBlock}`;
     }
+  }
+  const hallCoverageBlock = options?.hallContext?.isHall
+    ? buildHallCoveragePromptBlock(options.hallContext.coverage)
+    : '';
+  if (hallCoverageBlock) {
+    systemPromptContent = `${systemPromptContent}\n\n${hallCoverageBlock}`;
   }
   const messages = [
     { role: 'system', content: systemPromptContent },
@@ -2566,7 +2675,10 @@ export async function analyzeWithGigaChat(
           disputedList.length > 0 ? ` | Спорные поля: ${disputedList.join('; ')}` : ''
         }`
       );
-      return enforceYclientsMastersOnAnalysisResult(verified, crmMasters, transcript);
+      return applyHallCoverageGuardToAnalysisResult(
+        enforceYclientsMastersOnAnalysisResult(verified, crmMasters, transcript),
+        options?.hallContext
+      );
     } catch (verifyErr: any) {
       console.warn(
         `[GigaChat Verifier] Пропуск верификации из-за сбоя API (возвращаем черновик 1-го прохода): ${verifyErr.message || verifyErr}`
@@ -2602,7 +2714,10 @@ export async function analyzeWithGigaChat(
     }
   }
 
-  return enforceYclientsMastersOnAnalysisResult(draft, crmMasters, transcript);
+  return applyHallCoverageGuardToAnalysisResult(
+    enforceYclientsMastersOnAnalysisResult(draft, crmMasters, transcript),
+    options?.hallContext
+  );
 }
 
 export type { EssenceDetails } from './summaryUtils.js';
@@ -2646,7 +2761,9 @@ import {
   fixDuplicatedTranscript,
   isCallWithoutLiveManager,
   isShortNoTopicCall,
-  classifyPartialOrInquiryCall
+  classifyPartialOrInquiryCall,
+  filterHallCoverageMisinterpretationMistakes,
+  sanitizeHallCoverageMisinterpretations,
 } from './transcriptUtils.js';
 
 import {
@@ -4634,7 +4751,8 @@ export function generateLocalFallbackAnalysis(
   customSalonName?: string,
   fallbackReason?: string,
   callTimestamp?: string,
-  allowedMasters?: readonly string[]
+  allowedMasters?: readonly string[],
+  hallContext?: AnalyzeWithRetryHallContext
 ): AnalysisResult {
   const salon = (customSalonName || process.env.SALON_NAME || 'Fashion Look Studio').trim();
   const rawClean = (transcript || '').trim();
@@ -4912,7 +5030,7 @@ export function generateLocalFallbackAnalysis(
     : 'Консультация / обращение в салон';
 
   console.log(`[Summary source: template (причина: ${finalFallbackReason})] [Mistakes source: template (причина: ${finalFallbackReason})] [Feedback source: template (причина: ${finalFallbackReason})]`);
-  return {
+  const fallbackOutput: AnalysisResult = {
     is_conversation: true,
     transcript_summary: finalFormattedSummary,
     booking_status: bookingStatus,
@@ -4954,6 +5072,7 @@ export function generateLocalFallbackAnalysis(
     feedback_reason: finalFallbackReason,
     fallback_reason: finalFallbackReason,
   };
+  return applyHallCoverageGuardToAnalysisResult(fallbackOutput, hallContext);
 }
 
 /**

@@ -6,6 +6,7 @@
 import { CallRecord } from '../types.js';
 import { resolveSalonName } from './salonBranding.js';
 import { resolveCallAdministratorName, UNIDENTIFIED_ADMINISTRATOR_LABEL } from './administratorIdentity.js';
+import { computeHallAudioCoverage } from './transcriptUtils.js';
 
 export const DEFAULT_SALON_TIMEZONE = 'Europe/Samara';
 export const DEFAULT_DAILY_REPORT_TIME = '21:05';
@@ -51,6 +52,20 @@ export interface DailyVkReportMetrics {
   bookingsByMaster: BreakdownItem[];
   requestedServicesAll: BreakdownItem[];
   operatorStats: OperatorDailyStat[];
+  hallStats?: HallDailyReportStats;
+}
+
+export interface HallDailyReportStats {
+  totalHallRecords: number;
+  totalExpectedSeconds: number;
+  totalCoveredSeconds: number;
+  expectedHours: number;
+  coveredHours: number;
+  coveragePct: number;
+  incompleteCoverageCount: number;
+  coveragePausesCount: number;
+  managerPauseCount: number;
+  guestPauseCount: number;
 }
 
 export interface DailyReportScheduleCheck {
@@ -860,6 +875,64 @@ export function aggregateDailyCallsReport(
       avgScore: o.scoreCount > 0 ? Number((o.scoreSum / o.scoreCount).toFixed(1)) : null,
     }));
 
+  // Агрегация покрытия аудио по зальным записям (не влияет на телефонные метрики)
+  const hallDayCalls = dayCalls.filter((c) => c.source === 'hall');
+  let hallStats: HallDailyReportStats | undefined;
+  if (hallDayCalls.length > 0) {
+    let totalExpectedSeconds = 0;
+    let totalCoveredSeconds = 0;
+    let incompleteCoverageCount = 0;
+    let coveragePausesCount = 0;
+    let managerPauseCount = 0;
+    let guestPauseCount = 0;
+
+    for (const hCall of hallDayCalls) {
+      const cov =
+        hCall.hall_coverage ||
+        computeHallAudioCoverage({
+          transcript: hCall.transcript || '',
+          durationSeconds: Number(hCall.duration_seconds) || 0,
+          roleSource: hCall.role_source,
+        });
+      const expectedSec = Math.max(0, cov.expectedDurationSeconds || Number(hCall.duration_seconds) || 0);
+      const coveredSec = Math.max(0, Math.min(expectedSec, cov.coveredSeconds ?? expectedSec));
+      totalExpectedSeconds += expectedSec;
+      totalCoveredSeconds += coveredSec;
+
+      if (hCall.hall_coverage_incomplete || cov.incompleteShiftCoverage) {
+        incompleteCoverageCount++;
+      }
+      const overallPauses = cov.pauses?.length || 0;
+      const mgrPauses = cov.channels?.manager?.pauses?.length || 0;
+      const gstPauses = cov.channels?.guest?.pauses?.length || 0;
+      managerPauseCount += mgrPauses;
+      guestPauseCount += gstPauses;
+      coveragePausesCount += cov.perChannelMonitored
+        ? Math.max(overallPauses, mgrPauses + gstPauses)
+        : overallPauses;
+    }
+
+    const expectedHours = Number((totalExpectedSeconds / 3600).toFixed(1));
+    const coveredHours = Number((totalCoveredSeconds / 3600).toFixed(1));
+    const coveragePct =
+      totalExpectedSeconds > 0
+        ? Math.round((totalCoveredSeconds / totalExpectedSeconds) * 100)
+        : 100;
+
+    hallStats = {
+      totalHallRecords: hallDayCalls.length,
+      totalExpectedSeconds,
+      totalCoveredSeconds,
+      expectedHours,
+      coveredHours,
+      coveragePct,
+      incompleteCoverageCount,
+      coveragePausesCount,
+      managerPauseCount,
+      guestPauseCount,
+    };
+  }
+
   return {
     dateStr,
     formattedDate: formatIsoDateToRu(dateStr),
@@ -887,7 +960,14 @@ export function aggregateDailyCallsReport(
     bookingsByMaster: mapToSortedBreakdown(bookingsByMasterMap),
     requestedServicesAll: mapToSortedBreakdown(requestedServicesAllMap),
     operatorStats,
+    ...(hallStats ? { hallStats } : {}),
   };
+}
+
+function formatCoverageHoursDisplay(hours: number): string {
+  if (!Number.isFinite(hours) || hours <= 0) return '0';
+  const rounded = Number(hours.toFixed(1));
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
 }
 
 function formatDurationShortRu(seconds: number): string {
@@ -989,6 +1069,22 @@ export function formatVkDailyReportMessage(metrics: DailyVkReportMetrics): strin
     }
     if (metrics.operatorStats.length > 8) {
       lines.push(`• И ещё сотрудников: ${metrics.operatorStats.length - 8}`);
+    }
+  }
+
+  if (metrics.hallStats && metrics.hallStats.totalHallRecords > 0) {
+    const h = metrics.hallStats;
+    const coveredHoursStr = formatCoverageHoursDisplay(h.coveredHours);
+    const expectedHoursStr = formatCoverageHoursDisplay(h.expectedHours);
+    lines.push('');
+    lines.push('🏢 Зал:');
+    lines.push(`• Записей зала: ${h.totalHallRecords}`);
+    lines.push(`• Покрытие записи: ${coveredHoursStr} часов из ${expectedHoursStr}`);
+    if (h.incompleteCoverageCount > 0) {
+      lines.push(`• Неполное покрытие смены: ${h.incompleteCoverageCount} зап.`);
+    }
+    if (h.coveragePausesCount > 0) {
+      lines.push(`• Паузы покрытия (подзарядка/отход): ${h.coveragePausesCount}`);
     }
   }
 

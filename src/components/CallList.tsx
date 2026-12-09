@@ -1980,14 +1980,61 @@ export function CallList({
                           TTL audio
                         </span>
                       )}
+                      {call.transcript_incomplete && (
+                        <span
+                          className="text-[9px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded inline-flex items-center gap-0.5"
+                          title="Часть сегментов записи не расшифрована"
+                        >
+                          <AlertTriangle className="w-2.5 h-2.5 text-amber-600" /> Неполная стенограмма
+                        </span>
+                      )}
+                      {call.hall_missing_pair_track && (
+                        <span
+                          className="text-[9px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded inline-flex items-center gap-0.5"
+                          title="Второй трек ПК-рекордера не получен за отведённое время — оценка не выставляется"
+                        >
+                          <AlertTriangle className="w-2.5 h-2.5 text-amber-600" /> {call.hall_missing_pair_note || 'второй трек не получен'}
+                        </span>
+                      )}
+                      {(call.hall_coverage_incomplete || call.hall_coverage?.incompleteShiftCoverage) && (
+                        <span
+                          className="text-[9px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded inline-flex items-center gap-0.5"
+                          title="Паузы покрытия превышают 30% длительности (подзарядка передатчика). Только метаданные — не влияет на оценку."
+                        >
+                          <AlertTriangle className="w-2.5 h-2.5 text-amber-600" />{' '}
+                          {call.hall_coverage_incomplete_label || 'неполное покрытие смены'}
+                        </span>
+                      )}
+                      {!call.hall_coverage_incomplete &&
+                        !call.hall_coverage?.incompleteShiftCoverage &&
+                        call.hall_coverage?.managerOnlyPauseDetected && (
+                          <span
+                            className="text-[9px] font-medium text-amber-700 bg-amber-50/70 border border-amber-200/70 px-1.5 py-0.2 rounded inline-flex items-center gap-0.5"
+                            title="Пауза покрытия на канале Менеджера (канал Гостя продолжал запись) — не делает запись неполной"
+                          >
+                            пауза покрытия (Менеджер)
+                          </span>
+                        )}
                     </div>
                     <h3 className="text-sm font-semibold text-slate-800 leading-tight flex items-center gap-1.5">
                       {call.source === 'hall' ? (
                         <span
                           className="text-[10px] font-semibold text-teal-800 shrink-0"
-                          title={`Зальная запись: ${call.hall_source === 'petlichka' ? 'петличка' : 'диктофон'}`}
+                          title={`Зальная запись: ${
+                            call.hall_source === 'petlichka'
+                              ? 'петличка'
+                              : call.hall_source === 'pc_recorder'
+                              ? 'ПК-рекордер'
+                              : 'диктофон'
+                          }`}
                         >
-                          {`Зал · ${call.hall_source === 'petlichka' ? 'Петличка' : 'Диктофон'}`}
+                          {`Зал · ${
+                            call.hall_source === 'petlichka'
+                              ? 'Петличка'
+                              : call.hall_source === 'pc_recorder'
+                              ? 'ПК-рекордер'
+                              : 'Диктофон'
+                          }`}
                         </span>
                       ) : call.type === 'outgoing' ? (
                         <span className="text-[9px] font-bold text-blue-600 bg-blue-50 px-1 py-0.5 rounded border border-blue-200/50 uppercase shrink-0 inline-flex items-center gap-0.5" title="Исходящий звонок">
@@ -2022,9 +2069,27 @@ export function CallList({
                       call.asr_fail_reason === 'service_unavailable' ||
                       call.transcription_status === 'Ожидает расшифровки (сервис ASR недоступен)';
                     if (call.status === 'processing') {
+                      const hallProgressLabel =
+                        call.source === 'hall' && call.transcription_status?.startsWith('Зальная запись:')
+                          ? call.transcription_status
+                          : 'Анализ...';
                       return (
-                        <span className="text-[11px] px-2 py-0.5 rounded-full font-medium bg-blue-100 text-blue-700 animate-pulse flex items-center gap-1 shrink-0">
-                          <RefreshCw className="w-2.5 h-2.5 animate-spin" /> Анализ...
+                        <span
+                          className="text-[11px] px-2 py-0.5 rounded-full font-medium bg-blue-100 text-blue-700 animate-pulse flex items-center gap-1 shrink-0 max-w-[240px] truncate"
+                          title={hallProgressLabel}
+                        >
+                          <RefreshCw className="w-2.5 h-2.5 animate-spin shrink-0" /> {hallProgressLabel}
+                        </span>
+                      );
+                    }
+                    if (call.hall_pair_status === 'waiting_pair') {
+                      return (
+                        <span
+                          className="text-[11px] font-semibold text-sky-700 shrink-0"
+                          id={`status-badge-hall-wait-pair-${call.call_id}`}
+                          title={call.transcription_status || 'Ожидание парного трека ПК-рекордера'}
+                        >
+                          Ожидает парный трек
                         </span>
                       );
                     }

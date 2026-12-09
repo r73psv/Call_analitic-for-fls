@@ -679,7 +679,13 @@ function getChunkTimes(chunk: any): { startTime: number; endTime: number } {
   return { startTime: 0, endTime: 0 };
 }
 
-export function buildTranscript(chunks: any[]): string {
+export interface SpeechKitTranscribeOptions {
+  skipRoleRefinement?: boolean;
+  isPreparedWav?: boolean;
+  onTimedUtterances?: (utterances: TimedUtterance[]) => void;
+}
+
+export function buildTranscript(chunks: any[], options?: SpeechKitTranscribeOptions): string {
   if (!chunks || !Array.isArray(chunks) || chunks.length === 0) {
     return '';
   }
@@ -719,6 +725,14 @@ export function buildTranscript(chunks: any[]): string {
       .filter(s => s.text.length > 0)
       .sort((a, b) => a.startTime - b.startTime);
 
+    if (options?.onTimedUtterances) {
+      options.onTimedUtterances(
+        monoChunks.map((c) => ({ text: c.text, start: c.startTime, end: c.endTime }))
+      );
+    }
+    if (options?.skipRoleRefinement) {
+      return monoChunks.map((c) => c.text).join('\n');
+    }
     return diarizeMonoUtterances(monoChunks);
   }
 
@@ -764,10 +778,13 @@ export function buildTranscript(chunks: any[]): string {
 const MAX_RETRIES = 3;
 const BASE_DELAY_MS = 2000;
 
-export async function transcribeWithRetry(audioBuffer: Buffer): Promise<string> {
+export async function transcribeWithRetry(
+  audioBuffer: Buffer,
+  options?: SpeechKitTranscribeOptions
+): Promise<string> {
   try {
     return await withSttRetry(
-      () => transcribeWithSpeechKit(audioBuffer),
+      () => transcribeWithSpeechKit(audioBuffer, options),
       {
         providerName: 'Yandex SpeechKit',
         operationName: 'transcribe',
@@ -811,7 +828,10 @@ const AUDIO_FORMAT_EXTENSIONS = {
   lpcm: '.wav',
 } as const;
 
-export async function transcribeWithSpeechKit(audioBuffer: Buffer): Promise<string> {
+export async function transcribeWithSpeechKit(
+  audioBuffer: Buffer,
+  options?: SpeechKitTranscribeOptions
+): Promise<string> {
   if (!isYandexAuthConfigured()) {
     throw new Error('Yandex Cloud SpeechKit не настроен: укажите API-ключ (YC_API_KEY) или загрузите authorized_key.json в разделе настроек системы');
   }
@@ -832,7 +852,7 @@ export async function transcribeWithSpeechKit(audioBuffer: Buffer): Promise<stri
       const audioUri = `https://storage.yandexcloud.net/${bucket}/${objectKey}`;
 
       try {
-        return await requestAndPollLongRunning(audioUri, authHeader, audioFormat);
+        return await requestAndPollLongRunning(audioUri, authHeader, audioFormat, options);
       } finally {
         await deleteFromObjectStorage(objectKey).catch(err =>
           console.error('[Object Storage] Ошибка удаления временного аудиофайла:', err.message)
@@ -845,7 +865,7 @@ export async function transcribeWithSpeechKit(audioBuffer: Buffer): Promise<stri
   }
 
   // 2. Перед синхронным распознаванием проверяем: если запись стерео — разделяем на два моно-канала
-  const channelsCount = probeAudioChannels(audioBuffer);
+  const channelsCount = options?.isPreparedWav ? 1 : probeAudioChannels(audioBuffer);
   if (channelsCount >= 2) {
     const split = splitStereoToMonoWavChannels(audioBuffer);
     if (split && !split.isDualMono) {
@@ -897,7 +917,9 @@ export async function transcribeWithSpeechKit(audioBuffer: Buffer): Promise<stri
       if (oggBuf) {
         const result = await transcribeSynchronous(oggBuf, authHeader, 'oggopus');
         if (result && result.trim()) {
-          return refineTranscriptRoles(result.trim());
+          const trimmed = result.trim();
+          options?.onTimedUtterances?.([{ text: trimmed, start: 0, end: duration }]);
+          return options?.skipRoleRefinement ? trimmed : refineTranscriptRoles(trimmed);
         }
       }
     } catch (syncErr: any) {
@@ -912,15 +934,21 @@ export async function transcribeWithSpeechKit(audioBuffer: Buffer): Promise<stri
   const chunks = splitAudioIntoOpusChunks(audioBuffer);
   if (chunks.length > 0) {
     const chunkTexts: string[] = [];
+    const timedUtts: TimedUtterance[] = [];
+    let chunkOffsetSec = 0;
     for (let i = 0; i < chunks.length; i++) {
+      const chunkDur = getAudioDuration(chunks[i]) || SEGMENT_SECONDS;
       try {
         const text = await transcribeSynchronous(chunks[i], authHeader, 'oggopus');
         if (text && text.trim()) {
-          chunkTexts.push(text.trim());
+          const clean = text.trim();
+          chunkTexts.push(clean);
+          timedUtts.push({ text: clean, start: chunkOffsetSec, end: chunkOffsetSec + chunkDur });
         }
       } catch (chunkErr: any) {
         console.warn(`[SpeechKit] Ошибка распознавания сегмента ${i + 1}/${chunks.length}:`, chunkErr.message);
       }
+      chunkOffsetSec += chunkDur;
     }
     if (chunkTexts.length > 0) {
       // П. 3.2 ТЗ: склейка ТОЛЬКО через '\n'. Прежний join(' ') давал одну
@@ -928,7 +956,8 @@ export async function transcribeWithSpeechKit(audioBuffer: Buffer): Promise<stri
       // (работающий построчно) назначал весь текст одной роли.
       const fullText = chunkTexts.join('\n');
       console.log(`[SpeechKit] Успешно расшифровано ${chunkTexts.length} сегментов (${fullText.length} симв.)`);
-      return refineTranscriptRoles(fullText);
+      options?.onTimedUtterances?.(timedUtts);
+      return options?.skipRoleRefinement ? fullText : refineTranscriptRoles(fullText);
     }
   }
 
@@ -938,7 +967,8 @@ export async function transcribeWithSpeechKit(audioBuffer: Buffer): Promise<stri
 async function requestAndPollLongRunning(
   audioUri: string,
   authHeader: string,
-  audioFormat: 'mp3' | 'oggopus' | 'lpcm' = 'mp3'
+  audioFormat: 'mp3' | 'oggopus' | 'lpcm' = 'mp3',
+  options?: SpeechKitTranscribeOptions
 ): Promise<string> {
   const folderId = getYandexFolderId();
   // Важно: в API v2 параметр folderId передается внутри JSON тела config.folderId, а не в query string!
@@ -1019,7 +1049,7 @@ async function requestAndPollLongRunning(
         throw new Error(`SpeechKit error: ${JSON.stringify(poll.data.error)}`);
       }
       const chunks = poll.data.response?.chunks || [];
-      const transcript = buildTranscript(chunks);
+      const transcript = buildTranscript(chunks, options);
       console.log(`[SpeechKit] Операция ${operationId} успешно завершена (${chunks.length} сегментов)`);
       return transcript;
     }

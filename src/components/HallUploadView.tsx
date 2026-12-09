@@ -11,6 +11,7 @@ import {
   Cloud,
   FileAudio,
   HardDriveUpload,
+  Laptop,
   Mic,
   Radio,
   RefreshCw,
@@ -32,6 +33,8 @@ interface HallInboxStatusResponse {
     segmentSeconds: number;
     overlapSeconds: number;
     maxDurationHours: number;
+    pairWaitMinutes?: number;
+    coverageGapMinutes?: number;
   };
   poller: {
     isPolling: boolean;
@@ -42,6 +45,8 @@ interface HallInboxStatusResponse {
       inboxPrefix: string;
       scannedCount: number;
       processedCount: number;
+      waitingPairCount?: number;
+      releasedTimedOutPairsCount?: number;
       awaitingConfirmationCount: number;
       duplicateCount: number;
       failedCount: number;
@@ -50,19 +55,32 @@ interface HallInboxStatusResponse {
   };
   hallCallsCount: number;
   awaitingConfirmationCount: number;
+  waitingPairsCount?: number;
   recorderAuthConfigured: boolean;
   recorderUploadCount: number;
+  hallSttBilling?: {
+    callsCount: number;
+    stereoCallsCount: number;
+    monoCallsCount: number;
+    incompleteCallsCount: number;
+    totalSourceSeconds: number;
+    totalBilledSeconds: number;
+    totalBilledHours: number;
+  };
 }
 
 interface BatchUploadItemResult {
   filename: string;
-  status: 'accepted' | 'awaiting_confirmation' | 'duplicate' | 'rejected';
+  status: 'accepted' | 'waiting_pair' | 'awaiting_confirmation' | 'duplicate' | 'rejected';
   callId?: string;
   sha256?: string;
   segmentCount?: number;
   durationSeconds?: number;
   startedAt?: string;
   requiresConfirmation?: boolean;
+  paired?: boolean;
+  waitingForPair?: boolean;
+  rxChannel?: 'rx1' | 'rx2';
   archiveS3Key?: string;
   error?: string;
 }
@@ -72,6 +90,7 @@ interface BatchUploadResponse {
   summary: {
     total: number;
     accepted: number;
+    waitingPair?: number;
     awaitingConfirmation: number;
     duplicates: number;
     rejected: number;
@@ -91,6 +110,14 @@ interface HallUploadViewProps {
 }
 
 function previewParsedFilenameTimestamp(filename: string): string | null {
+  const pcRec = filename.match(
+    /^seg_(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])_([01]\d|2[0-3])([0-5]\d)_(rx[12])\.(wav|mp3)$/i
+  );
+  if (pcRec) {
+    const rx = pcRec[6].toLowerCase();
+    const roleHint = rx === 'rx1' ? 'pc-rx1 · Менеджер' : 'pc-rx2 · Гость';
+    return `${pcRec[1]}-${pcRec[2]}-${pcRec[3]} ${pcRec[4]}:${pcRec[5]} (${roleHint})`;
+  }
   const compact = filename.match(
     /(?:^|[^0-9])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[_\-\sT]([01]\d|2[0-3])([0-5]\d)([0-5]\d)(?:[^0-9]|$)/
   );
@@ -100,6 +127,12 @@ function previewParsedFilenameTimestamp(filename: string): string | null {
   const m = compact || sep;
   if (!m) return null;
   return `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6]}`;
+}
+
+function getHallSourceLabelRu(source?: HallAudioSource): string {
+  if (source === 'petlichka') return 'Петличка';
+  if (source === 'pc_recorder') return 'ПК-рекордер';
+  return 'Диктофон';
 }
 
 function formatBytes(bytes: number): string {
@@ -331,7 +364,7 @@ export function HallUploadView({
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-4 border-b border-slate-200">
         <div>
           <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            Источник аудио: Зал (диктофон и петличка)
+            Источник аудио: Зал (диктофон, петличка и ПК-рекордер)
           </p>
           <h2 className="text-xl font-bold text-slate-900 mt-1">
             Приём зальных записей
@@ -347,6 +380,10 @@ export function HallUploadView({
           <span>До <strong className="text-slate-900">{inboxStatus?.limits?.maxSegments || 40}</strong> сегментов</span>
           <span className="text-slate-300">·</span>
           <span>Макс. длительность <strong className="text-slate-900">{inboxStatus?.limits?.maxDurationHours || 13} ч</strong></span>
+          <span className="text-slate-300">·</span>
+          <span>Ожидание пары <strong className="text-slate-900">{inboxStatus?.limits?.pairWaitMinutes || 120} мин</strong></span>
+          <span className="text-slate-300">·</span>
+          <span>Пауза покрытия <strong className="text-slate-900">&gt;{inboxStatus?.limits?.coverageGapMinutes || 20} мин</strong></span>
           <span className="text-slate-300">·</span>
           <span>Дедупликация <strong className="text-slate-900">SHA-256</strong></span>
         </div>
@@ -373,32 +410,45 @@ export function HallUploadView({
             <label className="block text-xs font-semibold text-slate-700">
               Тип устройства записи (<span className="font-mono">hall_source</span>)
             </label>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <button
                 type="button"
                 id="hall-source-dictaphone"
                 onClick={() => setHallSource('dictaphone')}
-                className={`px-3.5 py-2.5 rounded-lg border text-xs font-semibold flex items-center gap-2 transition-colors ${
+                className={`px-3 py-2.5 rounded-lg border text-xs font-semibold flex items-center gap-2 transition-colors ${
                   hallSource === 'dictaphone'
                     ? 'bg-emerald-50 border-emerald-600 text-emerald-900'
                     : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
                 }`}
               >
                 <Radio className="w-4 h-4 shrink-0" />
-                <span>Диктофон (стойка ресепшен)</span>
+                <span>Диктофон (стойка)</span>
               </button>
               <button
                 type="button"
                 id="hall-source-petlichka"
                 onClick={() => setHallSource('petlichka')}
-                className={`px-3.5 py-2.5 rounded-lg border text-xs font-semibold flex items-center gap-2 transition-colors ${
+                className={`px-3 py-2.5 rounded-lg border text-xs font-semibold flex items-center gap-2 transition-colors ${
                   hallSource === 'petlichka'
                     ? 'bg-emerald-50 border-emerald-600 text-emerald-900'
                     : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
                 }`}
               >
                 <Mic className="w-4 h-4 shrink-0" />
-                <span>Петличка (мастер / администратор)</span>
+                <span>Петличка (сплит)</span>
+              </button>
+              <button
+                type="button"
+                id="hall-source-pc-recorder"
+                onClick={() => setHallSource('pc_recorder')}
+                className={`px-3 py-2.5 rounded-lg border text-xs font-semibold flex items-center gap-2 transition-colors ${
+                  hallSource === 'pc_recorder'
+                    ? 'bg-emerald-50 border-emerald-600 text-emerald-900'
+                    : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <Laptop className="w-4 h-4 shrink-0" />
+                <span>ПК-рекордер (rx1/rx2)</span>
               </button>
             </div>
           </div>
@@ -457,7 +507,7 @@ export function HallUploadView({
                 Выберите один или несколько файлов WAV / MP3
               </div>
               <div className="text-[11px] text-slate-400 text-center">
-                Дата начала автоматически считывается из имени вида <span className="font-mono text-slate-600">REC_20261207_091530.wav</span>. Если дата не распознана — файл перейдёт в статус «Требует подтверждения».
+                Дата начала считывается из <span className="font-mono text-slate-600">REC_20261207_091530.wav</span> и пар ПК-рекордера <span className="font-mono text-slate-600">seg_20261207_0915_rx1.wav</span> / <span className="font-mono text-slate-600">_rx2.wav</span> ({effectiveSalonTimeZone}).
               </div>
               <input
                 id="hall-files-input"
@@ -528,6 +578,9 @@ export function HallUploadView({
               <div className="text-xs font-semibold text-slate-700 flex flex-wrap gap-3 tabular-nums">
                 <span>Всего: {batchResult.summary.total}</span>
                 <span className="text-emerald-700">В обработке: {batchResult.summary.accepted}</span>
+                {(batchResult.summary.waitingPair || 0) > 0 && (
+                  <span className="text-sky-700">Ожидают парный трек: {batchResult.summary.waitingPair}</span>
+                )}
                 <span className="text-amber-700">Ожидают started_at: {batchResult.summary.awaitingConfirmation}</span>
                 <span className="text-slate-500">Дубликаты: {batchResult.summary.duplicates}</span>
                 <span className="text-rose-700">Отклонено: {batchResult.summary.rejected}</span>
@@ -541,6 +594,8 @@ export function HallUploadView({
                       {item.sha256 && (
                         <div className="text-[10px] font-mono text-slate-400 mt-0.5">
                           SHA-256: {item.sha256.slice(0, 16)}…
+                          {item.rxChannel ? ` · pc-${item.rxChannel}` : ''}
+                          {item.paired ? ' · пара собрана' : ''}
                           {item.segmentCount ? ` · ${item.segmentCount} сегм.` : ''}
                           {item.archiveS3Key ? ' · S3 архив' : ''}
                         </div>
@@ -551,6 +606,8 @@ export function HallUploadView({
                         className={`text-[11px] font-semibold ${
                           item.status === 'accepted'
                             ? 'text-emerald-700'
+                            : item.status === 'waiting_pair'
+                            ? 'text-sky-700'
                             : item.status === 'awaiting_confirmation'
                             ? 'text-amber-700'
                             : item.status === 'duplicate'
@@ -559,7 +616,11 @@ export function HallUploadView({
                         }`}
                       >
                         {item.status === 'accepted'
-                          ? 'Принят в конвейер'
+                          ? item.paired
+                            ? 'Пара собрана · в конвейер'
+                            : 'Принят в конвейер'
+                          : item.status === 'waiting_pair'
+                          ? 'Ожидает парный трек'
                           : item.status === 'awaiting_confirmation'
                           ? 'Требует подтверждения'
                           : item.status === 'duplicate'
@@ -621,13 +682,36 @@ export function HallUploadView({
                   {inboxStatus?.hallCallsCount ?? calls.filter((c) => c.source === 'hall').length}
                 </dd>
               </div>
+              {inboxStatus?.hallSttBilling && (
+                <>
+                  <div>
+                    <dt className="text-[11px] text-slate-400">STT тарификация зала</dt>
+                    <dd className="font-semibold text-slate-800 tabular-nums mt-0.5">
+                      {inboxStatus.hallSttBilling.totalBilledHours.toFixed(2)} ч
+                      <span className="text-[11px] font-normal text-slate-500 ml-1">
+                        ({inboxStatus.hallSttBilling.stereoCallsCount} стерео / {inboxStatus.hallSttBilling.monoCallsCount} моно)
+                      </span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-slate-400">Неполные стенограммы</dt>
+                    <dd
+                      className={`font-semibold tabular-nums mt-0.5 ${
+                        inboxStatus.hallSttBilling.incompleteCallsCount > 0 ? 'text-amber-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {inboxStatus.hallSttBilling.incompleteCallsCount}
+                    </dd>
+                  </div>
+                </>
+              )}
             </dl>
 
             <div className="p-3 rounded-lg bg-slate-50 border border-slate-100 text-[11px] text-slate-600 space-y-1">
-              <div className="font-semibold text-slate-800">Жизненный цикл файла в S3:</div>
+              <div className="font-semibold text-slate-800">Жизненный цикл файла в S3 и ПК-рекордер:</div>
               <div>1. Новый файл в <span className="font-mono">{inboxStatus?.inboxPrefix || 'hall-inbox/'}</span> проверяется (WAV/MP3, 200 МБ, SHA-256, &le;13 ч, &le;40 сегм.).</div>
-              <div>2. Валидный файл переносится в <span className="font-mono">processing/</span>, передаётся в конвейер и затем перемещается в архивную структуру.</div>
-              <div>3. Ошибочные и дублирующиеся файлы переносятся в <span className="font-mono">failed/</span> с записью в <span className="font-mono">SystemLogs</span>.</div>
+              <div>2. ПК-рекордер (<span className="font-mono">seg_YYYYMMDD_HHMM_rx1/rx2.wav</span>): <span className="font-mono">rx1</span>=Менеджер, <span className="font-mono">rx2</span>=Гость; треки с одной минутой объединяются и синхронизируются по «контрольной отметке». При отсутствии пары &gt;{inboxStatus?.limits?.pairWaitMinutes || 120} мин — одиночный трек без оценки.</div>
+              <div>3. Требование к ноутбуку ресепшена: включённая автосинхронизация времени (NTP) и часовой пояс салона ({effectiveSalonTimeZone}). Согласие — табличка в зале (<span className="font-mono">hall_signage</span>).</div>
             </div>
 
             {inboxStatus?.poller?.lastPollAt && (
@@ -702,7 +786,7 @@ export function HallUploadView({
                   <div className="font-semibold text-slate-900 flex flex-wrap items-center gap-2">
                     <span className="truncate">{call.original_filename || call.call_id}</span>
                     <span className="text-slate-400 font-normal">
-                      {call.hall_source === 'petlichka' ? 'Петличка' : 'Диктофон'}
+                      {getHallSourceLabelRu(call.hall_source)}
                       {call.hall_id ? ` · ${call.hall_id}` : ''}
                       {call.device_id ? ` · ${call.device_id}` : ''}
                     </span>
@@ -769,7 +853,7 @@ export function HallUploadView({
                   <div className="font-medium text-slate-800 truncate">
                     {call.original_filename || call.call_id}
                     <span className="text-slate-400 font-normal ml-2">
-                      {call.hall_source === 'petlichka' ? 'Петличка' : 'Диктофон'}
+                      {getHallSourceLabelRu(call.hall_source)}
                       {call.hall_id ? ` · ${call.hall_id}` : ''}
                     </span>
                   </div>
@@ -785,11 +869,38 @@ export function HallUploadView({
                     · {formatDurationRu(call.duration_seconds)} · {call.hall_ingestion_channel === 's3_inbox' ? 'S3 hall-inbox/' : 'Ручная загрузка'}
                   </div>
                 </div>
-                <div className="text-[11px] font-semibold shrink-0">
-                  {call.requires_confirmation ? (
+                <div className="text-[11px] font-semibold shrink-0 flex items-center gap-2">
+                  {call.hall_missing_pair_track && (
+                    <span className="text-amber-700" title="Второй трек ПК-рекордера не поступил за отведённое время">
+                      второй трек не получен
+                    </span>
+                  )}
+                  {(call.hall_coverage_incomplete || call.hall_coverage?.incompleteShiftCoverage) ? (
+                    <span
+                      className="text-amber-700"
+                      title="Паузы покрытия > 30% длительности записи (только метаданные — не снижает оценку)"
+                    >
+                      {call.hall_coverage_incomplete_label || 'неполное покрытие смены'}
+                    </span>
+                  ) : typeof call.hall_coverage_pct === 'number' && call.hall_coverage_pct < 100 ? (
+                    <span
+                      className="text-slate-500 font-normal tabular-nums"
+                      title="Доля записи с распознанной речью"
+                    >
+                      Покрытие {call.hall_coverage_pct}%
+                    </span>
+                  ) : null}
+                  {call.transcript_incomplete && (
+                    <span className="text-amber-700" title="Часть сегментов не расшифрована">
+                      Неполная стенограмма
+                    </span>
+                  )}
+                  {call.hall_pair_status === 'waiting_pair' ? (
+                    <span className="text-sky-700">Ожидает парный трек</span>
+                  ) : call.requires_confirmation ? (
                     <span className="text-amber-700">Требует подтверждения</span>
                   ) : call.status === 'processing' ? (
-                    <span className="text-blue-700">Обработка</span>
+                    <span className="text-blue-700">{call.transcription_status || 'Обработка'}</span>
                   ) : call.status === 'completed' ? (
                     <span className="text-emerald-700">
                       Готово{call.operator_score !== null && call.operator_score !== undefined ? ` · ${call.operator_score}/10` : ''}

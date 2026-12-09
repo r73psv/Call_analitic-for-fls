@@ -146,6 +146,12 @@ export const ConsentsTable: React.FC<ConsentsTableProps> = ({ userRole = 'admin'
             <Smartphone className="w-3 h-3" /> Электронное
           </span>
         );
+      case 'hall_signage':
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-teal-50 text-teal-800 border border-teal-200">
+            <ShieldCheck className="w-3 h-3" /> Табличка в зале
+          </span>
+        );
     }
   };
 
@@ -326,7 +332,11 @@ export const ConsentsTable: React.FC<ConsentsTableProps> = ({ userRole = 'admin'
                     <td className="p-3.5">
                       <div className="flex flex-col gap-0.5">
                         <span className="capitalize text-slate-700 font-medium">
-                          {c.consent_source === 'auto' ? 'Авто (АТС)' : 'Ручное (админ)'}
+                          {c.consent_method === 'hall_signage'
+                            ? 'Зал (табличка)'
+                            : c.consent_source === 'auto'
+                            ? 'Авто (АТС)'
+                            : 'Ручное (админ)'}
                         </span>
                         {c.call_id_origin && (
                           <span className="text-[10px] text-slate-400 font-mono truncate max-w-[120px]" title={c.call_id_origin}>

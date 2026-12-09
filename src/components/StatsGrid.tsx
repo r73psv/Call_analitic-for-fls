@@ -22,6 +22,7 @@ import * as d3 from 'd3';
 import { DashboardStats, CallRecord, SentimentTrendItem } from '../types.js';
 import { DEFAULT_SALON_NAME } from '../services/salonBranding.js';
 import { resolveCallAdministratorName, UNIDENTIFIED_ADMINISTRATOR_LABEL } from '../services/administratorIdentity.js';
+import { computeHallSttBillingStats } from '../services/callUtils.js';
 
 export interface PeriodStatsReportData {
   periodTitle: string;
@@ -2132,6 +2133,75 @@ export function StatsGrid({ stats, calls = [], authToken, userRole, salonName }:
           )}
         </AnimatePresence>
       </div>
+
+      {/* Hall Audio STT Channel Billing Summary */}
+      {(() => {
+        const hallBilling =
+          calls && calls.length > 0
+            ? computeHallSttBillingStats(calls)
+            : stats.hallSttBilling;
+        if (!hallBilling || hallBilling.callsCount === 0) return null;
+        const sourceHours = (hallBilling.totalSourceSeconds / 3600).toFixed(2);
+        return (
+          <div
+            id="stats-hall-stt-billing"
+            className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 sm:p-5 text-left"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-100">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Зал: учёт тарифицируемого STT (каналы L/R и моно)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Стереозаписи (петличка-сплит L/R) тарифицируются по двум независимым каналам (2× длительность файла).
+                </p>
+              </div>
+              <span className="text-xs font-mono font-bold text-slate-800 tabular-nums">
+                Итого в STT: {hallBilling.totalBilledHours.toFixed(2)} ч
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-3 text-xs tabular-nums">
+              <div>
+                <div className="text-[11px] text-slate-400">Зальных записей (STT)</div>
+                <div className="text-base font-bold text-slate-900 mt-0.5">{hallBilling.callsCount}</div>
+                <div className="text-[11px] text-slate-500">
+                  Стерео (L/R): {hallBilling.stereoCallsCount} · Моно: {hallBilling.monoCallsCount}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-400">Исходная длительность</div>
+                <div className="text-base font-bold text-slate-900 mt-0.5">{sourceHours} ч</div>
+                <div className="text-[11px] text-slate-500">
+                  {Math.round(hallBilling.totalSourceSeconds / 60)} мин аудио
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-400">Тарифицировано STT</div>
+                <div className="text-base font-bold text-indigo-700 mt-0.5">
+                  {hallBilling.totalBilledHours.toFixed(2)} ч
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  {Math.round(hallBilling.totalBilledSeconds / 60)} мин каналов
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-400">Неполные стенограммы</div>
+                <div
+                  className={`text-base font-bold mt-0.5 ${
+                    hallBilling.incompleteCallsCount > 0 ? 'text-amber-700' : 'text-emerald-700'
+                  }`}
+                >
+                  {hallBilling.incompleteCallsCount}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  {hallBilling.incompleteCallsCount > 0 ? 'Есть пропущенные сегменты' : 'Все сегменты расшифрованы'}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

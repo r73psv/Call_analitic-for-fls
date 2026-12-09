@@ -52,3 +52,82 @@ export function deduplicateCalls(calls: CallRecord[]): CallRecord[] {
 
   return Array.from(map.values());
 }
+
+export interface HallSttBillingSummary {
+  callsCount: number;
+  stereoCallsCount: number;
+  monoCallsCount: number;
+  incompleteCallsCount: number;
+  totalSourceSeconds: number;
+  totalBilledSeconds: number;
+  totalBilledHours: number;
+}
+
+/**
+ * Подсчитывает суммарный биллинг STT для зальных записей:
+ * - стерео-сплит (L/R, role_source: 'channels') тарифицируется за оба канала (2 * длительность);
+ * - моно тарифицируется 1 * длительность.
+ */
+export function computeHallSttBillingStats(calls: CallRecord[]): HallSttBillingSummary {
+  let callsCount = 0;
+  let stereoCallsCount = 0;
+  let monoCallsCount = 0;
+  let incompleteCallsCount = 0;
+  let totalSourceSeconds = 0;
+  let totalBilledSeconds = 0;
+
+  if (!Array.isArray(calls)) {
+    return {
+      callsCount: 0,
+      stereoCallsCount: 0,
+      monoCallsCount: 0,
+      incompleteCallsCount: 0,
+      totalSourceSeconds: 0,
+      totalBilledSeconds: 0,
+      totalBilledHours: 0,
+    };
+  }
+
+  for (const call of calls) {
+    if (!call || call.source !== 'hall') continue;
+    const isStereo = call.stt_channels_count === 2 || call.role_source === 'channels';
+    const hasExplicitBilling =
+      typeof call.stt_billed_seconds === 'number' && call.stt_billed_seconds > 0;
+    const hasCompletedStt =
+      call.status === 'completed' &&
+      Boolean(call.transcription_engine) &&
+      call.transcription_engine !== 'none' &&
+      (call.duration_seconds || 0) > 0;
+
+    if (!hasExplicitBilling && !hasCompletedStt) continue;
+
+    callsCount += 1;
+    if (isStereo) {
+      stereoCallsCount += 1;
+    } else {
+      monoCallsCount += 1;
+    }
+    if (call.transcript_incomplete) {
+      incompleteCallsCount += 1;
+    }
+
+    const srcSec = Math.max(0, Math.round(call.duration_seconds || 0));
+    const billedSec = hasExplicitBilling
+      ? Math.round(call.stt_billed_seconds!)
+      : srcSec * (isStereo ? 2 : 1);
+
+    totalSourceSeconds += srcSec;
+    totalBilledSeconds += billedSec;
+  }
+
+  return {
+    callsCount,
+    stereoCallsCount,
+    monoCallsCount,
+    incompleteCallsCount,
+    totalSourceSeconds,
+    totalBilledSeconds,
+    totalBilledHours: Number((totalBilledSeconds / 3600).toFixed(2)),
+  };
+}
+

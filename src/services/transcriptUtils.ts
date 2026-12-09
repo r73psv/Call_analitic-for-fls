@@ -2,6 +2,12 @@
  * Чистые утилиты нормализации и диаризации стенограмм (работают как на сервере, так и в браузере).
  */
 
+import type {
+  HallAudioCoverageReport,
+  HallChannelCoverageMetrics,
+  HallCoverageGapInterval,
+} from '../types.js';
+
 /**
  * П. 3.5 ТЗ: минимальное число слов фразы, ниже которого фраза не считается дубликатом.
  * Защищает легитимные короткие повторы ("Да", "Да") от удаления дедупликацией.
@@ -368,11 +374,11 @@ export function splitInlineSpeakerLabels(raw: string): string {
   if (!raw || typeof raw !== 'string') return raw;
   return raw
     .replace(
-      /(?<=[.!?\]\n]|^)\s+(?=(?:Менеджер|Клиент|Администратор|Оператор|Автоинформатор|Гость|Неизвестный)\s*:)/giu,
+      /(?<!\[\d{1,2}:\d{2}(?::\d{2})?\])(?<=[.!?\]\n]|^)\s+(?=(?:Менеджер|Клиент|Администратор|Оператор|Автоинформатор|Гость|Неизвестный)\s*:)/giu,
       '\n'
     )
     .replace(
-      /\s+(?=(?:Менеджер|Клиент|Администратор|Оператор|Автоинформатор|Гость|Неизвестный)\s*:)/gu,
+      /(?<!\[\d{1,2}:\d{2}(?::\d{2})?\])\s+(?=(?:Менеджер|Клиент|Администратор|Оператор|Автоинформатор|Гость|Неизвестный)\s*:)/gu,
       '\n'
     );
 }
@@ -455,17 +461,26 @@ function splitBySentenceTurnBoundaries(text: string): string[] {
  * Разделяет склеенные в одном предложении реплики разных говорящих
  * (например, автоинформатор + приветствие, прощание администратора + ответ клиента)
  */
-export function splitConjoinedLines(lines: string[]): { text: string; forcedSpeaker?: 'Менеджер' | 'Клиент' | 'Автоинформатор' }[] {
-  const result: { text: string; forcedSpeaker?: 'Менеджер' | 'Клиент' | 'Автоинформатор' }[] = [];
+export function splitConjoinedLines(lines: string[]): { text: string; timecode?: string; isMarker?: boolean; forcedSpeaker?: 'Менеджер' | 'Клиент' | 'Автоинформатор' }[] {
+  const result: { text: string; timecode?: string; isMarker?: boolean; forcedSpeaker?: 'Менеджер' | 'Клиент' | 'Автоинформатор' }[] = [];
 
   for (const line of lines) {
-    const rawLine = line.replace(/^(Менеджер:|Клиент:|Администратор:|Оператор:|Автоинформатор:|Неизвестный:)\s*/i, '').trim();
+    const tcMatch = line.match(/^(\[\d{1,2}:\d{2}(?::\d{2})?\])\s*(.*)$/);
+    const timecode = tcMatch ? tcMatch[1] : undefined;
+    const withoutTc = tcMatch ? tcMatch[2].trim() : line.trim();
+
+    if (/^сегмент\s+\d+\s+не\s+расшифрован/i.test(withoutTc)) {
+      result.push({ text: withoutTc, timecode, isMarker: true });
+      continue;
+    }
+
+    const rawLine = withoutTc.replace(/^(Менеджер:|Клиент:|Администратор:|Оператор:|Автоинформатор:|Гость:|Неизвестный:)\s*/i, '').trim();
     if (!rawLine) continue;
 
     // Отделяем системное сообщение автоинформатора от живого диалога
     const { ivr, rest } = extractIvrPrefix(rawLine);
     if (ivr) {
-      result.push({ text: ivr, forcedSpeaker: 'Автоинформатор' });
+      result.push({ text: ivr, timecode, forcedSpeaker: 'Автоинформатор' });
     }
     if (!rest) continue;
 
@@ -480,8 +495,8 @@ export function splitConjoinedLines(lines: string[]): { text: string; forcedSpea
         /^(.*?(?:записать|до свидания|всего доброго|рады видеть|до встречи|будем вас ожидать)[.!?]?)\s+(Угу\s+(?:взаимно|все|да).*|взаимно.*|и вам.*|хорошо,?\s+спасибо.*|спасибо.*до свидания.*)$/i
       );
       if (fareMatch && fareMatch[1].trim().length > 3 && fareMatch[2].trim().length > 3) {
-        result.push({ text: fareMatch[1].trim(), forcedSpeaker: 'Менеджер' });
-        result.push({ text: fareMatch[2].trim(), forcedSpeaker: 'Клиент' });
+        result.push({ text: fareMatch[1].trim(), timecode, forcedSpeaker: 'Менеджер' });
+        result.push({ text: fareMatch[2].trim(), timecode, forcedSpeaker: 'Клиент' });
         continue;
       }
 
@@ -490,8 +505,8 @@ export function splitConjoinedLines(lines: string[]): { text: string; forcedSpea
         /^(.*?(?:слушаю вас|чем могу помочь|администратор\s+[А-ЯЁа-яё]+)[.!]?)\s+([Зз]дравствуйте.*|[Дд]обрый.*|[Аа]лло.*|[Аа]\s+подскажите.*|[Яя]\s+бы хотел.*|[Яя]\s+хотел.*|[Мм]о[её]\s+имя.*)/iu
       );
       if (greetMatch && greetMatch[1].trim().length > 3 && greetMatch[2].trim().length > 3) {
-        result.push({ text: greetMatch[1].trim(), forcedSpeaker: 'Менеджер' });
-        result.push({ text: greetMatch[2].trim(), forcedSpeaker: 'Клиент' });
+        result.push({ text: greetMatch[1].trim(), timecode, forcedSpeaker: 'Менеджер' });
+        result.push({ text: greetMatch[2].trim(), timecode, forcedSpeaker: 'Клиент' });
         continue;
       }
 
@@ -500,8 +515,8 @@ export function splitConjoinedLines(lines: string[]): { text: string; forcedSpea
         /^(?:(?:да,?\s*хорошо[.!]?\s*)?)(здравствуйте[.!,]?)\s+(здравствуйте,\s*(?:в\s+какие\s+дни|чем\s+могу|слушаю|подскажите).*)$/iu
       );
       if (doubleHelloMatch && doubleHelloMatch[1].trim().length > 3 && doubleHelloMatch[2].trim().length > 5) {
-        result.push({ text: doubleHelloMatch[1].trim(), forcedSpeaker: 'Клиент' });
-        result.push({ text: doubleHelloMatch[2].trim(), forcedSpeaker: 'Менеджер' });
+        result.push({ text: doubleHelloMatch[1].trim(), timecode, forcedSpeaker: 'Клиент' });
+        result.push({ text: doubleHelloMatch[2].trim(), timecode, forcedSpeaker: 'Менеджер' });
         continue;
       }
 
@@ -510,8 +525,8 @@ export function splitConjoinedLines(lines: string[]): { text: string; forcedSpea
         /^(.*?(?:подскажите ваш номер|ваш номер|номер телефона)[?.:!]?)\s+([0-9\s-+]{3,}.*)/i
       );
       if (phoneMatch && phoneMatch[1].trim().length > 3 && phoneMatch[2].trim().length > 3) {
-        result.push({ text: phoneMatch[1].trim(), forcedSpeaker: 'Менеджер' });
-        result.push({ text: phoneMatch[2].trim(), forcedSpeaker: 'Клиент' });
+        result.push({ text: phoneMatch[1].trim(), timecode, forcedSpeaker: 'Менеджер' });
+        result.push({ text: phoneMatch[2].trim(), timecode, forcedSpeaker: 'Клиент' });
         continue;
       }
 
@@ -521,12 +536,12 @@ export function splitConjoinedLines(lines: string[]): { text: string; forcedSpea
         /^(.*?специализируется\s+больше\s+по\s+[^.!?]+?\s+хотели\s+бы\s+записаться\??)\s+(к\s+[А-ЯЁа-яё]+\s+[А-ЯЁа-яё]+\??)$/iu
       );
       if (specBookMatch) {
-        result.push({ text: specBookMatch[1].trim(), forcedSpeaker: 'Менеджер' });
-        result.push({ text: specBookMatch[2].trim(), forcedSpeaker: 'Клиент' });
+        result.push({ text: specBookMatch[1].trim(), timecode, forcedSpeaker: 'Менеджер' });
+        result.push({ text: specBookMatch[2].trim(), timecode, forcedSpeaker: 'Клиент' });
         continue;
       }
 
-      result.push({ text: raw });
+      result.push({ text: raw, timecode });
     }
   }
 
@@ -746,17 +761,22 @@ export function refineTranscriptRoles(
 
   for (let i = 0; i < splitItems.length; i++) {
     const item = splitItems[i];
+    const tcPrefix = item.timecode ? `${item.timecode} ` : '';
+    if (item.isMarker) {
+      result.push(`${tcPrefix}${item.text}`);
+      continue;
+    }
     const phrase = item.text;
     const lower = phrase.toLowerCase();
 
     if (item.forcedSpeaker === 'Автоинформатор' || isIvrUtterance(phrase)) {
-      result.push(`Автоинформатор: ${phrase}`);
+      result.push(`${tcPrefix}Автоинформатор: ${phrase}`);
       // Автоинформатор не меняет состояние очередности живых говорящих
       continue;
     }
 
     if (item.forcedSpeaker) {
-      result.push(`${item.forcedSpeaker}: ${phrase}`);
+      result.push(`${tcPrefix}${item.forcedSpeaker}: ${phrase}`);
       prevSpeaker = item.forcedSpeaker;
       firstHumanSeen = true;
       continue;
@@ -788,7 +808,7 @@ export function refineTranscriptRoles(
       !(prevSpeaker === 'Клиент' && isManagerByMarker && !isClientByMarker) &&
       !(prevSpeaker === 'Менеджер' && isClientByMarker && !isManagerByMarker)
     ) {
-      result.push(`${prevSpeaker}: ${phrase}`);
+      result.push(`${tcPrefix}${prevSpeaker}: ${phrase}`);
       continue;
     }
 
@@ -810,7 +830,7 @@ export function refineTranscriptRoles(
     }
 
     firstHumanSeen = true;
-    result.push(`${currentSpeaker}: ${phrase}`);
+    result.push(`${tcPrefix}${currentSpeaker}: ${phrase}`);
     prevSpeaker = currentSpeaker;
   }
 
@@ -829,26 +849,475 @@ export function fixDuplicatedTranscript(
   const lines = splitInlineSpeakerLabels(raw).split('\n').map(l => l.trim()).filter(Boolean);
   if (lines.length === 0) return raw;
 
-  // Извлекаем чистые фразы и удаляем подряд идущие дубликаты
-  const cleanPhrases: string[] = [];
+  // Извлекаем чистые фразы (сохраняя таймкод при наличии) и удаляем подряд идущие дубликаты
+  const cleanEntries: Array<{ timecode?: string; textOnly: string; isMarker?: boolean }> = [];
   for (let i = 0; i < lines.length; i++) {
-    const textOnly = lines[i].replace(/^(Менеджер:|Клиент:|Администратор:|Оператор:|Автоинформатор:|Неизвестный:)\s*/i, '').trim();
+    const tcMatch = lines[i].match(/^(\[\d{1,2}:\d{2}(?::\d{2})?\])\s*(.*)$/);
+    const timecode = tcMatch ? tcMatch[1] : undefined;
+    const withoutTc = tcMatch ? tcMatch[2].trim() : lines[i];
+
+    if (/^сегмент\s+\d+\s+не\s+расшифрован/i.test(withoutTc)) {
+      cleanEntries.push({ timecode, textOnly: withoutTc, isMarker: true });
+      continue;
+    }
+
+    const textOnly = withoutTc
+      .replace(/^(Менеджер:|Клиент:|Администратор:|Оператор:|Автоинформатор:|Гость:|Неизвестный:)\s*/i, '')
+      .trim();
     if (!textOnly) continue;
 
-    if (cleanPhrases.length > 0) {
-      const prev = cleanPhrases[cleanPhrases.length - 1];
+    if (cleanEntries.length > 0 && !cleanEntries[cleanEntries.length - 1].isMarker) {
+      const prev = cleanEntries[cleanEntries.length - 1].textOnly;
       // П. 3.5 ТЗ: решение о склейке через shouldMergeDuplicate
       // (короткие фразы не считаются дубликатами)
       if (shouldMergeDuplicate(textOnly, prev)) {
         if (textOnly.length > prev.length) {
-          cleanPhrases[cleanPhrases.length - 1] = textOnly;
+          cleanEntries[cleanEntries.length - 1] = { timecode, textOnly };
         }
         continue;
       }
     }
-    cleanPhrases.push(textOnly);
+    cleanEntries.push({ timecode, textOnly });
   }
 
+  const rebuilt = cleanEntries.map((e) => (e.timecode ? `${e.timecode} ${e.textOnly}` : e.textOnly));
   // Применяем ролевую диаризацию и сплит склеенных предложений (в т.ч. для однострочных стенограмм)
-  return refineTranscriptRoles(cleanPhrases.join('\n'), markers);
+  return refineTranscriptRoles(rebuilt.join('\n'), markers);
 }
+
+// ============================================================================
+// Зальный контур: мониторинг покрытия аудио и детектор пауз подзарядки (battery coverage)
+// ============================================================================
+
+export const DEFAULT_HALL_COVERAGE_GAP_MINUTES = 20;
+export const DEFAULT_HALL_INCOMPLETE_COVERAGE_THRESHOLD = 0.3; // > 30% длительности записи
+export const HALL_COVERAGE_PAUSE_LABEL = 'пауза покрытия';
+export const HALL_INCOMPLETE_COVERAGE_LABEL = 'неполное покрытие смены';
+
+export interface ParsedTimedHallUtterance {
+  timeSec: number;
+  speaker: 'manager' | 'guest' | 'unknown';
+  text: string;
+}
+
+export function formatCoverageTimecode(totalSeconds: number): string {
+  const safe = Math.max(0, Math.round(totalSeconds));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function parseCoverageTimecodeToSeconds(rawTimecode: string): number | null {
+  const clean = (rawTimecode || '').replace(/^\[|\]$/g, '').trim();
+  const parts = clean.split(':').map((p) => parseInt(p, 10));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  if (parts.length === 3) {
+    return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  }
+  if (parts.length === 2) {
+    return parts[0] * 60 + parts[1];
+  }
+  return null;
+}
+
+/**
+ * Извлекает реплики с глобальными таймкодами `[HH:MM:SS]` / `[MM:SS]` из зальной стенограммы.
+ * Маркеры нерасшифрованных сегментов (`сегмент N не расшифрован`) и шумовые заглушки не считаются речью.
+ */
+export function parseTimedHallTranscriptUtterances(transcript: string): ParsedTimedHallUtterance[] {
+  if (!transcript || typeof transcript !== 'string') return [];
+
+  const utterances: ParsedTimedHallUtterance[] = [];
+  const lines = transcript.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const tcMatch = line.match(/^\[(\d{1,3}:\d{2}(?::\d{2})?)\]\s*(.*)$/);
+    if (!tcMatch) continue;
+
+    const timeSec = parseCoverageTimecodeToSeconds(tcMatch[1]);
+    if (timeSec === null) continue;
+
+    const rest = tcMatch[2].trim();
+    if (!rest) continue;
+
+    // Нерасшифрованный сегмент — это провал ASR, а не распознанная речь
+    if (/^сегмент\s+\d+\s+не\s+расшифрован/i.test(rest)) continue;
+
+    let speaker: 'manager' | 'guest' | 'unknown' = 'unknown';
+    let text = rest;
+
+    const speakerMatch = rest.match(
+      /^(менеджер|администратор|оператор|сотрудник|гость|клиент|неизвестный|автоинформатор)\s*:\s*(.*)$/i
+    );
+    if (speakerMatch) {
+      const roleLower = speakerMatch[1].toLowerCase();
+      text = speakerMatch[2].trim();
+      if (roleLower === 'автоинформатор') continue;
+      if (
+        roleLower === 'менеджер' ||
+        roleLower === 'администратор' ||
+        roleLower === 'оператор' ||
+        roleLower === 'сотрудник'
+      ) {
+        speaker = 'manager';
+      } else if (roleLower === 'гость' || roleLower === 'клиент') {
+        speaker = 'guest';
+      }
+    }
+
+    const strippedNoise = text
+      .replace(/\[(?:тишина|гудки|сброс|шум|музыка|нет\s+речи|автоответчик|нрзб|пауза(?:\s+покрытия)?)\]/giu, '')
+      .replace(/[^\p{L}\p{N}]+/gu, '')
+      .trim();
+
+    if (!strippedNoise) continue;
+
+    utterances.push({ timeSec, speaker, text });
+  }
+
+  utterances.sort((a, b) => a.timeSec - b.timeSec);
+  return utterances;
+}
+
+function buildCoverageGapReason(channel: 'overall' | 'manager' | 'guest'): string {
+  if (channel === 'manager') {
+    return 'Вероятна подзарядка передатчика менеджера или отход от микрофона (канал гостя продолжает запись)';
+  }
+  if (channel === 'guest') {
+    return 'Вероятна подзарядка передатчика/капсюля у стойки или отсутствие гостей у стойки';
+  }
+  return 'Вероятна подзарядка беспроводного передатчика или отсутствие речи в зоне микрофона';
+}
+
+/**
+ * Выявляет непрерывные интервалы без распознанной речи строго длиннее `gapThresholdSec`
+ * (от начала 0, между соседними репликами и до конца `durationSeconds`).
+ */
+export function detectCoverageGapsForTimeline(
+  timestampsSec: number[],
+  durationSeconds: number,
+  gapThresholdSec: number,
+  channel: 'overall' | 'manager' | 'guest' = 'overall'
+): {
+  pauses: HallCoverageGapInterval[];
+  totalGapSeconds: number;
+  coveredSeconds: number;
+  coverageRatio: number;
+  coveragePct: number;
+  gapRatio: number;
+} {
+  const safeDuration = Math.max(0, Math.round(Number.isFinite(durationSeconds) ? durationSeconds : 0));
+  const safeThreshold = Math.max(60, Math.round(Number.isFinite(gapThresholdSec) ? gapThresholdSec : 1200));
+
+  if (safeDuration <= 0) {
+    return {
+      pauses: [],
+      totalGapSeconds: 0,
+      coveredSeconds: 0,
+      coverageRatio: 1,
+      coveragePct: 100,
+      gapRatio: 0,
+    };
+  }
+
+  const sorted = timestampsSec
+    .filter((t) => Number.isFinite(t) && t >= 0)
+    .map((t) => Math.min(safeDuration, Math.round(t)))
+    .sort((a, b) => a - b);
+
+  const pauses: HallCoverageGapInterval[] = [];
+  const pushGapIfLong = (startSec: number, endSec: number) => {
+    const gapDur = Math.round(endSec - startSec);
+    if (gapDur > safeThreshold) {
+      pauses.push({
+        startSec,
+        endSec,
+        durationSec: gapDur,
+        startTimecode: formatCoverageTimecode(startSec),
+        endTimecode: formatCoverageTimecode(endSec),
+        channel,
+        label: HALL_COVERAGE_PAUSE_LABEL,
+        reason: buildCoverageGapReason(channel),
+      });
+    }
+  };
+
+  if (sorted.length === 0) {
+    pushGapIfLong(0, safeDuration);
+    const totalGapSeconds = pauses.reduce((acc, p) => acc + p.durationSec, 0);
+    // При полном отсутствии распознанных реплик покрытие речи равно 0
+    return {
+      pauses,
+      totalGapSeconds,
+      coveredSeconds: 0,
+      coverageRatio: 0,
+      coveragePct: 0,
+      gapRatio: Number((totalGapSeconds / safeDuration).toFixed(4)),
+    };
+  }
+
+  // 1. Интервал от начала записи до первой реплики
+  pushGapIfLong(0, sorted[0]);
+
+  // 2. Интервалы между соседними репликами
+  for (let i = 0; i < sorted.length - 1; i++) {
+    pushGapIfLong(sorted[i], sorted[i + 1]);
+  }
+
+  // 3. Интервал от последней реплики до конца записи
+  pushGapIfLong(sorted[sorted.length - 1], safeDuration);
+
+  const totalGapSeconds = Math.min(
+    safeDuration,
+    pauses.reduce((acc, p) => acc + p.durationSec, 0)
+  );
+  const coveredSeconds = Math.max(0, Math.min(safeDuration, safeDuration - totalGapSeconds));
+  const coverageRatio = Number((coveredSeconds / safeDuration).toFixed(4));
+  const coveragePct = Math.round(coverageRatio * 100);
+  const gapRatio = Number((totalGapSeconds / safeDuration).toFixed(4));
+
+  return {
+    pauses,
+    totalGapSeconds,
+    coveredSeconds,
+    coverageRatio,
+    coveragePct,
+    gapRatio,
+  };
+}
+
+export interface ComputeHallAudioCoverageParams {
+  transcript: string;
+  durationSeconds: number;
+  roleSource?: 'channels' | 'diarization' | 'device' | 'mixed';
+  gapThresholdMinutes?: number;
+  incompleteThresholdRatio?: number;
+}
+
+/**
+ * Вычисляет покрытие аудио (battery coverage) для зальной записи:
+ * - `coverageRatio` / `coveragePct` — доля записи с распознанной речью (вне пауз покрытия)
+ * - «пауза покрытия» — непрерывный интервал без распознанной речи строго длиннее `gapThresholdMinutes` (по умолчанию 20 мин)
+ * - «неполное покрытие смены» — если суммарные паузы покрытия превышают 30% длительности записи
+ * - При `roleSource === 'channels'` (и `'device'`) отслеживает каналы Менеджер и Гость независимо:
+ *   пауза только на канале менеджера при активном канале гостя фиксируется в `channels.manager.pauses`,
+ *   но НЕ помечает всю запись как «неполное покрытие смены».
+ *
+ * ВАЖНО: Неполное покрытие — это исключительно метаданные записи. Оно не меняет класс H-A…H-D и не обнуляет оценку.
+ */
+export function computeHallAudioCoverage(
+  params: ComputeHallAudioCoverageParams
+): HallAudioCoverageReport {
+  const gapThresholdMinutes =
+    Number.isFinite(params.gapThresholdMinutes) && (params.gapThresholdMinutes as number) >= 1
+      ? Math.round(params.gapThresholdMinutes as number)
+      : DEFAULT_HALL_COVERAGE_GAP_MINUTES;
+  const incompleteThresholdRatio =
+    Number.isFinite(params.incompleteThresholdRatio) &&
+    (params.incompleteThresholdRatio as number) > 0 &&
+    (params.incompleteThresholdRatio as number) < 1
+      ? (params.incompleteThresholdRatio as number)
+      : DEFAULT_HALL_INCOMPLETE_COVERAGE_THRESHOLD;
+  const gapThresholdSec = gapThresholdMinutes * 60;
+
+  const timedUtterances = parseTimedHallTranscriptUtterances(params.transcript || '');
+  const maxUtteranceSec =
+    timedUtterances.length > 0 ? timedUtterances[timedUtterances.length - 1].timeSec : 0;
+  const rawDuration = Math.max(0, Math.round(Number.isFinite(params.durationSeconds) ? params.durationSeconds : 0));
+  const expectedDurationSeconds = Math.max(rawDuration, maxUtteranceSec);
+  const perChannelMonitored =
+    params.roleSource === 'channels' || params.roleSource === 'device';
+
+  // Если стенограмма не содержит таймкодов, но в ней есть распознанная речь — не ставим ложных пауз покрытия
+  const rawStrippedSpeech = (params.transcript || '')
+    .replace(/\[(?:тишина|гудки|сброс|шум|музыка|нет\s+речи|автоответчик|нрзб)\]/giu, '')
+    .replace(/сегмент\s+\d+\s+не\s+расшифрован/giu, '')
+    .replace(/^(?:менеджер|клиент|администратор|оператор|автоинформатор|гость|неизвестный)\s*:/gim, '')
+    .replace(/[^\p{L}\p{N}]+/gu, '')
+    .trim();
+
+  if (timedUtterances.length === 0 && rawStrippedSpeech.length > 0) {
+    return {
+      expectedDurationSeconds,
+      coveredSeconds: expectedDurationSeconds,
+      totalGapSeconds: 0,
+      coverageRatio: 1,
+      coveragePct: 100,
+      gapRatio: 0,
+      gapThresholdMinutes,
+      incompleteThresholdRatio,
+      incompleteShiftCoverage: false,
+      pauses: [],
+      hasAnyPauses: false,
+      perChannelMonitored,
+      roleSource: params.roleSource,
+      utteranceCount: 0,
+      hasTimedUtterances: false,
+    };
+  }
+
+  const overall = detectCoverageGapsForTimeline(
+    timedUtterances.map((u) => u.timeSec),
+    expectedDurationSeconds,
+    gapThresholdSec,
+    'overall'
+  );
+
+  const incompleteShiftCoverage = overall.gapRatio > incompleteThresholdRatio;
+
+  let channels: HallAudioCoverageReport['channels'];
+  let managerOnlyPauseDetected = false;
+
+  if (perChannelMonitored) {
+    const managerUtterances = timedUtterances.filter((u) => u.speaker === 'manager');
+    const guestUtterances = timedUtterances.filter((u) => u.speaker === 'guest');
+
+    const managerStats = detectCoverageGapsForTimeline(
+      managerUtterances.map((u) => u.timeSec),
+      expectedDurationSeconds,
+      gapThresholdSec,
+      'manager'
+    );
+    const guestStats = detectCoverageGapsForTimeline(
+      guestUtterances.map((u) => u.timeSec),
+      expectedDurationSeconds,
+      gapThresholdSec,
+      'guest'
+    );
+
+    const managerChannel: HallChannelCoverageMetrics = {
+      channel: 'manager',
+      label: 'Менеджер',
+      utteranceCount: managerUtterances.length,
+      expectedDurationSeconds,
+      coveredSeconds: managerStats.coveredSeconds,
+      totalGapSeconds: managerStats.totalGapSeconds,
+      coverageRatio: managerStats.coverageRatio,
+      coveragePct: managerStats.coveragePct,
+      gapRatio: managerStats.gapRatio,
+      pauses: managerStats.pauses,
+      hasPauses: managerStats.pauses.length > 0,
+      incompleteChannelCoverage: managerStats.gapRatio > incompleteThresholdRatio,
+    };
+
+    const guestChannel: HallChannelCoverageMetrics = {
+      channel: 'guest',
+      label: 'Гость',
+      utteranceCount: guestUtterances.length,
+      expectedDurationSeconds,
+      coveredSeconds: guestStats.coveredSeconds,
+      totalGapSeconds: guestStats.totalGapSeconds,
+      coverageRatio: guestStats.coverageRatio,
+      coveragePct: guestStats.coveragePct,
+      gapRatio: guestStats.gapRatio,
+      pauses: guestStats.pauses,
+      hasPauses: guestStats.pauses.length > 0,
+      incompleteChannelCoverage: guestStats.gapRatio > incompleteThresholdRatio,
+    };
+
+    channels = {
+      manager: managerChannel,
+      guest: guestChannel,
+    };
+
+    // Канал менеджера замолчал (подзарядка передатчика), пока канал гостя продолжал писать —
+    // фиксируем паузу по каналу менеджера, но всю запись НЕ делаем неполной.
+    managerOnlyPauseDetected = managerChannel.hasPauses && !incompleteShiftCoverage;
+  }
+
+  const hasAnyPauses =
+    overall.pauses.length > 0 ||
+    Boolean(channels?.manager.hasPauses) ||
+    Boolean(channels?.guest.hasPauses);
+
+  return {
+    expectedDurationSeconds,
+    coveredSeconds: overall.coveredSeconds,
+    totalGapSeconds: overall.totalGapSeconds,
+    coverageRatio: overall.coverageRatio,
+    coveragePct: overall.coveragePct,
+    gapRatio: overall.gapRatio,
+    gapThresholdMinutes,
+    incompleteThresholdRatio,
+    incompleteShiftCoverage,
+    ...(incompleteShiftCoverage ? { incompleteLabel: HALL_INCOMPLETE_COVERAGE_LABEL } : {}),
+    pauses: overall.pauses,
+    hasAnyPauses,
+    perChannelMonitored,
+    roleSource: params.roleSource,
+    ...(channels ? { channels } : {}),
+    ...(managerOnlyPauseDetected ? { managerOnlyPauseDetected: true } : {}),
+    utteranceCount: timedUtterances.length,
+    hasTimedUtterances: timedUtterances.length > 0,
+  };
+}
+
+const HALL_COVERAGE_MISINTERPRETATION_PATTERNS: RegExp[] = [
+  /(?:менеджер|администратор|оператор|сотрудник)\s+(?:долго\s+|длительно\s+)?молчал[аи]?/i,
+  /(?:долгое|длительное|продолжительное)\s+молчание\s+(?:менеджера|администратора|оператора|сотрудника|в\s+зале)/i,
+  /(?:гость|клиент)\s+(?:долго\s+|длительно\s+)?остал(?:ся|ась|ись)\s+без\s+внимания/i,
+  /оставил[аи]?\s+(?:гостя|клиента)\s+без\s+внимания/i,
+  /(?:игнорировал[аи]?|не\s+обращал[аи]?\s+внимания\s+на|не\s+подходил[аи]?\s+к)\s+(?:гост[яю]|клиент[ау])/i,
+  /не\s+обслуживал[аи]?\s+(?:гост[яю]|клиент[ау])\s+в\s+течение/i,
+  /(?:пропуск|отсутствие)\s+речи\s+менеджера\s+говорит\s+о\s+бездействии/i,
+];
+
+/**
+ * Проверяет, содержит ли формулировка запрещённую интерпретацию паузы покрытия
+ * (например, «менеджер молчал» или «гость остался без внимания»).
+ */
+export function isHallCoverageMisinterpretationPhrase(text: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+  return HALL_COVERAGE_MISINTERPRETATION_PATTERNS.some((rx) => rx.test(text));
+}
+
+/**
+ * Удаляет из списка ошибок/замечаний ложные претензии о «молчании менеджера» или
+ * «госте без внимания», вызванные технической паузой покрытия (подзарядка передатчика).
+ */
+export function filterHallCoverageMisinterpretationMistakes(mistakes: string[]): string[] {
+  if (!Array.isArray(mistakes) || mistakes.length === 0) return [];
+  return mistakes.filter((m) => !isHallCoverageMisinterpretationPhrase(m));
+}
+
+/**
+ * Очищает текстовый комментарий или сводку от предложений с запрещённой интерпретацией
+ * пауз покрытия, сохраняя остальной фактический разбор без изменений.
+ */
+export function sanitizeHallCoverageMisinterpretations(text: string): string {
+  if (!text || typeof text !== 'string') return text;
+  if (!isHallCoverageMisinterpretationPhrase(text)) return text;
+
+  const lines = text.split('\n');
+  const cleanedLines = lines.map((line) => {
+    if (!isHallCoverageMisinterpretationPhrase(line)) return line;
+    // Сохраняем префикс буллета, если это строка резюме (например «- Ошибки и недочеты: ...»)
+    const bulletMatch = line.match(/^(\s*-\s*[^:]+:\s*)(.*)$/);
+    const prefix = bulletMatch ? bulletMatch[1] : '';
+    const body = bulletMatch ? bulletMatch[2] : line;
+
+    const keptSentences = body
+      .split(/(?<=[.!?])\s+|;\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && !isHallCoverageMisinterpretationPhrase(s));
+
+    if (keptSentences.length === 0) {
+      if (prefix && /ошибки\s+и\s+недочеты/i.test(prefix)) {
+        return `${prefix}не выявлены`;
+      }
+      return '';
+    }
+    return `${prefix}${keptSentences.join(' ')}`;
+  });
+
+  return cleanedLines
+    .filter((l, idx, arr) => l.trim().length > 0 || (idx > 0 && idx < arr.length - 1))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+

@@ -38,7 +38,72 @@ export type AsrCatalogVerdict =
 
 export type AudioSourceType = 'phone' | 'hall';
 
-export type HallAudioSource = 'dictaphone' | 'petlichka';
+export type HallAudioSource = 'dictaphone' | 'petlichka' | 'pc_recorder';
+
+export interface HallPairTrackMeta {
+  rxChannel: 'rx1' | 'rx2';
+  deviceId: 'pc-rx1' | 'pc-rx2';
+  filename: string;
+  mimeType: string;
+  sha256: string;
+  fileSizeBytes: number;
+  durationSeconds: number;
+  segmentCount: number;
+  sourceS3Key?: string;
+  archiveS3Key?: string;
+  cacheCallId: string;
+  receivedAt: string;
+}
+
+export interface HallCoverageGapInterval {
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  startTimecode: string;
+  endTimecode: string;
+  channel: 'overall' | 'manager' | 'guest';
+  label: string; // 'пауза покрытия'
+  reason: string;
+}
+
+export interface HallChannelCoverageMetrics {
+  channel: 'manager' | 'guest';
+  label: 'Менеджер' | 'Гость';
+  utteranceCount: number;
+  expectedDurationSeconds: number;
+  coveredSeconds: number;
+  totalGapSeconds: number;
+  coverageRatio: number; // 0..1
+  coveragePct: number; // 0..100
+  gapRatio: number; // 0..1
+  pauses: HallCoverageGapInterval[];
+  hasPauses: boolean;
+  incompleteChannelCoverage: boolean;
+}
+
+export interface HallAudioCoverageReport {
+  expectedDurationSeconds: number;
+  coveredSeconds: number;
+  totalGapSeconds: number;
+  coverageRatio: number; // 0..1
+  coveragePct: number; // 0..100
+  gapRatio: number; // 0..1
+  gapThresholdMinutes: number;
+  incompleteThresholdRatio: number; // 0.30
+  incompleteShiftCoverage: boolean;
+  incompleteLabel?: string; // 'неполное покрытие смены'
+  pauses: HallCoverageGapInterval[];
+  hasAnyPauses: boolean;
+  perChannelMonitored: boolean;
+  roleSource?: 'channels' | 'diarization' | 'device' | 'mixed';
+  channels?: {
+    manager: HallChannelCoverageMetrics;
+    guest: HallChannelCoverageMetrics;
+  };
+  managerOnlyPauseDetected?: boolean;
+  utteranceCount: number;
+  hasTimedUtterances: boolean;
+}
 
 export interface HallRecorderKeyConfig {
   keyId: string;
@@ -306,6 +371,35 @@ export interface CallRecord {
   audio_archive_encrypted?: boolean;
   audio_archive_deleted_at?: string;
   hall_ingestion_channel?: 'manual_batch' | 's3_inbox' | 'recorder_api';
+  role_source?: 'channels' | 'diarization' | 'device' | 'mixed';
+  hall_pair_key?: string;
+  hall_pair_status?: 'waiting_pair' | 'paired' | 'single_track_timeout';
+  hall_pair_wait_until?: string;
+  hall_pair_tracks?: {
+    rx1?: HallPairTrackMeta;
+    rx2?: HallPairTrackMeta;
+  };
+  hall_pair_sha256s?: string[];
+  hall_pair_sync_offset_sec?: number;
+  hall_pair_sync_method?: 'control_marker' | 'start_minute' | 'single_track';
+  hall_missing_pair_track?: boolean;
+  hall_missing_pair_note?: string;
+  hall_record_class?: string;
+  hall_coverage?: HallAudioCoverageReport;
+  hall_coverage_pct?: number;
+  hall_coverage_incomplete?: boolean;
+  hall_coverage_incomplete_label?: string;
+  hall_coverage_pauses_count?: number;
+  transcript_incomplete?: boolean;
+  failed_segments?: Array<{
+    segmentIndex: number;
+    channel?: 'L' | 'R' | 'mono';
+    startSec?: number;
+    endSec?: number;
+    error?: string;
+  }>;
+  stt_billed_seconds?: number;
+  stt_channels_count?: number;
   type?: 'incoming' | 'outgoing';
   is_answered?: boolean;
   is_demo?: boolean;
@@ -320,7 +414,7 @@ export interface CallRecord {
   consent_id?: string;
   consent_status?: 'active' | 'not_applicable' | 'revoked';
   consent_purposes?: string[];
-  consent_method?: 'voice' | 'written' | 'digital';
+  consent_method?: 'voice' | 'written' | 'digital' | 'hall_signage';
   gigachat_model?: GigaChatModel;
   transcription_engine?: SttProvider | 'speechkit' | 'none' | string;
   anonymized?: boolean;
@@ -401,7 +495,7 @@ export interface ConsentRecord {
   client_phone_masked: string;     // "****123456"
   client_phone_hash: string;       // SHA-256 full phone number
   consent_date: string;            // ISO 8601
-  consent_method: 'voice' | 'written' | 'digital';
+  consent_method: 'voice' | 'written' | 'digital' | 'hall_signage';
   consent_source: 'auto' | 'manual';
   call_id_origin?: string;         // ID of the originating call
   consent_text_version: string;    // '1.0'
@@ -620,6 +714,15 @@ export interface DashboardStats {
   };
   hourlyStats?: HourlyStatItem[];
   sentimentTrends?: SentimentTrendItem[];
+  hallSttBilling?: {
+    callsCount: number;
+    stereoCallsCount: number;
+    monoCallsCount: number;
+    incompleteCallsCount: number;
+    totalSourceSeconds: number;
+    totalBilledSeconds: number;
+    totalBilledHours: number;
+  };
 }
 
 export interface AnalysisResult {

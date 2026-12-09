@@ -20,6 +20,7 @@ import {
   HALL_MAX_FILE_SIZE_BYTES,
   HallValidationResult,
   normalizeHallSource,
+  parsePcRecorderFilename,
   parseStartedAtFromFilename,
   validateHallAudioFile,
 } from './hallAudioIngestion.js';
@@ -61,7 +62,7 @@ export interface HallS3InboxAdapter {
 export interface HallInboxPollFileOutcome {
   key: string;
   filename: string;
-  status: 'ingested' | 'awaiting_confirmation' | 'duplicate' | 'failed';
+  status: 'ingested' | 'waiting_pair' | 'awaiting_confirmation' | 'duplicate' | 'failed';
   callId?: string;
   archiveKey?: string;
   failedKey?: string;
@@ -74,6 +75,8 @@ export interface HallInboxPollResult {
   inboxPrefix: string;
   scannedCount: number;
   processedCount: number;
+  waitingPairCount?: number;
+  releasedTimedOutPairsCount?: number;
   awaitingConfirmationCount: number;
   duplicateCount: number;
   failedCount: number;
@@ -114,8 +117,17 @@ export interface HallInboxPollerDeps {
     callId: string;
     startedAt?: string;
     requiresConfirmation: boolean;
+    waitingForPair?: boolean;
+    paired?: boolean;
+    rxChannel?: 'rx1' | 'rx2';
   }>;
-  setArchiveKey?: (callId: string, archiveS3Key: string, encrypted?: boolean) => Promise<void> | void;
+  setArchiveKey?: (
+    callId: string,
+    archiveS3Key: string,
+    encrypted?: boolean,
+    rxChannel?: 'rx1' | 'rx2'
+  ) => Promise<void> | void;
+  releaseExpiredPairs?: () => Promise<number> | number;
   triggerPipeline?: (callId: string) => void | Promise<void>;
   pipelineQueue?: HallSequentialPipelineQueue;
 }
@@ -349,6 +361,8 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
     inboxPrefix,
     scannedCount: 0,
     processedCount: 0,
+    waitingPairCount: 0,
+    releasedTimedOutPairsCount: 0,
     awaitingConfirmationCount: 0,
     duplicateCount: 0,
     failedCount: 0,
@@ -358,6 +372,10 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
   try {
     const adapter = deps.createS3Adapter ? deps.createS3Adapter() : createS3InboxAdapterFromArchiveClient();
     if (!adapter) {
+      if (deps.releaseExpiredPairs) {
+        const releasedCount = await deps.releaseExpiredPairs();
+        result.releasedTimedOutPairsCount = Number(releasedCount || 0);
+      }
       result.configured = false;
       pollerState.lastPollAt = polledAt;
       pollerState.lastPollResult = result;
@@ -474,6 +492,11 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
 
         // 5. Определение started_at в часовом поясе салона (из метаданных или имени файла)
         const salonTimeZone = resolveReportTimeZone(deps.getSalonTimeZone?.());
+        const filenameForStartedAt = originalFilenameMeta || filename;
+        const pcParsed = parsePcRecorderFilename(filenameForStartedAt, salonTimeZone);
+        const effectiveHallSource: HallAudioSource = pcParsed.matched ? 'pc_recorder' : hallSource;
+        const effectiveDeviceId = pcParsed.matched && pcParsed.deviceId ? pcParsed.deviceId : deviceId;
+
         let resolvedStartedAt: string | undefined;
         let resolvedStartedAtLocal: string | undefined;
         let resolvedStartedAtTimezone: string | undefined;
@@ -491,7 +514,6 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
           }
         }
         if (!startedAtParsed) {
-          const filenameForStartedAt = originalFilenameMeta || filename;
           const parsedFilename = parseStartedAtFromFilename(filenameForStartedAt, salonTimeZone);
           if (parsedFilename.parsed && parsedFilename.startedAt) {
             resolvedStartedAt = parsedFilename.startedAt;
@@ -506,15 +528,15 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
           downloaded.contentType ||
           (validation.format === 'wav' ? 'audio/wav' : 'audio/mpeg');
 
-        // 6. Сохранение в конвейер
+        // 6. Сохранение в конвейер (с автоматической парной группировкой для ПК-рекордера)
         const ingested = await deps.ingestValidatedFile({
           buffer: downloaded.buffer,
-          filename,
+          filename: filenameForStartedAt,
           mimeType,
           validation,
-          hallSource,
+          hallSource: effectiveHallSource,
           hallId,
-          deviceId,
+          deviceId: effectiveDeviceId,
           startedAt: resolvedStartedAt,
           startedAtLocal: resolvedStartedAtLocal,
           startedAtTimezone: resolvedStartedAtTimezone,
@@ -539,13 +561,13 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
         if (adapter.putEncryptedObject) {
           await adapter.putEncryptedObject(archiveKey, downloaded.buffer, {
             mimeType,
-            originalFilename: filename,
+            originalFilename: filenameForStartedAt,
             sha256: validation.sha256,
             metadata: {
               source: 'hall',
-              'hall-source': hallSource,
+              'hall-source': effectiveHallSource,
               'hall-id': hallId || '',
-              'device-id': deviceId || '',
+              'device-id': effectiveDeviceId || '',
               'call-id': ingested.callId,
               sha256: validation.sha256,
             },
@@ -558,10 +580,25 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
         currentKey = archiveKey;
 
         if (deps.setArchiveKey) {
-          await deps.setArchiveKey(ingested.callId, archiveKey, storedEncrypted);
+          await deps.setArchiveKey(ingested.callId, archiveKey, storedEncrypted, ingested.rxChannel);
         }
 
-        if (ingested.requiresConfirmation) {
+        if (ingested.waitingForPair) {
+          result.waitingPairCount = (result.waitingPairCount || 0) + 1;
+          deps.appendLog(
+            'info',
+            'hall',
+            `[S3 Inbox] Загружен трек ПК-рекордера "${filename}" (${effectiveDeviceId || 'pc-rx'}, ID=${ingested.callId}) -> архив ${archiveKey}. Ожидание парного трека.`,
+            `sha256=${validation.sha256}, startedAt=${ingested.startedAt}`
+          );
+          result.outcomes.push({
+            key: item.key,
+            filename,
+            status: 'waiting_pair',
+            callId: ingested.callId,
+            archiveKey,
+          });
+        } else if (ingested.requiresConfirmation) {
           result.awaitingConfirmationCount += 1;
           deps.appendLog(
             'warning',
@@ -581,7 +618,9 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
           deps.appendLog(
             'success',
             'hall',
-            `[S3 Inbox] Загружена зальная запись "${filename}" (${hallSource}, ${validation.segmentCount} сегм., ID=${ingested.callId}) -> архив ${archiveKey}.`,
+            ingested.paired
+              ? `[S3 Inbox] Собрана пара ПК-рекордера по файлу "${filename}" (${effectiveDeviceId || 'pc-rx'}, ID=${ingested.callId}) -> архив ${archiveKey}. Поставлена в очередь ASR.`
+              : `[S3 Inbox] Загружена зальная запись "${filename}" (${effectiveHallSource}, ${validation.segmentCount} сегм., ID=${ingested.callId}) -> архив ${archiveKey}.`,
             `sha256=${validation.sha256}, startedAt=${ingested.startedAt}`
           );
           if (deps.pipelineQueue) {
@@ -629,6 +668,11 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
           error: errMsg,
         });
       }
+    }
+
+    if (deps.releaseExpiredPairs) {
+      const releasedCount = await deps.releaseExpiredPairs();
+      result.releasedTimedOutPairsCount = Number(releasedCount || 0);
     }
 
     pollerState.lastPollAt = polledAt;

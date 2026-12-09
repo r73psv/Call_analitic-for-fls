@@ -1208,20 +1208,28 @@ export function CallDetails({
 
   const parsedTranscriptLines = useMemo(() => {
     if (!call.transcript) return [];
-    const refined = refineTranscriptRoles(call.transcript);
+    const preserveVerbatim =
+      call.role_source === 'channels' || call.role_source === 'device' || call.source === 'hall';
+    const refined = preserveVerbatim ? call.transcript : refineTranscriptRoles(call.transcript);
     const lines = refined.split('\n').filter(line => line.trim().length > 0);
 
     const clean: string[] = [];
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
+      if (/сегмент\s+\d+\s+не\s+расшифрован/i.test(line)) {
+        clean.push(line);
+        continue;
+      }
       const textOnly = line
-        .replace(/^(Менеджер:|Клиент:|Администратор:|Оператор:|Автоинформатор:|Неизвестный:)\s*/i, '')
+        .replace(/^\[\d{1,3}:\d{2}(?::\d{2})?\]\s*/, '')
+        .replace(/^(Менеджер:|Клиент:|Гость:|Администратор:|Оператор:|Автоинформатор:|Неизвестный:)\s*/i, '')
         .trim()
         .toLowerCase();
 
-      if (clean.length > 0) {
+      if (clean.length > 0 && !preserveVerbatim) {
         const prevText = clean[clean.length - 1]
-          .replace(/^(Менеджер:|Клиент:|Администратор:|Оператор:|Автоинформатор:|Неизвестный:)\s*/i, '')
+          .replace(/^\[\d{1,3}:\d{2}(?::\d{2})?\]\s*/, '')
+          .replace(/^(Менеджер:|Клиент:|Гость:|Администратор:|Оператор:|Автоинформатор:|Неизвестный:)\s*/i, '')
           .trim()
           .toLowerCase();
 
@@ -1233,7 +1241,7 @@ export function CallDetails({
       clean.push(line);
     }
     return clean;
-  }, [call.transcript]);
+  }, [call.transcript, call.role_source, call.source]);
 
   const STATUS_DETAILS: Record<string, { title: string; badge: string; desc: string; colorClass: string }> = {
     missed: {
@@ -1434,7 +1442,7 @@ export function CallDetails({
               <span className="font-mono font-medium text-slate-400 uppercase tracking-wide">{call.call_id}</span>
               <span className="text-slate-300">·</span>
               <span className="font-semibold text-teal-800">
-                Зал · {call.hall_source === 'petlichka' ? 'Петличка' : 'Диктофон'}
+                Зал · {call.hall_source === 'petlichka' ? 'Петличка' : call.hall_source === 'pc_recorder' ? 'ПК-рекордер' : 'Диктофон'}
               </span>
               <span className="text-slate-300">·</span>
               <span className="font-semibold text-amber-800">Требует подтверждения</span>
@@ -1789,7 +1797,13 @@ export function CallDetails({
 
           <h1 className="text-lg font-bold text-slate-800">
             {call.source === 'hall'
-              ? `${call.original_filename || call.client_name || 'Зальная запись'} · ${call.hall_source === 'petlichka' ? 'Петличка' : 'Диктофон'}`
+              ? `${call.original_filename || call.client_name || 'Зальная запись'} · ${
+                  call.hall_source === 'petlichka'
+                    ? 'Петличка'
+                    : call.hall_source === 'pc_recorder'
+                    ? 'ПК-рекордер'
+                    : 'Диктофон'
+                }`
               : `${call.client_phone_masked || call.client_name || 'Клиент'} ↔ ${resolveCallAdministratorName(call).name}`}
           </h1>
           <div className="mt-1 text-[11px] text-slate-500 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 tabular-nums">
@@ -1810,7 +1824,9 @@ export function CallDetails({
             {call.source === 'hall' && (
               <>
                 <span className="text-slate-300">·</span>
-                <span className="font-semibold text-teal-800">Источник: Зал ({call.hall_source === 'petlichka' ? 'петличка' : 'диктофон'})</span>
+                <span className="font-semibold text-teal-800">
+                  Источник: Зал ({call.hall_source === 'petlichka' ? 'петличка' : call.hall_source === 'pc_recorder' ? 'ПК-рекордер' : 'диктофон'})
+                </span>
                 {call.hall_id && (
                   <>
                     <span className="text-slate-300">·</span>
@@ -1829,6 +1845,117 @@ export function CallDetails({
                     <span>Сегментов: {call.segment_count}</span>
                   </>
                 )}
+                {call.role_source && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span>
+                      Роли:{' '}
+                      {call.role_source === 'channels'
+                        ? 'Каналы L/R (Менеджер/Гость)'
+                        : call.role_source === 'device'
+                        ? 'Устройство (rx1=Менеджер / rx2=Гость)'
+                        : call.role_source === 'mixed'
+                        ? 'Сведение в моно (диктофон)'
+                        : 'Диаризация'}
+                    </span>
+                  </>
+                )}
+                {call.hall_pair_sync_method === 'control_marker' && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span
+                      className="font-mono text-emerald-700"
+                      title="Ось времени rx2 выровнена по фразе «контрольная отметка»"
+                    >
+                      Синхр.: контрольная отметка ({(call.hall_pair_sync_offset_sec || 0) >= 0 ? '+' : ''}
+                      {call.hall_pair_sync_offset_sec || 0}с)
+                    </span>
+                  </>
+                )}
+                {call.hall_missing_pair_track && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span
+                      id={`missing-pair-indicator-${call.call_id}`}
+                      className="font-semibold text-amber-800"
+                      title="Парный трек ПК-рекордера не поступил за отведённое время — оценка не выставляется"
+                    >
+                      {call.hall_missing_pair_note || 'второй трек не получен'}
+                      {call.hall_record_class ? ` (${call.hall_record_class})` : ''}
+                    </span>
+                  </>
+                )}
+                {call.hall_pair_status === 'waiting_pair' && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span className="font-semibold text-sky-700">
+                      {call.transcription_status || 'Ожидает парный трек'}
+                    </span>
+                  </>
+                )}
+                {typeof call.stt_billed_seconds === 'number' && call.stt_billed_seconds > 0 && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span className="font-mono" title="Суммарная тарифицированная длительность по каналам STT">
+                      STT: {(call.stt_billed_seconds / 3600).toFixed(2)} ч
+                      {call.stt_channels_count === 2 ? ' (2 кан.)' : ''}
+                    </span>
+                  </>
+                )}
+                {call.transcript_incomplete && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span
+                      id={`incomplete-transcript-indicator-${call.call_id}`}
+                      className="font-semibold text-amber-800"
+                      title="Часть сегментов не удалось расшифровать после повторных попыток"
+                    >
+                      Неполная стенограмма
+                    </span>
+                  </>
+                )}
+                {call.hall_coverage && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span
+                      className="font-mono"
+                      title={`Доля записи с распознанной речью (порог паузы покрытия > ${call.hall_coverage.gapThresholdMinutes} мин). Только метаданные — не влияет на оценку и класс.`}
+                    >
+                      Покрытие: {call.hall_coverage.coveragePct}% (
+                      {(call.hall_coverage.coveredSeconds / 3600).toFixed(1)} ч из{' '}
+                      {(call.hall_coverage.expectedDurationSeconds / 3600).toFixed(1)} ч)
+                    </span>
+                  </>
+                )}
+                {(call.hall_coverage_incomplete || call.hall_coverage?.incompleteShiftCoverage) && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span
+                      id={`incomplete-coverage-indicator-${call.call_id}`}
+                      className="font-semibold text-amber-800"
+                      title="Суммарные паузы покрытия превышают 30% длительности записи (вероятна подзарядка передатчика). Только метаданные — оценка и класс не снижаются."
+                    >
+                      {call.hall_coverage_incomplete_label ||
+                        call.hall_coverage?.incompleteLabel ||
+                        'неполное покрытие смены'}
+                    </span>
+                  </>
+                )}
+                {!call.hall_coverage_incomplete &&
+                  !call.hall_coverage?.incompleteShiftCoverage &&
+                  call.hall_coverage?.managerOnlyPauseDetected && (
+                    <>
+                      <span className="text-slate-300">·</span>
+                      <span
+                        id={`manager-channel-pause-indicator-${call.call_id}`}
+                        className="font-medium text-amber-700"
+                        title="Пауза покрытия зафиксирована только на канале Менеджера (канал Гостя продолжал запись) — запись в целом не помечена как неполная."
+                      >
+                        пауза покрытия (канал Менеджера:{' '}
+                        {call.hall_coverage.channels?.manager.pauses.length || 0})
+                      </span>
+                    </>
+                  )}
                 {call.audio_sha256 && (
                   <>
                     <span className="text-slate-300">·</span>
@@ -1838,6 +1965,62 @@ export function CallDetails({
               </>
             )}
           </div>
+          {call.source === 'hall' && call.hall_coverage?.hasAnyPauses && (
+            <div
+              id={`hall-coverage-pauses-${call.call_id}`}
+              className="mt-2.5 border-l-2 border-amber-400 bg-amber-50/60 px-3 py-2 text-[11px] text-slate-700 space-y-1"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-800">
+                  Паузы покрытия аудио (интервалы &gt;{call.hall_coverage.gapThresholdMinutes} мин без речи · вероятна подзарядка передатчика)
+                </span>
+                <span className="text-[10px] text-slate-500">
+                  Метаданные · не снижает оценку и не меняет класс
+                </span>
+              </div>
+              {call.hall_coverage.perChannelMonitored && call.hall_coverage.channels ? (
+                <div className="space-y-0.5 tabular-nums">
+                  {call.hall_coverage.channels.manager.pauses.length > 0 && (
+                    <div>
+                      <span className="font-medium text-slate-800">Канал Менеджера</span>{' '}
+                      <span className="text-slate-500">
+                        (покрытие {call.hall_coverage.channels.manager.coveragePct}%):
+                      </span>{' '}
+                      {call.hall_coverage.channels.manager.pauses
+                        .map(
+                          (p) =>
+                            `${p.startTimecode}–${p.endTimecode} (${Math.round(p.durationSec / 60)} мин)`
+                        )
+                        .join(', ')}
+                    </div>
+                  )}
+                  {call.hall_coverage.channels.guest.pauses.length > 0 && (
+                    <div>
+                      <span className="font-medium text-slate-800">Канал Гостя</span>{' '}
+                      <span className="text-slate-500">
+                        (покрытие {call.hall_coverage.channels.guest.coveragePct}%):
+                      </span>{' '}
+                      {call.hall_coverage.channels.guest.pauses
+                        .map(
+                          (p) =>
+                            `${p.startTimecode}–${p.endTimecode} (${Math.round(p.durationSec / 60)} мин)`
+                        )
+                        .join(', ')}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="tabular-nums">
+                  {call.hall_coverage.pauses
+                    .map(
+                      (p) =>
+                        `${p.startTimecode}–${p.endTimecode} (${Math.round(p.durationSec / 60)} мин)`
+                    )
+                    .join(', ')}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Toolbar */}
@@ -3703,14 +3886,43 @@ export function CallDetails({
 
           {/* Transcript / Privacy Restriction */}
           <div className="border border-slate-100 rounded-xl flex flex-col h-[400px]">
-            <div className="p-3.5 border-b border-slate-100 bg-slate-50/50 flex items-center justify-between">
-              <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
-                <MessageSquare className="w-4 h-4 text-slate-400" /> Стенограмма разговора
-              </h3>
-              <span className="text-[11px] font-mono font-semibold text-slate-500">
+            <div className="p-3.5 border-b border-slate-100 bg-slate-50/50 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
+                  <MessageSquare className="w-4 h-4 text-slate-400" /> Стенограмма разговора
+                </h3>
+                {call.transcript_incomplete && (
+                  <span
+                    className="text-[11px] font-semibold text-amber-800 inline-flex items-center gap-1"
+                    title="Не все сегменты аудиозаписи были расшифрованы"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    Неполная стенограмма
+                  </span>
+                )}
+              </div>
+              <span className="text-[11px] font-mono font-semibold text-slate-500 shrink-0">
                 {getSttEngineDisplayName(call.transcription_engine)}
               </span>
             </div>
+
+            {call.transcript_incomplete && userRole !== 'viewer' && (
+              <div
+                id={`transcript-incomplete-banner-${call.call_id}`}
+                className="px-3.5 py-2 bg-amber-50 border-b border-amber-200 text-[11px] text-amber-900 flex items-center gap-2"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span>
+                  Неполная стенограмма: не удалось расшифровать{' '}
+                  {call.failed_segments && call.failed_segments.length > 0
+                    ? `сегменты ${call.failed_segments
+                        .map((s) => (s.channel && s.channel !== 'mono' ? `${s.segmentIndex} (${s.channel})` : `${s.segmentIndex}`))
+                        .join(', ')}`
+                    : 'часть сегментов'}
+                  . Остальные фрагменты записи сохранены.
+                </span>
+              </div>
+            )}
 
             {userRole === 'viewer' ? (
               <div className="flex-1 p-6 flex flex-col items-center justify-center text-center bg-slate-50/30">
@@ -3732,16 +3944,41 @@ export function CallDetails({
                   </div>
                 ) : (
                   parsedTranscriptLines.map((line, idx) => {
-                    const isIvr = /^Автоинформатор:/i.test(line);
-                    const isManager = line.startsWith('Менеджер:') || line.startsWith('Администратор:') || line.startsWith('Оператор:');
-                    const cleanLine = line.replace(/^(Менеджер:|Клиент:|Администратор:|Оператор:|Автоинформатор:|Неизвестный:)\s*/i, '');
-                    const speakerLabel = line.match(/^(Менеджер:|Клиент:|Администратор:|Оператор:|Автоинформатор:|Неизвестный:)/i)?.[0] || 'Неизвестный:';
+                    const tcMatch = line.match(/^(\[\d{1,3}:\d{2}(?::\d{2})?\])\s*(.*)$/);
+                    const timecode = tcMatch ? tcMatch[1] : null;
+                    const body = tcMatch ? tcMatch[2] : line;
+
+                    if (/сегмент\s+\d+\s+не\s+расшифрован/i.test(body)) {
+                      return (
+                        <div key={idx} className="flex flex-col items-center my-1.5">
+                          <div className="px-3 py-1.5 rounded-lg text-[11px] font-medium bg-amber-50 border border-amber-200 text-amber-900 flex items-center gap-1.5 max-w-[95%]">
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                            {timecode && <span className="font-mono text-[10px] text-amber-700">{timecode}</span>}
+                            <span>{body}</span>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    const isIvr = /^Автоинформатор:/i.test(body);
+                    const isManager =
+                      /^Менеджер:/i.test(body) ||
+                      /^Администратор:/i.test(body) ||
+                      /^Оператор:/i.test(body);
+                    const cleanLine = body.replace(
+                      /^(Менеджер:|Клиент:|Гость:|Администратор:|Оператор:|Автоинформатор:|Неизвестный:)\s*/i,
+                      ''
+                    );
+                    const speakerLabel =
+                      body.match(
+                        /^(Менеджер:|Клиент:|Гость:|Администратор:|Оператор:|Автоинформатор:|Неизвестный:)/i
+                      )?.[0] || 'Неизвестный:';
 
                     if (isIvr) {
                       return (
                         <div key={idx} className="flex flex-col items-center my-1">
                           <span className="text-[10px] font-medium text-slate-400 mb-0.5">
-                            Автоинформатор (АТС)
+                            {timecode ? `${timecode} · ` : ''}Автоинформатор (АТС)
                           </span>
                           <div className="px-3 py-1.5 rounded-lg text-[11px] leading-relaxed bg-slate-100/80 border border-slate-200/80 text-slate-500 italic text-center max-w-[92%]">
                             {cleanLine}
@@ -3755,8 +3992,9 @@ export function CallDetails({
                         key={idx} 
                         className={`flex flex-col max-w-[85%] ${isManager ? 'ml-auto items-end' : 'mr-auto items-start'}`}
                       >
-                        <span className="text-[10px] font-medium text-slate-400 mb-0.5 capitalize">
-                          {speakerLabel.replace(':', '')}
+                        <span className="text-[10px] font-medium text-slate-400 mb-0.5 flex items-center gap-1.5">
+                          {timecode && <span className="font-mono text-[10px] text-slate-400">{timecode}</span>}
+                          <span className="capitalize">{speakerLabel.replace(':', '')}</span>
                         </span>
                         <div className={`p-2.5 rounded-xl text-xs leading-relaxed ${
                           isManager 

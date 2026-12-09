@@ -118,6 +118,8 @@ export interface GigaAmTranscribeOptions {
   onAttemptCount?: (attempts: number) => void;
   /** Логировать сводную строку [GigaASR] Звонок <id>: ... внутри сервиса (по умолчанию true для успеха, false при передаче в server.ts). */
   emitIncidentSummary?: boolean;
+  skipRoleRefinement?: boolean;
+  onTimedUtterances?: (utterances: TimedUtterance[]) => void;
   fetchImpl?: typeof fetch;
   sleepFn?: (ms: number) => Promise<void>;
 }
@@ -2612,9 +2614,11 @@ export async function transcribeWithGigaAm(
     }
 
     // Моно-режим (или dual-mono / заранее подготовленный WAV): стандартный пайплайн, роли разметит модель по смыслу
-    const segs = await transcribeMonoAudioSegmentsWithGigaAm(audioBuffer, mimeType, cfg, label, false, ctx);
+    const segs = await transcribeMonoAudioSegmentsWithGigaAm(audioBuffer, mimeType, cfg, label, Boolean(options?.onTimedUtterances), ctx);
+    options?.onTimedUtterances?.(segs);
     const joined = segs.map((s) => s.text).filter(Boolean).join('\n').trim();
-    return joined ? fixDuplicatedTranscript(refineTranscriptRoles(joined)) : '';
+    if (!joined) return '';
+    return options?.skipRoleRefinement ? joined : fixDuplicatedTranscript(refineTranscriptRoles(joined));
   } finally {
     options?.onAttemptCount?.(Math.max(1, ctx.attempts));
   }

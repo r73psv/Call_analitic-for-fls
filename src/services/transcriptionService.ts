@@ -6,7 +6,7 @@
 import { AsrFailReason, GigaamModelVariant, SttProvider } from '../types.js';
 import { readStoreSync } from '../store/store.js';
 import { isYandexAuthConfigured } from './yandex-auth.js';
-import { transcribeWithRetry, refineTranscriptRoles, fixDuplicatedTranscript } from './speechkit.js';
+import { transcribeWithRetry, refineTranscriptRoles, fixDuplicatedTranscript, TimedUtterance } from './speechkit.js';
 import { isTbankVoiceKitConfigured, transcribeWithTbankVoiceKitRetry } from './tbank-voicekit.js';
 import {
   isGigaAmConfigured,
@@ -24,6 +24,7 @@ export interface TranscriptionResult {
   error?: string;
   attempts?: number;
   preparedWav?: Buffer;
+  timedUtterances?: TimedUtterance[];
   rateLimited?: boolean;
   httpStatus?: number;
   asrFailReason?: AsrFailReason | string;
@@ -39,6 +40,8 @@ export interface TranscribeAudioOptions {
   callId?: string;
   isPreparedWav?: boolean;
   emitIncidentSummary?: boolean;
+  skipRoleRefinement?: boolean;
+  onTimedUtterances?: (utterances: TimedUtterance[]) => void;
 }
 
 export function normalizeSttProvider(raw?: string | null): SttProvider {
@@ -100,6 +103,11 @@ export async function transcribeAudio(
 
   const provider = resolveActiveSttProvider(providerOverride);
   const providerLabel = getSttProviderLabel(provider);
+  let capturedUtterances: TimedUtterance[] | undefined;
+  const captureUtterances = (utts: TimedUtterance[]) => {
+    capturedUtterances = utts;
+    options?.onTimedUtterances?.(utts);
+  };
 
   if (provider === 'tbank_voicekit') {
     if (!isTbankVoiceKitConfigured()) {
@@ -111,11 +119,17 @@ export async function transcribeAudio(
 
     try {
       log('info', `[STT] Запуск распознавания аудиозаписи через ${providerLabel}...`);
-      const rawText = await transcribeWithTbankVoiceKitRetry(audioBuffer);
+      const rawText = await transcribeWithTbankVoiceKitRetry(audioBuffer, {
+        skipRoleRefinement: options?.skipRoleRefinement,
+        isPreparedWav: options?.isPreparedWav,
+        onTimedUtterances: captureUtterances,
+      });
       if (rawText && rawText.trim().length > 0) {
-        const cleaned = fixDuplicatedTranscript(refineTranscriptRoles(rawText.trim()));
+        const cleaned = options?.skipRoleRefinement
+          ? rawText.trim()
+          : fixDuplicatedTranscript(refineTranscriptRoles(rawText.trim()));
         log('success', `[STT] Речь успешно расшифрована ${providerLabel} (${cleaned.length} симв.)`);
-        return { text: cleaned, engine: 'tbank_voicekit', attemptedProvider: provider };
+        return { text: cleaned, engine: 'tbank_voicekit', attemptedProvider: provider, timedUtterances: capturedUtterances };
       }
       const emptyMsg = 'Аудиозапись не содержит разборчивой речи (тишина или звуковой сигнал).';
       log('info', `[STT] ${providerLabel}: ${emptyMsg}`);
@@ -144,6 +158,8 @@ export async function transcribeAudio(
         callId: options?.callId,
         isPreparedWav: options?.isPreparedWav,
         emitIncidentSummary: options?.emitIncidentSummary ?? false,
+        skipRoleRefinement: options?.skipRoleRefinement,
+        onTimedUtterances: captureUtterances,
         onPreparedWav: (wavBuf) => {
           preparedWav = wavBuf;
         },
@@ -152,7 +168,9 @@ export async function transcribeAudio(
         },
       });
       if (rawText && rawText.trim().length > 0) {
-        const cleaned = fixDuplicatedTranscript(refineTranscriptRoles(rawText.trim()));
+        const cleaned = options?.skipRoleRefinement
+          ? rawText.trim()
+          : fixDuplicatedTranscript(refineTranscriptRoles(rawText.trim()));
         log('success', `[STT] Речь успешно расшифрована ${providerLabel} (${cleaned.length} симв.)`);
         return {
           text: cleaned,
@@ -160,6 +178,7 @@ export async function transcribeAudio(
           attemptedProvider: provider,
           attempts: Math.max(1, attempts),
           preparedWav,
+          timedUtterances: capturedUtterances,
         };
       }
       const emptyMsg = 'Аудиозапись не содержит разборчивой речи (тишина или звуковой сигнал).';
@@ -216,14 +235,21 @@ export async function transcribeAudio(
 
   try {
     log('info', '[STT] Запуск распознавания аудиозаписи через российскую модель Yandex SpeechKit...');
-    const skRaw = await transcribeWithRetry(audioBuffer);
+    const skRaw = await transcribeWithRetry(audioBuffer, {
+      skipRoleRefinement: options?.skipRoleRefinement,
+      isPreparedWav: options?.isPreparedWav,
+      onTimedUtterances: captureUtterances,
+    });
     if (skRaw && skRaw.trim().length > 0) {
-      const cleaned = fixDuplicatedTranscript(refineTranscriptRoles(skRaw.trim()));
+      const cleaned = options?.skipRoleRefinement
+        ? skRaw.trim()
+        : fixDuplicatedTranscript(refineTranscriptRoles(skRaw.trim()));
       log('success', `[STT] Речь успешно расшифрована Yandex SpeechKit (${cleaned.length} симв.)`);
       return {
         text: cleaned,
         engine: 'yandex_speechkit',
         attemptedProvider: provider,
+        timedUtterances: capturedUtterances,
       };
     } else {
       const emptyMsg = 'Аудиозапись не содержит разборчивой речи (тишина или звуковой сигнал).';

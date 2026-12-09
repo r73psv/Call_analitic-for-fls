@@ -14,10 +14,12 @@ import { dirname } from 'path';
 import dotenv from 'dotenv';
 import axios from 'axios';
 import cron from 'node-cron';
-import { CallRecord, LogEntry, SystemConfig, ModelType, DashboardStats, KeyFacts, VkConfig, YclientsConfig, GigaChatModel, SttProvider, SystemNotification, NotificationType, UserRole, ContextClarification } from './src/types.js';
+import { CallRecord, LogEntry, SystemConfig, ModelType, DashboardStats, KeyFacts, VkConfig, YclientsConfig, GigaChatModel, SttProvider, SystemNotification, NotificationType, UserRole, ContextClarification, AudioSourceType, HallAudioSource, HallAudioCoverageReport } from './src/types.js';
 import { transcribeWithRetry, fixDuplicatedTranscript, refineTranscriptRoles } from './src/services/speechkit.js';
+import { computeHallAudioCoverage } from './src/services/transcriptUtils.js';
 import { transcribeAudio, resolveActiveSttProvider, getSttProviderLabel, normalizeSttProvider } from './src/services/transcriptionService.js';
 import { isTbankVoiceKitConfigured } from './src/services/tbank-voicekit.js';
+import { transcribeHallAudioWithPipeline, transcribeHallPcPairWithPipeline } from './src/services/hallAudioPipeline.js';
 import {
   getGigaAmConfig,
   isGigaAmConfigured,
@@ -75,9 +77,15 @@ import { consentsRouter } from './src/routes/consents.js';
 import { settingsRouter } from './src/routes/settings.js';
 import { authRouter, adminUsersRouter, getCurrentUserRole, getCurrentUser, logAccess, requireRole } from './src/routes/auth.js';
 import { adminRouter } from './src/routes/admin.js';
-import { createHallRouter, buildAndStoreHallCallRecord } from './src/routes/hall.js';
+import {
+  createHallRouter,
+  buildAndStoreHallCallRecord,
+  ingestHallFileWithPairing,
+  setHallTrackArchiveKey,
+  releaseExpiredWaitingHallPairs,
+} from './src/routes/hall.js';
 import { runHallInboxPollCycle } from './src/services/hallInboxPoller.js';
-import { HALL_INBOX_POLL_INTERVAL_MS, getHallInboxPrefix } from './src/services/hallAudioIngestion.js';
+import { HALL_INBOX_POLL_INTERVAL_MS, HALL_MISSING_PAIR_NOTE, getHallInboxPrefix, getHallRuntimeLimits } from './src/services/hallAudioIngestion.js';
 import { createHallSequentialPipelineQueue } from './src/services/hallPipelineQueue.js';
 import {
   aggregateDailyCallsReport,
@@ -106,7 +114,7 @@ import {
 } from './src/services/batchQueue.js';
 import { generateCallAuditPdf, generatePeriodStatsPdf, generateCallsTablePdf, PeriodStatsReportData } from './src/services/pdfReport.js';
 import { generateCallCsv, generateCallsTableCsv, generatePeriodStatsCsv } from './src/services/csvExport.js';
-import { deduplicateCalls } from './src/services/callUtils.js';
+import { deduplicateCalls, computeHallSttBillingStats } from './src/services/callUtils.js';
 import {
   getWcgpAccounts,
   getWcgpGroups,
@@ -1086,7 +1094,23 @@ async function analyzeCallTextOrAudio(
   callDurationSeconds?: number,
   sttProviderOverride?: SttProvider,
   callTimestamp?: string,
-  options?: { isManual?: boolean; callId?: string; isPreparedWav?: boolean; deferredAttempt?: number }
+  options?: {
+    isManual?: boolean;
+    callId?: string;
+    isPreparedWav?: boolean;
+    deferredAttempt?: number;
+    source?: AudioSourceType;
+    hallSource?: HallAudioSource;
+    roleSource?: 'channels' | 'diarization' | 'device' | 'mixed';
+    hallPairBuffers?: {
+      rx1?: Buffer;
+      rx2?: Buffer;
+      rx1DurationHint?: number;
+      rx2DurationHint?: number;
+    };
+    missingPairTrack?: boolean;
+    onHallProgress?: (completedSegments: number, totalSegments: number) => void;
+  }
 ): Promise<Partial<CallRecord>> {
   let cleanTranscript = (transcriptInput || '').trim();
   let usedTranscriptionEngine: string | undefined;
@@ -1100,6 +1124,21 @@ async function analyzeCallTextOrAudio(
   let sttEndpointPath: string | undefined;
   let sttCatalogVerdict: string | undefined;
   let sttCatalogSummary: string | undefined;
+  let hallPipelineMeta:
+    | {
+        role_source?: 'channels' | 'diarization' | 'device' | 'mixed';
+        segment_count?: number;
+        transcript_incomplete?: boolean;
+        failed_segments?: CallRecord['failed_segments'];
+        stt_billed_seconds?: number;
+        stt_channels_count?: number;
+        hall_pair_sync_offset_sec?: number;
+        hall_pair_sync_method?: 'control_marker' | 'start_minute' | 'single_track';
+        hall_missing_pair_track?: boolean;
+        hall_missing_pair_note?: string;
+        hall_coverage?: HallAudioCoverageReport;
+      }
+    | undefined;
 
   // 0. Strict check: calls under 10 seconds MUST NOT hallucinate dialogue or receive scores
   if (callDurationSeconds !== undefined && callDurationSeconds < 10) {
@@ -1167,83 +1206,184 @@ async function analyzeCallTextOrAudio(
 
   let sttErrorReason = '';
   let attemptedSttProvider: SttProvider = resolveActiveSttProvider(sttProviderOverride);
-  const hasAudio = !!(audioBase64 && audioBase64.data);
+  const hasHallPairAudio = Boolean(
+    options?.source === 'hall' && (options?.hallPairBuffers?.rx1 || options?.hallPairBuffers?.rx2)
+  );
+  const hasAudio = !!(audioBase64 && audioBase64.data) || hasHallPairAudio;
 
   // 1. If audio is available and transcript is missing, transcribe via configured Russian STT model
   if (!cleanTranscript && hasAudio) {
     const activeProvider = attemptedSttProvider;
     const activeProviderLabel = getSttProviderLabel(activeProvider);
-    try {
-      const audioBuffer = Buffer.from(audioBase64!.data, 'base64');
-      const mime = audioBase64!.mimeType || 'audio/mp3';
-      const sttResult = await transcribeAudio(
-        audioBuffer,
-        mime,
-        (type, msg) => appendLog(type, 'speechkit', msg),
-        activeProvider,
-        undefined,
-        {
-          callId: options?.callId,
-          isPreparedWav: options?.isPreparedWav,
-          emitIncidentSummary: false,
+    if (options?.source === 'hall') {
+      try {
+        const pipelineRes = hasHallPairAudio
+          ? await transcribeHallPcPairWithPipeline({
+              rx1Buffer: options?.hallPairBuffers?.rx1,
+              rx2Buffer: options?.hallPairBuffers?.rx2,
+              rx1DurationHint: options?.hallPairBuffers?.rx1DurationHint,
+              rx2DurationHint: options?.hallPairBuffers?.rx2DurationHint,
+              callId: options?.callId,
+              sttProviderOverride: activeProvider,
+              onProgress: options?.onHallProgress,
+              deps: {
+                appendLog: (type, module, msg, details) => appendLog(type, module as any, msg, details),
+              },
+            })
+          : await transcribeHallAudioWithPipeline({
+              audioBuffer: Buffer.from(audioBase64!.data, 'base64'),
+              callId: options?.callId,
+              hallSource: options?.hallSource,
+              sttProviderOverride: activeProvider,
+              durationSecondsHint: callDurationSeconds,
+              deps: {
+                appendLog: (type, module, msg, details) => appendLog(type, module as any, msg, details),
+              },
+            });
+        attemptedSttProvider = pipelineRes.attemptedProvider;
+        sttHttpStatus = pipelineRes.lastErrorStatus;
+        sttFailReason = pipelineRes.lastAsrFailReason;
+        sttFailedModel = pipelineRes.lastFailedModel;
+        sttRequestId = pipelineRes.lastRequestId;
+        sttEndpointPath = pipelineRes.lastEndpointPath;
+        sttCatalogVerdict = pipelineRes.lastCatalogVerdict;
+        sttCatalogSummary = pipelineRes.lastCatalogSummary;
+
+        if (pipelineRes.succeededSegmentsCount > 0 && pipelineRes.transcript.trim()) {
+          const recoveredFromOutage = markAsrServiceRecovered('transcription_success');
+          if (recoveredFromOutage) {
+            setTimeout(() => {
+              void processPendingAsrQueue({ forceImmediateServiceUnavailable: true });
+            }, 500);
+          }
+          cleanTranscript = pipelineRes.transcript.trim();
+          usedTranscriptionEngine = pipelineRes.engine;
+          const isMissingPair = Boolean(options?.missingPairTrack || pipelineRes.missingPairTrack);
+          hallPipelineMeta = {
+            role_source: pipelineRes.roleSource,
+            segment_count: pipelineRes.segmentCount,
+            transcript_incomplete: pipelineRes.transcriptIncomplete,
+            failed_segments:
+              pipelineRes.failedSegments.length > 0 ? pipelineRes.failedSegments : undefined,
+            stt_billed_seconds: pipelineRes.sttBilledSeconds,
+            stt_channels_count: pipelineRes.sttChannelsCount,
+            ...(pipelineRes.syncMethod
+              ? {
+                  hall_pair_sync_offset_sec: pipelineRes.syncOffsetSec ?? 0,
+                  hall_pair_sync_method: pipelineRes.syncMethod,
+                }
+              : {}),
+            ...(isMissingPair
+              ? {
+                  hall_missing_pair_track: true,
+                  hall_missing_pair_note: HALL_MISSING_PAIR_NOTE,
+                }
+              : {}),
+            ...(pipelineRes.coverage ? { hall_coverage: pipelineRes.coverage } : {}),
+          };
+          appendLog(
+            pipelineRes.transcriptIncomplete ? 'warning' : 'success',
+            'hall',
+            `[Hall Pipeline] Стенограмма зала сформирована (${getSttProviderLabel(attemptedSttProvider)}, role_source=${pipelineRes.roleSource}, сегментов=${pipelineRes.segmentCount}, сбоев=${pipelineRes.failedSegments.length}, STT=${pipelineRes.sttBilledHours.toFixed(2)}ч).`
+          );
+        } else {
+          hallPipelineMeta = undefined;
+          sttErrorReason =
+            pipelineRes.lastError ||
+            'Не удалось расшифровать ни один сегмент зальной записи (или в записи отсутствует речь).';
+          usedTranscriptionEngine = 'none';
+          appendLog('warning', 'hall', `[Hall Pipeline] ${sttErrorReason}`);
         }
-      );
-      if (sttResult.attemptedProvider) {
-        attemptedSttProvider = sttResult.attemptedProvider;
+      } catch (hallErr: any) {
+        hallPipelineMeta = undefined;
+        sttErrorReason = hallErr?.message || String(hallErr);
+        usedTranscriptionEngine = 'none';
+        appendLog('error', 'hall', `[Hall Pipeline] Ошибка конвейера зальной записи: ${sttErrorReason}`);
       }
-      sttAttempts = sttResult.attempts ?? 1;
-      preparedWavBuffer = sttResult.preparedWav;
-      sttHttpStatus = sttResult.httpStatus;
-      sttFailReason = sttResult.asrFailReason;
-      sttFailedModel = sttResult.failedModel;
-      sttFallbackModelsTried = sttResult.fallbackModelsTried;
-      sttRequestId = sttResult.requestId;
-      sttEndpointPath = sttResult.endpointPath;
-      sttCatalogVerdict = sttResult.catalogVerdict;
-      sttCatalogSummary = sttResult.catalogSummary;
-      if (sttResult.text && sttResult.text.trim()) {
-        const recoveredFromOutage = markAsrServiceRecovered('transcription_success');
-        if (recoveredFromOutage) {
-          setTimeout(() => {
-            void processPendingAsrQueue({ forceImmediateServiceUnavailable: true });
-          }, 500);
+    } else {
+      try {
+        const audioBuffer = Buffer.from(audioBase64!.data, 'base64');
+        const mime = audioBase64!.mimeType || 'audio/mp3';
+        const sttResult = await transcribeAudio(
+          audioBuffer,
+          mime,
+          (type, msg) => appendLog(type, 'speechkit', msg),
+          activeProvider,
+          undefined,
+          {
+            callId: options?.callId,
+            isPreparedWav: options?.isPreparedWav,
+            emitIncidentSummary: false,
+          }
+        );
+        if (sttResult.attemptedProvider) {
+          attemptedSttProvider = sttResult.attemptedProvider;
         }
-        cleanTranscript = fixDuplicatedTranscript(sttResult.text.trim());
-        usedTranscriptionEngine = sttResult.engine;
-        appendLog('success', 'speechkit', `Аудиозапись успешно расшифрована (${getSttProviderLabel(attemptedSttProvider)}, ${cleanTranscript.length} симв.)`);
-        if (attemptedSttProvider === 'gigaam_v3') {
-          const summaryLine = formatGigaAsrIncidentSummary(options?.callId, 'completed', { attempts: sttAttempts });
-          console.log(summaryLine);
-          appendLog('success', 'speechkit', summaryLine);
+        sttAttempts = sttResult.attempts ?? 1;
+        preparedWavBuffer = sttResult.preparedWav;
+        sttHttpStatus = sttResult.httpStatus;
+        sttFailReason = sttResult.asrFailReason;
+        sttFailedModel = sttResult.failedModel;
+        sttFallbackModelsTried = sttResult.fallbackModelsTried;
+        sttRequestId = sttResult.requestId;
+        sttEndpointPath = sttResult.endpointPath;
+        sttCatalogVerdict = sttResult.catalogVerdict;
+        sttCatalogSummary = sttResult.catalogSummary;
+        if (sttResult.text && sttResult.text.trim()) {
+          const recoveredFromOutage = markAsrServiceRecovered('transcription_success');
+          if (recoveredFromOutage) {
+            setTimeout(() => {
+              void processPendingAsrQueue({ forceImmediateServiceUnavailable: true });
+            }, 500);
+          }
+          cleanTranscript = fixDuplicatedTranscript(sttResult.text.trim());
+          usedTranscriptionEngine = sttResult.engine;
+          appendLog('success', 'speechkit', `Аудиозапись успешно расшифрована (${getSttProviderLabel(attemptedSttProvider)}, ${cleanTranscript.length} симв.)`);
+          if (attemptedSttProvider === 'gigaam_v3') {
+            const summaryLine = formatGigaAsrIncidentSummary(options?.callId, 'completed', { attempts: sttAttempts });
+            console.log(summaryLine);
+            appendLog('success', 'speechkit', summaryLine);
+          }
+        } else {
+          sttErrorReason = sttResult.error || 'Распознавание речи вернуло пустой текст (в записи отсутствует разборчивая речь или тишина)';
+          usedTranscriptionEngine = sttResult.engine;
+          appendLog('warning', 'speechkit', sttErrorReason);
         }
-      } else {
-        sttErrorReason = sttResult.error || 'Распознавание речи вернуло пустой текст (в записи отсутствует разборчивая речь или тишина)';
-        usedTranscriptionEngine = sttResult.engine;
-        appendLog('warning', 'speechkit', sttErrorReason);
+      } catch (sttErr: any) {
+        sttErrorReason = sttErr.message || String(sttErr);
+        usedTranscriptionEngine = 'none';
+        sttHttpStatus = typeof sttErr?.status === 'number' ? sttErr.status : undefined;
+        sttFailReason = classifyAsrFailReason(sttErr, sttHttpStatus, sttErr?.http404Body);
+        sttFailedModel = typeof sttErr?.asrModel === 'string' ? sttErr.asrModel : undefined;
+        sttFallbackModelsTried = Array.isArray(sttErr?.asrFallbackModelsTried) ? sttErr.asrFallbackModelsTried : undefined;
+        sttRequestId = typeof sttErr?.asrRequestId === 'string' ? sttErr.asrRequestId : undefined;
+        sttEndpointPath = typeof sttErr?.asrEndpointPath === 'string' ? sttErr.asrEndpointPath : undefined;
+        sttCatalogVerdict = typeof sttErr?.asrCatalogVerdict === 'string' ? sttErr.asrCatalogVerdict : undefined;
+        sttCatalogSummary = typeof sttErr?.asrCatalogSummary === 'string' ? sttErr.asrCatalogSummary : undefined;
+        appendLog('error', 'speechkit', `Ошибка распознавания речи (${activeProviderLabel}): ${sttErrorReason}`);
       }
-    } catch (sttErr: any) {
-      sttErrorReason = sttErr.message || String(sttErr);
-      usedTranscriptionEngine = 'none';
-      sttHttpStatus = typeof sttErr?.status === 'number' ? sttErr.status : undefined;
-      sttFailReason = classifyAsrFailReason(sttErr, sttHttpStatus, sttErr?.http404Body);
-      sttFailedModel = typeof sttErr?.asrModel === 'string' ? sttErr.asrModel : undefined;
-      sttFallbackModelsTried = Array.isArray(sttErr?.asrFallbackModelsTried) ? sttErr.asrFallbackModelsTried : undefined;
-      sttRequestId = typeof sttErr?.asrRequestId === 'string' ? sttErr.asrRequestId : undefined;
-      sttEndpointPath = typeof sttErr?.asrEndpointPath === 'string' ? sttErr.asrEndpointPath : undefined;
-      sttCatalogVerdict = typeof sttErr?.asrCatalogVerdict === 'string' ? sttErr.asrCatalogVerdict : undefined;
-      sttCatalogSummary = typeof sttErr?.asrCatalogSummary === 'string' ? sttErr.asrCatalogSummary : undefined;
-      appendLog('error', 'speechkit', `Ошибка распознавания речи (${activeProviderLabel}): ${sttErrorReason}`);
     }
   }
 
-  if (cleanTranscript) {
+  // Для зальных записей в канальной (role_source: 'channels') и аппаратной (role_source: 'device') схемах
+  // диаризация и восстановление ролей не применяются — роли фиксированы по построению.
+  if (
+    cleanTranscript &&
+    options?.source !== 'hall' &&
+    options?.roleSource !== 'channels' &&
+    options?.roleSource !== 'device' &&
+    hallPipelineMeta?.role_source !== 'channels' &&
+    hallPipelineMeta?.role_source !== 'device'
+  ) {
     cleanTranscript = refineTranscriptRoles(fixDuplicatedTranscript(cleanTranscript));
   }
 
   // Strict check for calls WITHOUT speech:
   if (!cleanTranscript) {
     if (hasAudio) {
-      const originalAudioBuf = Buffer.from(audioBase64!.data, 'base64');
+      const originalAudioBuf = audioBase64?.data
+        ? Buffer.from(audioBase64.data, 'base64')
+        : options?.hallPairBuffers?.rx1 || options?.hallPairBuffers?.rx2 || Buffer.alloc(0);
       const audioKbytes = Math.round(originalAudioBuf.length / 1024);
       const durStr = callDurationSeconds !== undefined ? `, ${callDurationSeconds} сек.` : '';
       // ВАЖНО: используем именно того провайдера, который фактически запускался,
@@ -1469,9 +1609,18 @@ async function analyzeCallTextOrAudio(
           'Для расшифровки нажмите кнопку «Пересчитать» или проверьте настройки распознавания речи.'
         ],
         operator_score: null,
-        operator_comment: sttErrorReason
+        operator_comment: options?.missingPairTrack
+          ? `Второй трек не получен — оценка не выставляется (класс: H-A/пустой). ${sttErrorReason || 'Разборчивая речь отсутствует.'}`
+          : sttErrorReason
           ? `Распознавание (${activeProviderLabel}): ${sttErrorReason}`
           : `Запись разговора доступна для прослушивания в плеере (${audioKbytes} КБ${durStr}). Оценка работы оператора ожидает распознавания речи.`,
+        ...(options?.missingPairTrack
+          ? {
+              hall_missing_pair_track: true,
+              hall_missing_pair_note: HALL_MISSING_PAIR_NOTE,
+              hall_record_class: 'H-A/пустой' as const,
+            }
+          : {}),
         ...(usedTranscriptionEngine ? { transcription_engine: usedTranscriptionEngine } : {}),
       };
     }
@@ -1500,6 +1649,38 @@ async function analyzeCallTextOrAudio(
   // 2. Anonymize transcript per 152-ФЗ before sending to LLM
   const anonymizedText = anonymizeTranscript(cleanTranscript);
 
+  // 2b. Вычисляем покрытие аудио (battery coverage) для зальных записей — исключительно метаданные,
+  // никогда не меняет класс H-A…H-D и не обнуляет operator_score.
+  const hallCoverage: HallAudioCoverageReport | undefined =
+    options?.source === 'hall'
+      ? hallPipelineMeta?.hall_coverage ||
+        computeHallAudioCoverage({
+          transcript: cleanTranscript,
+          durationSeconds: callDurationSeconds || 0,
+          roleSource: hallPipelineMeta?.role_source || options?.roleSource,
+          gapThresholdMinutes: getHallRuntimeLimits().coverageGapMinutes,
+        })
+      : undefined;
+  const hallCoverageFields: Partial<CallRecord> = hallCoverage
+    ? {
+        hall_coverage: hallCoverage,
+        hall_coverage_pct: hallCoverage.coveragePct,
+        hall_coverage_incomplete: hallCoverage.incompleteShiftCoverage,
+        hall_coverage_incomplete_label: hallCoverage.incompleteShiftCoverage
+          ? hallCoverage.incompleteLabel
+          : undefined,
+        hall_coverage_pauses_count: hallCoverage.perChannelMonitored
+          ? Math.max(
+              hallCoverage.pauses.length,
+              (hallCoverage.channels?.manager.pauses.length || 0) +
+                (hallCoverage.channels?.guest.pauses.length || 0)
+            )
+          : hallCoverage.pauses.length,
+      }
+    : {};
+  const hallContext =
+    options?.source === 'hall' ? { isHall: true, coverage: hallCoverage } : undefined;
+
   // 3. Select GigaChat model
   const db = readDb();
   let modelToUse: GigaChatModel = (requestedModel as GigaChatModel) || db.config.default_gigachat_model || 'GigaChat:Ultra';
@@ -1519,7 +1700,7 @@ async function analyzeCallTextOrAudio(
       currentSalon,
       customPrompt,
       callTimestamp,
-      { throwOnUnavailable: Boolean(options?.isManual) }
+      { throwOnUnavailable: Boolean(options?.isManual), hallContext }
     );
     const feedbackSourceLabel =
       (analysis.feedback_source || 'model') === 'model'
@@ -1530,8 +1711,15 @@ async function analyzeCallTextOrAudio(
     } else {
       appendLog('success', 'gigachat', `Анализ звонка успешно выполнен моделью ${modelToUse}. [Summary source: ${analysis.summary_source || 'model'}] [Mistakes source: ${analysis.mistakes_source || 'model'}] ${feedbackSourceLabel}`);
     }
+    const isMissingPairSingleTrack = Boolean(
+      options?.missingPairTrack || hallPipelineMeta?.hall_missing_pair_track
+    );
+    const missingPairClass: 'H-B/фрагмент' | 'H-A/пустой' =
+      cleanTranscript.trim().length > 20 ? 'H-B/фрагмент' : 'H-A/пустой';
+    const missingPairPrefix = `Второй трек не получен — оценка не выставляется (класс: ${missingPairClass}). `;
+
     return {
-      transcript: analysis.formatted_transcript || cleanTranscript,
+      transcript: options?.source === 'hall' ? cleanTranscript : (analysis.formatted_transcript || cleanTranscript),
       summary: analysis.transcript_summary,
       booking_status: analysis.booking_status || analysis.key_facts?.booking_status,
       structured_summary: analysis.structured_summary,
@@ -1547,9 +1735,11 @@ async function analyzeCallTextOrAudio(
       },
       trigger_phrases: [],
       recommendations: Array.isArray(analysis.recommendations) ? analysis.recommendations : (analysis.recommendations ? [analysis.recommendations] : []),
-      operator_score: analysis.operator_score,
+      operator_score: isMissingPairSingleTrack ? null : analysis.operator_score,
       operator_mistakes: analysis.operator_mistakes || [],
-      operator_comment: analysis.operator_comment,
+      operator_comment: isMissingPairSingleTrack
+        ? `${missingPairPrefix}${analysis.operator_comment || ''}`.trim()
+        : analysis.operator_comment,
       missed_opportunities: analysis.missed_opportunities,
       verification_report: analysis.verification_report,
       verification_flags: analysis.verification_flags,
@@ -1560,6 +1750,15 @@ async function analyzeCallTextOrAudio(
       fallback_reason: analysis.summary_source === 'model' ? undefined : analysis.fallback_reason,
       model_used: modelToUse,
       ...(usedTranscriptionEngine ? { transcription_engine: usedTranscriptionEngine } : {}),
+      ...(hallPipelineMeta || {}),
+      ...hallCoverageFields,
+      ...(isMissingPairSingleTrack
+        ? {
+            hall_missing_pair_track: true,
+            hall_missing_pair_note: HALL_MISSING_PAIR_NOTE,
+            hall_record_class: missingPairClass,
+          }
+        : {}),
     };
   } catch (llmErr: any) {
     const fallbackReason: string =
@@ -1590,10 +1789,18 @@ async function analyzeCallTextOrAudio(
       currentSalon,
       fallbackReason,
       callTimestamp,
-      getPersistedYclientsMasterNames()
+      getPersistedYclientsMasterNames(),
+      hallContext
     );
+    const isMissingPairSingleTrack = Boolean(
+      options?.missingPairTrack || hallPipelineMeta?.hall_missing_pair_track
+    );
+    const missingPairClass: 'H-B/фрагмент' | 'H-A/пустой' =
+      cleanTranscript.trim().length > 20 ? 'H-B/фрагмент' : 'H-A/пустой';
+    const missingPairPrefix = `Второй трек не получен — оценка не выставляется (класс: ${missingPairClass}). `;
+
     return {
-      transcript: fallbackRes.formatted_transcript || cleanTranscript,
+      transcript: options?.source === 'hall' ? cleanTranscript : (fallbackRes.formatted_transcript || cleanTranscript),
       summary: fallbackRes.transcript_summary,
       booking_status: fallbackRes.booking_status,
       structured_summary: fallbackRes.structured_summary,
@@ -1611,15 +1818,26 @@ async function analyzeCallTextOrAudio(
       recommendations: Array.isArray(fallbackRes.recommendations)
         ? fallbackRes.recommendations
         : (fallbackRes.recommendations ? [fallbackRes.recommendations] : []),
-      operator_score: fallbackRes.operator_score,
+      operator_score: isMissingPairSingleTrack ? null : fallbackRes.operator_score,
       operator_mistakes: fallbackRes.operator_mistakes || [],
-      operator_comment: fallbackRes.operator_comment,
+      operator_comment: isMissingPairSingleTrack
+        ? `${missingPairPrefix}${fallbackRes.operator_comment || ''}`.trim()
+        : fallbackRes.operator_comment,
       summary_source: 'template',
       mistakes_source: 'template',
       feedback_source: 'template',
       fallback_reason: fallbackReason,
       model_used: modelToUse,
       ...(usedTranscriptionEngine ? { transcription_engine: usedTranscriptionEngine } : {}),
+      ...(hallPipelineMeta || {}),
+      ...hallCoverageFields,
+      ...(isMissingPairSingleTrack
+        ? {
+            hall_missing_pair_track: true,
+            hall_missing_pair_note: HALL_MISSING_PAIR_NOTE,
+            hall_record_class: missingPairClass,
+          }
+        : {}),
     };
   }
 }
@@ -4446,6 +4664,9 @@ function repairCallCopyIfNeeded(callCopy: any, salonName: string): boolean {
   let changed = false;
 
   if (
+    callCopy.source !== 'hall' &&
+    callCopy.role_source !== 'channels' &&
+    callCopy.role_source !== 'device' &&
     callCopy.transcript &&
     typeof callCopy.transcript === 'string' &&
     !/^ошибка:|аудиозапись.*не содержит|стенограмма ожидает|запись разговора и стенограмма отсутствуют/i.test(callCopy.transcript.trim())
@@ -6311,6 +6532,67 @@ async function performCallReanalysis(
       }
     }
 
+    // Для парных зальных записей ПК-рекордера (rx1=Менеджер, rx2=Гость) загружаем оба трека из кэша или S3-архива (.enc)
+    let hallPairBuffers:
+      | {
+          rx1?: Buffer;
+          rx2?: Buffer;
+          rx1DurationHint?: number;
+          rx2DurationHint?: number;
+        }
+      | undefined;
+
+    if (call.source === 'hall' && (call.hall_source === 'pc_recorder' || call.role_source === 'device' || call.hall_pair_tracks)) {
+      const loadPairTrackBuffer = async (trackKey: 'rx1' | 'rx2'): Promise<Buffer | undefined> => {
+        const trackMeta = call.hall_pair_tracks?.[trackKey];
+        if (!trackMeta) return undefined;
+        const cacheId = trackMeta.cacheCallId || `${callId}__${trackKey}`;
+        const cachedTrack = readAudioFromCache(cacheId, null);
+        if (cachedTrack?.buffer?.length) {
+          return cachedTrack.buffer;
+        }
+        if (trackMeta.archiveS3Key && !call.audio_deleted) {
+          try {
+            const decryptedTrack = await downloadEncryptedAudioOriginalFromS3(
+              trackMeta.archiveS3Key,
+              trackMeta.mimeType || 'audio/wav'
+            );
+            if (decryptedTrack?.buffer?.length) {
+              saveAudioToCache(decryptedTrack.buffer, decryptedTrack.mimeType, cacheId, null);
+              return decryptedTrack.buffer;
+            }
+          } catch (trackErr: any) {
+            appendLog(
+              'warning',
+              'hall',
+              `Не удалось восстановить трек ${trackKey} записи ПК-рекордера ${callId} из S3: ${trackErr?.message || trackErr}`
+            );
+          }
+        }
+        return undefined;
+      };
+
+      const rx1Buf = await loadPairTrackBuffer('rx1');
+      const rx2Buf = await loadPairTrackBuffer('rx2');
+      if (rx1Buf || rx2Buf) {
+        hallPairBuffers = {
+          rx1: rx1Buf,
+          rx2: rx2Buf,
+          rx1DurationHint: call.hall_pair_tracks?.rx1?.durationSeconds,
+          rx2DurationHint: call.hall_pair_tracks?.rx2?.durationSeconds,
+        };
+        if (!audioBase64) {
+          const primaryBuf = rx1Buf || rx2Buf!;
+          const primaryMime =
+            (rx1Buf ? call.hall_pair_tracks?.rx1?.mimeType : call.hall_pair_tracks?.rx2?.mimeType) || 'audio/wav';
+          audioBase64 = {
+            data: primaryBuf.toString('base64'),
+            mimeType: primaryMime,
+          };
+        }
+      }
+    }
+
     // Сначала проверяем локальный кэш аудио (на случай если файл уже загружен)
     if (!audioBase64) {
       const cachedBeforeLookup = readAudioFromCache(callId, audioUrl);
@@ -6319,6 +6601,22 @@ async function performCallReanalysis(
           data: cachedBeforeLookup.buffer.toString('base64'),
           mimeType: cachedBeforeLookup.mimeType,
         };
+      } else if (call.source === 'hall' && call.hall_archive_s3_key && !call.audio_deleted) {
+        try {
+          const decrypted = await downloadEncryptedAudioOriginalFromS3(
+            call.hall_archive_s3_key,
+            call.original_filename?.toLowerCase().endsWith('.wav') ? 'audio/wav' : 'audio/mpeg'
+          );
+          if (decrypted && decrypted.buffer.length > 0) {
+            saveAudioToCache(decrypted.buffer, decrypted.mimeType, callId, audioUrl);
+            audioBase64 = {
+              data: decrypted.buffer.toString('base64'),
+              mimeType: decrypted.mimeType,
+            };
+          }
+        } catch (s3RestoreErr: any) {
+          appendLog('warning', 'hall', `Не удалось восстановить оригинал зальной записи ${callId} из S3: ${s3RestoreErr?.message || s3RestoreErr}`);
+        }
       }
     }
 
@@ -6385,9 +6683,30 @@ async function performCallReanalysis(
 
     const shouldRetranscribeFromAudio = Boolean(
       (options?.forceRetranscribe || engineSwitched || !existingTranscript) &&
-      audioBase64 &&
+      (audioBase64 || hallPairBuffers) &&
       !audioDownloadFailed
     );
+    const isMissingPairTrack = Boolean(
+      call.hall_missing_pair_track ||
+      call.hall_pair_status === 'single_track_timeout' ||
+      (hallPairBuffers && (!hallPairBuffers.rx1 || !hallPairBuffers.rx2))
+    );
+    const onHallProgress =
+      call.source === 'hall'
+        ? (completedSegments: number, totalSegments: number) => {
+            try {
+              const progressDb = readDb();
+              const idx = (progressDb.calls || []).findIndex((c: CallRecord) => c.call_id === callId);
+              if (idx !== -1 && progressDb.calls[idx].status === 'processing') {
+                progressDb.calls[idx].transcription_status = `Зальная запись: расшифровка ${completedSegments}/${totalSegments} сегментов`;
+                writeDb(progressDb);
+              }
+            } catch {
+              // ignore non-critical progress update errors
+            }
+          }
+        : undefined;
+
     const reanalysisTimestamp = call.timestamp || (call.key_facts as any)?.call_datetime || undefined;
     const analysisResult = await analyzeCallTextOrAudio(
       selectedModel,
@@ -6402,6 +6721,12 @@ async function performCallReanalysis(
         callId,
         isPreparedWav,
         deferredAttempt: call.pending_asr_attempts || 0,
+        source: call.source,
+        hallSource: call.hall_source,
+        roleSource: call.role_source,
+        hallPairBuffers,
+        missingPairTrack: isMissingPairTrack,
+        onHallProgress,
       }
     );
 
@@ -7573,7 +7898,8 @@ app.get('/api/stats', (req, res) => {
     (c: any) => validateCallBelongsToSalon(c, isolationCtx).belongs
   );
   const calls: CallRecord[] = salonCalls.filter((c: any) => c.status === 'completed');
-  
+  const hallSttBilling = computeHallSttBillingStats(salonCalls);
+
   if (calls.length === 0) {
     return res.json({
       totalCalls: 0,
@@ -7583,7 +7909,8 @@ app.get('/api/stats', (req, res) => {
       toneStats: {
         client: { neutral: 0, discontent: 0, aggressive: 0 },
         manager: { neutral: 0, calm: 0, defensive: 0 }
-      }
+      },
+      hallSttBilling,
     });
   }
 
@@ -7777,7 +8104,8 @@ app.get('/api/stats', (req, res) => {
       manager: tone_manager
     },
     hourlyStats,
-    sentimentTrends
+    sentimentTrends,
+    hallSttBilling,
   };
 
   res.json(stats);
@@ -7829,6 +8157,35 @@ async function sendHallVkAlertMessage(message: string): Promise<void> {
   }
 }
 
+function registerHallSignageConsent(call: CallRecord): void {
+  const display = call.hall_id
+    ? `Зал ${call.hall_id}`
+    : `Зал (${call.device_id || call.hall_source || 'зал'})`;
+  void registerConsent({
+    client_phone: display,
+    consent_type: 'hall_signage',
+    status: 'active',
+    call_id: call.call_id,
+    call_date: call.started_at || call.timestamp,
+  }).catch((err: any) => {
+    appendLog(
+      'warning',
+      'compliance',
+      `[152-ФЗ] Не удалось зафиксировать согласие hall_signage для зальной записи ${call.call_id}: ${err?.message || err}`
+    );
+  });
+}
+
+function releaseExpiredHallPairsNow(): number {
+  const released = releaseExpiredWaitingHallPairs({
+    readDb,
+    writeDb,
+    appendLog: (type, module, message, details) => appendLog(type, module as any, message, details),
+    enqueueCall: (callId) => hallSequentialPipelineQueue.enqueue(callId, { channel: 's3_inbox' }),
+  });
+  return released.length;
+}
+
 function executeHallInboxPoll() {
   return runHallInboxPollCycle({
     getExistingCalls: () => {
@@ -7863,7 +8220,7 @@ function executeHallInboxPoll() {
         restDomain: getEnvValue('MEGAFON_REST_DOMAIN') || db.config?.megafon?.restDomain || db.config?.credentials?.megafonRestDomain || '',
         yclientsSalonId: getEnvValue('YCLIENTS_SALON_ID') || db.config?.credentials?.yclientsSalonId || db.config?.yclients?.salonId || '',
       });
-      const record = buildAndStoreHallCallRecord({
+      const ingested = ingestHallFileWithPairing({
         readDb,
         writeDb,
         saveAudioToCache,
@@ -7881,25 +8238,30 @@ function executeHallInboxPoll() {
         startedAtParseStatus: params.startedAtParsed ? 'parsed' : 'manual_required',
         ingestionChannel: 's3_inbox',
         salonId,
+        salonTimeZone: resolveReportTimeZone(),
         sourceS3Key: params.sourceS3Key,
+        onHallConsent: registerHallSignageConsent,
       });
       return {
-        callId: record.call_id,
-        startedAt: record.started_at,
-        requiresConfirmation: Boolean(record.requires_confirmation),
+        callId: ingested.record.call_id,
+        startedAt: ingested.record.started_at,
+        requiresConfirmation: Boolean(ingested.record.requires_confirmation),
+        waitingForPair: ingested.waitingForPair,
+        paired: ingested.paired,
+        rxChannel: ingested.rxChannel,
       };
     },
-    setArchiveKey: (callId, archiveS3Key, encrypted) => {
-      const db = readDb();
-      const idx = (db.calls || []).findIndex((c: CallRecord) => c.call_id === callId);
-      if (idx !== -1) {
-        db.calls[idx].hall_archive_s3_key = archiveS3Key;
-        if (encrypted) {
-          db.calls[idx].audio_archive_encrypted = true;
-        }
-        writeDb(db);
-      }
+    setArchiveKey: (callId, archiveS3Key, encrypted, rxChannel) => {
+      setHallTrackArchiveKey({
+        readDb,
+        writeDb,
+        callId,
+        archiveS3Key,
+        encrypted,
+        rxChannel,
+      });
     },
+    releaseExpiredPairs: releaseExpiredHallPairsNow,
     triggerPipeline: triggerHallCallPipelineAsync,
     pipelineQueue: hallSequentialPipelineQueue,
   });
@@ -7934,6 +8296,7 @@ async function startServer() {
       pipelineQueue: hallSequentialPipelineQueue,
       sendVkAlert: sendHallVkAlertMessage,
       runInboxPollNow: executeHallInboxPoll,
+      onHallConsent: registerHallSignageConsent,
       getSalonName: () => {
         const db = readDb();
         return resolveSalonName({
@@ -8083,7 +8446,7 @@ function runPostStartupMaintenance() {
     let fixedCount = 0;
     if (db.calls && Array.isArray(db.calls)) {
       for (const call of db.calls) {
-        if (call.transcript) {
+        if (call.transcript && call.source !== 'hall' && call.role_source !== 'channels' && call.role_source !== 'device') {
           const cleaned = refineTranscriptRoles(fixDuplicatedTranscript(call.transcript));
           if (cleaned !== call.transcript) {
             call.transcript = cleaned;

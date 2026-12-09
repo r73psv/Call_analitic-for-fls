@@ -227,19 +227,22 @@ export async function syncConsentsFromCalls(calls: any[]): Promise<number> {
         updatedAny = true;
       }
     } else {
+      const isHallRecord = call.source === 'hall';
       const newConsent: ConsentRecord = {
         consent_id: call.consent_id || crypto.randomUUID(),
-        client_phone_masked: phoneMasked,
+        client_phone_masked: isHallRecord
+          ? `Зал (${call.hall_id || call.device_id || call.hall_source || 'ресепшен'})`
+          : phoneMasked,
         client_phone_hash: phoneHash,
         consent_date: call.timestamp || new Date().toISOString(),
-        consent_method: 'voice',
+        consent_method: isHallRecord ? 'hall_signage' : 'voice',
         consent_source: 'auto',
         call_id_origin: call.call_id,
         consent_text_version: CONSENT_TEXT_VERSION,
-        purposes: isAnswered ? ['quality_control', 'ai_analysis'] : [],
-        data_categories: ['phone', 'voice', 'call_content'],
+        purposes: isAnswered || isHallRecord ? ['quality_control', 'ai_analysis'] : [],
+        data_categories: isHallRecord ? ['voice', 'call_content'] : ['phone', 'voice', 'call_content'],
         third_party_sharing: true,
-        status: targetStatus,
+        status: isHallRecord ? 'active' : targetStatus,
         revoked_date: null,
         retention_period_days: 90,
         updated_at: new Date().toISOString(),
@@ -250,6 +253,9 @@ export async function syncConsentsFromCalls(calls: any[]): Promise<number> {
       byConsentId.set(newConsent.consent_id, newConsent);
       call.consent_id = newConsent.consent_id;
       call.consent_status = newConsent.status;
+      if (isHallRecord) {
+        call.consent_method = 'hall_signage';
+      }
       createdCount++;
       updatedAny = true;
     }

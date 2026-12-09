@@ -229,19 +229,40 @@ export async function runCleanup(options?: RunCleanupOptions): Promise<CleanupSt
     const hasExpiredAudioTarget = Boolean(
       call.audio_url ||
         call.hall_archive_s3_key ||
+        call.hall_pair_tracks?.rx1?.archiveS3Key ||
+        call.hall_pair_tracks?.rx2?.archiveS3Key ||
         call.phone_archive_s3_key ||
         call.pending_asr_s3_key ||
         call.pending_asr_local_path
     );
     if (ageDays > ttlAudioDays && hasExpiredAudioTarget) {
       let s3DeletedForCall = false;
+      const deletedKeys = new Set<string>();
 
       if (call.hall_archive_s3_key) {
         const deleted = await deleteS3Fn(call.hall_archive_s3_key);
         if (deleted) {
+          deletedKeys.add(call.hall_archive_s3_key);
           delete call.hall_archive_s3_key;
           stats.s3AudioArchivesDeleted++;
           s3DeletedForCall = true;
+        }
+      }
+
+      for (const trackKey of ['rx1', 'rx2'] as const) {
+        const trackMeta = call.hall_pair_tracks?.[trackKey];
+        if (trackMeta?.archiveS3Key) {
+          if (deletedKeys.has(trackMeta.archiveS3Key)) {
+            delete trackMeta.archiveS3Key;
+          } else {
+            const deleted = await deleteS3Fn(trackMeta.archiveS3Key);
+            if (deleted) {
+              deletedKeys.add(trackMeta.archiveS3Key);
+              delete trackMeta.archiveS3Key;
+              stats.s3AudioArchivesDeleted++;
+              s3DeletedForCall = true;
+            }
+          }
         }
       }
 
