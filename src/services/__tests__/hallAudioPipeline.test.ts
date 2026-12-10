@@ -120,25 +120,24 @@ test('splitHallStereoWavChannels uses ffmpeg channelsplit to isolate L and R mon
   assert.ok(rmsR < 0.01, `Expected silence on R channel, got RMS=${rmsR}`);
 });
 
-test('planHallSegments splits recordings > 30 min using default 1200s segments and 30s overlap', () => {
+test('planHallSegments splits recordings > 30 min using default 1800s segments and 60s overlap', () => {
   // 25 min (1500s <= 1800s threshold) -> single segment
   const shortPlan = planHallSegments(1500);
   assert.equal(shortPlan.length, 1);
   assert.equal(shortPlan[0].startOffsetSec, 0);
 
-  // 60 min (3600s > 1800s) -> offsets: 0, 1170, 2340, 3510
-  const hourPlan = planHallSegments(3600);
-  assert.equal(hourPlan.length, 4);
+  // 65 min (3900s > 1800s) with 1800s segments & 60s overlap -> step = 1740s -> offsets: 0, 1740, 3480
+  const hourPlan = planHallSegments(3900);
+  assert.equal(hourPlan.length, 3);
   assert.deepEqual(
     hourPlan.map((p) => ({ idx: p.segmentIndex, start: p.startOffsetSec, dur: p.durationSec })),
     [
-      { idx: 1, start: 0, dur: 1200 },
-      { idx: 2, start: 1170, dur: 1200 },
-      { idx: 3, start: 2340, dur: 1200 },
-      { idx: 4, start: 3510, dur: 90 },
+      { idx: 1, start: 0, dur: 1800 },
+      { idx: 2, start: 1740, dur: 1800 },
+      { idx: 3, start: 3480, dur: 420 },
     ]
   );
-  assert.equal(formatHallGlobalTimecode(1170), '[00:19:30]');
+  assert.equal(formatHallGlobalTimecode(1740), '[00:29:00]');
   assert.equal(formatHallGlobalTimecode(3665), '[01:01:05]');
 });
 

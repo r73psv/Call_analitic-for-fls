@@ -5,9 +5,11 @@
 
 import crypto from 'crypto';
 import { readConsentStore, writeConsentStore, readConsentStoreSync } from './consent-store.js';
-import { readStore, writeStore } from './store.js';
+import { readStore, writeStore, AppDatabase } from './store.js';
 import { ConsentRecord } from '../types.js';
 import { maskPhone } from '../services/anonymize.js';
+import { deleteS3ObjectByKey } from '../services/s3-archive.js';
+import { getHallDefaultId } from '../services/hallAudioIngestion.js';
 
 export const CONSENT_TEXT_VERSION = '1.0';
 
@@ -33,8 +35,10 @@ export async function registerConsent(data: {
   purposes?: string[];
   call_id?: string;
   call_date?: string;
+  hall_id?: string;
 }): Promise<ConsentRecord> {
-  const cleanDigits = (data.client_phone || '').replace(/\D/g, '');
+  const isHallConsent = data.consent_type === 'hall_signage';
+  const cleanDigits = isHallConsent ? '' : (data.client_phone || '').replace(/\D/g, '');
   const phoneHash = cleanDigits.length >= 4 
     ? hashPhone(cleanDigits) 
     : crypto.createHash('sha256').update(`call-${data.call_id || Date.now()}`).digest('hex');
@@ -42,6 +46,10 @@ export async function registerConsent(data: {
   const phoneMasked = cleanDigits.length >= 6 
     ? `****${cleanDigits.slice(-6)}` 
     : (cleanDigits.length > 0 ? `****${cleanDigits}` : (data.client_phone && data.client_phone !== 'Не определен' ? data.client_phone : `Клиент (${(data.call_id || '').slice(-6)})`));
+
+  const effectiveHallId = isHallConsent
+    ? (data.hall_id && data.hall_id.trim()) || getHallDefaultId()
+    : (data.hall_id && data.hall_id.trim()) || undefined;
 
   const store = await readConsentStore();
   
@@ -63,6 +71,7 @@ export async function registerConsent(data: {
       existing.purposes = Array.from(new Set([...existing.purposes, ...data.purposes]));
     }
     if (data.call_id && !existing.call_id_origin) existing.call_id_origin = data.call_id;
+    if (effectiveHallId && !existing.hall_id) existing.hall_id = effectiveHallId;
     existing.updated_at = new Date().toISOString();
     await writeConsentStore(store);
     return existing;
@@ -76,9 +85,10 @@ export async function registerConsent(data: {
     consent_method: (data.consent_type as any) || 'voice',
     consent_source: 'auto',
     call_id_origin: data.call_id,
+    ...(effectiveHallId ? { hall_id: effectiveHallId } : {}),
     consent_text_version: CONSENT_TEXT_VERSION,
     purposes: data.purposes || (data.status === 'not_applicable' ? [] : ['quality_control', 'ai_analysis']),
-    data_categories: ['phone', 'voice', 'call_content'],
+    data_categories: isHallConsent ? ['voice', 'call_content'] : ['phone', 'voice', 'call_content'],
     third_party_sharing: true,
     status: data.status || 'active',
     revoked_date: null,
@@ -211,9 +221,15 @@ export async function syncConsentsFromCalls(calls: any[]): Promise<number> {
     }
 
     if (existing) {
-      if (isAnswered && existing.status !== 'active') {
+      const isHallRecord = call.source === 'hall';
+      if (isAnswered && existing.status !== 'active' && existing.status !== 'revoked') {
         existing.status = 'active';
         existing.purposes = ['quality_control', 'ai_analysis'];
+        existing.updated_at = new Date().toISOString();
+        updatedAny = true;
+      }
+      if (isHallRecord && !existing.hall_id) {
+        existing.hall_id = (call.hall_id && String(call.hall_id).trim()) || getHallDefaultId();
         existing.updated_at = new Date().toISOString();
         updatedAny = true;
       }
@@ -228,16 +244,20 @@ export async function syncConsentsFromCalls(calls: any[]): Promise<number> {
       }
     } else {
       const isHallRecord = call.source === 'hall';
+      const resolvedHallId = isHallRecord
+        ? (call.hall_id && String(call.hall_id).trim()) || getHallDefaultId()
+        : undefined;
       const newConsent: ConsentRecord = {
         consent_id: call.consent_id || crypto.randomUUID(),
         client_phone_masked: isHallRecord
-          ? `Зал (${call.hall_id || call.device_id || call.hall_source || 'ресепшен'})`
+          ? `Зал (${resolvedHallId || call.device_id || call.hall_source || 'ресепшен'})`
           : phoneMasked,
         client_phone_hash: phoneHash,
         consent_date: call.timestamp || new Date().toISOString(),
         consent_method: isHallRecord ? 'hall_signage' : 'voice',
         consent_source: 'auto',
         call_id_origin: call.call_id,
+        ...(resolvedHallId ? { hall_id: resolvedHallId } : {}),
         consent_text_version: CONSENT_TEXT_VERSION,
         purposes: isAnswered || isHallRecord ? ['quality_control', 'ai_analysis'] : [],
         data_categories: isHallRecord ? ['voice', 'call_content'] : ['phone', 'voice', 'call_content'],
@@ -350,21 +370,55 @@ export async function grantLoyaltyConsent(
   return newConsent;
 }
 
+export interface RevokeConsentOptions {
+  readConsentStoreFn?: typeof readConsentStore;
+  writeConsentStoreFn?: typeof writeConsentStore;
+  readStoreFn?: () => Promise<AppDatabase>;
+  writeStoreFn?: (store: AppDatabase) => Promise<void>;
+  deleteS3Object?: (s3Key: string) => Promise<boolean>;
+}
+
+export interface DeleteClientDataOptions {
+  consentId?: string;
+  callIdOrigin?: string;
+  readStoreFn?: () => Promise<AppDatabase>;
+  writeStoreFn?: (store: AppDatabase) => Promise<void>;
+  deleteS3Object?: (s3Key: string) => Promise<boolean>;
+}
+
+export interface DeleteClientDataResult {
+  deletedCallsCount: number;
+  deletedHallCallsCount: number;
+  deletedS3Keys: string[];
+}
+
 /**
- * Отзыв согласия клиентом — немедленное удаление всех связанных данных (152-ФЗ).
+ * Отзыв согласия клиентом — немедленное удаление всех связанных данных (152-ФЗ),
+ * включая телефонные И зальные записи, их стенограммы и зашифрованные аудиоархивы в S3.
  */
-export async function revokeConsent(consentId: string): Promise<void> {
-  const store = await readConsentStore();
+export async function revokeConsent(
+  consentId: string,
+  options: RevokeConsentOptions = {}
+): Promise<DeleteClientDataResult> {
+  const readConsents = options.readConsentStoreFn ?? readConsentStore;
+  const writeConsents = options.writeConsentStoreFn ?? writeConsentStore;
+  const store = await readConsents();
   const consent = store.consents.find((c: ConsentRecord) => c.consent_id === consentId);
 
   if (!consent) {
     throw new Error(`Согласие с ID ${consentId} не найдено`);
   }
 
-  // Удаление данных клиента из основного хранилища звонков
-  await deleteClientData(consent.client_phone_hash);
+  // Удаление данных субъекта из основного хранилища (телефон + зал + S3-оригиналы)
+  const deletion = await deleteClientData(consent.client_phone_hash, {
+    consentId: consent.consent_id,
+    callIdOrigin: consent.call_id_origin,
+    readStoreFn: options.readStoreFn,
+    writeStoreFn: options.writeStoreFn,
+    deleteS3Object: options.deleteS3Object,
+  });
 
-  // Обновление статуса согласия для всех записей этого клиента (сохраняется 3 года согласно законодательству)
+  // Обновление статуса согласия для всех записей этого субъекта (факт отзыва хранится 3 года согласно 152-ФЗ)
   const phoneHash = consent.client_phone_hash;
   const now = new Date().toISOString();
   for (const c of store.consents) {
@@ -375,27 +429,84 @@ export async function revokeConsent(consentId: string): Promise<void> {
     }
   }
 
-  await writeConsentStore(store);
+  await writeConsents(store);
 
   console.log(
-    `[Consents] Согласие ${consentId} отозвано. Данные клиента ${consent.client_phone_masked} удалены.`
+    `[Consents] Согласие ${consentId} отозвано. Удалено записей: ${deletion.deletedCallsCount} (зал: ${deletion.deletedHallCallsCount}), S3 объектов: ${deletion.deletedS3Keys.length} (${consent.client_phone_masked}).`
   );
+
+  return deletion;
+}
+
+function collectCallS3KeysForErasure(call: any): string[] {
+  const keys = new Set<string>();
+  const addKey = (k?: string) => {
+    if (typeof k === 'string' && k.trim()) {
+      keys.add(k.trim());
+    }
+  };
+  addKey(call?.hall_archive_s3_key);
+  addKey(call?.phone_archive_s3_key);
+  addKey(call?.pending_asr_s3_key);
+  addKey(call?.hall_pair_tracks?.rx1?.archiveS3Key);
+  addKey(call?.hall_pair_tracks?.rx2?.archiveS3Key);
+  return Array.from(keys);
 }
 
 /**
- * Полное удаление записей звонков конкретного клиента по хэшу телефона
+ * Полное удаление записей звонков И зальных записей конкретного субъекта
+ * по хэшу телефона, consent_id или call_id_origin (право субъекта на удаление, 152-ФЗ).
  */
-export async function deleteClientData(phoneHash: string): Promise<void> {
-  const store = await readStore();
-  const beforeCount = store.calls.length;
-  
-  store.calls = store.calls.filter((c: any) => {
-    if (!c.full_phone) return true;
-    const callHash = hashPhone(c.full_phone);
-    return callHash !== phoneHash;
-  });
+export async function deleteClientData(
+  phoneHash: string,
+  options: DeleteClientDataOptions = {}
+): Promise<DeleteClientDataResult> {
+  const readMainStore = options.readStoreFn ?? readStore;
+  const writeMainStore = options.writeStoreFn ?? writeStore;
+  const deleteS3Fn = options.deleteS3Object ?? deleteS3ObjectByKey;
 
-  const deletedCount = beforeCount - store.calls.length;
-  await writeStore(store);
-  console.log(`[Consents] Удалено ${deletedCount} звонков по запросу отзыва согласия`);
+  const store = await readMainStore();
+  const matchedCalls: any[] = [];
+  const keptCalls: any[] = [];
+
+  for (const c of store.calls || []) {
+    const matchesByPhone = Boolean(phoneHash && c.full_phone && hashPhone(c.full_phone) === phoneHash);
+    const matchesByConsentId = Boolean(options.consentId && c.consent_id === options.consentId);
+    const matchesByCallId = Boolean(options.callIdOrigin && c.call_id === options.callIdOrigin);
+    if (matchesByPhone || matchesByConsentId || matchesByCallId) {
+      matchedCalls.push(c);
+    } else {
+      keptCalls.push(c);
+    }
+  }
+
+  const deletedS3Keys: string[] = [];
+  for (const call of matchedCalls) {
+    const s3Keys = collectCallS3KeysForErasure(call);
+    for (const s3Key of s3Keys) {
+      try {
+        const deleted = await deleteS3Fn(s3Key);
+        if (deleted) {
+          deletedS3Keys.push(s3Key);
+        }
+      } catch (err: any) {
+        console.warn(`[Consents] Ошибка удаления S3-объекта ${s3Key} при отзыве согласия:`, err?.message || err);
+      }
+    }
+  }
+
+  store.calls = keptCalls;
+  const deletedCallsCount = matchedCalls.length;
+  const deletedHallCallsCount = matchedCalls.filter((c) => c.source === 'hall').length;
+
+  await writeMainStore(store);
+  console.log(
+    `[Consents] Удалено ${deletedCallsCount} записей (из них зальных: ${deletedHallCallsCount}, S3: ${deletedS3Keys.length}) по запросу отзыва согласия`
+  );
+
+  return {
+    deletedCallsCount,
+    deletedHallCallsCount,
+    deletedS3Keys,
+  };
 }

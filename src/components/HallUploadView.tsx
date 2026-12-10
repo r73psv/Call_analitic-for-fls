@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { CallRecord, HallAudioSource, UserRole } from '../types.js';
 import { formatNaiveDateTimeInputWithSalonOffset, parseHallStartedAtInput } from '../services/vkDailyReport.js';
+import { formatTtlReglamentNotice } from '../services/hallUiUtils.js';
 
 interface HallInboxStatusResponse {
   s3Configured: boolean;
@@ -35,6 +36,11 @@ interface HallInboxStatusResponse {
     maxDurationHours: number;
     pairWaitMinutes?: number;
     coverageGapMinutes?: number;
+    ttlPolicy?: {
+      audioDays: number;
+      transcriptDays: number;
+      fullDeleteDays: number;
+    };
   };
   poller: {
     isPolling: boolean;
@@ -104,6 +110,12 @@ interface HallUploadViewProps {
   userRole: UserRole;
   salonId?: string;
   salonTimeZone?: string;
+  ttlSettings?: {
+    audioDays: number;
+    transcriptDays: number;
+    fullDeleteDays: number;
+    accessLogDays?: number;
+  };
   onRefreshCalls: () => Promise<void> | void;
   onSelectCall: (callId: string) => void;
   onCallUpdated: (call: CallRecord) => void;
@@ -157,6 +169,7 @@ export function HallUploadView({
   userRole,
   salonId,
   salonTimeZone,
+  ttlSettings,
   onRefreshCalls,
   onSelectCall,
   onCallUpdated,
@@ -387,6 +400,18 @@ export function HallUploadView({
           <span className="text-slate-300">·</span>
           <span>Дедупликация <strong className="text-slate-900">SHA-256</strong></span>
         </div>
+      </div>
+
+      {/* 152-ФЗ Регламент хранения (динамические значения из TTL_AUDIO_DAYS / TTL_TRANSCRIPT_DAYS / TTL_FULL_DELETE_DAYS) */}
+      <div
+        id="hall-upload-ttl-reglament"
+        className="flex items-center gap-2 text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2"
+      >
+        <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+        <span>
+          <strong className="text-slate-800">152-ФЗ регламент хранения:</strong>{' '}
+          {formatTtlReglamentNotice(inboxStatus?.limits?.ttlPolicy || ttlSettings)}. Оригиналы аудио шифруются AES-256-GCM; доступ к скачиванию — только управляющему и администратору.
+        </span>
       </div>
 
       {/* Main grid: Manual Upload (left) + S3 Inbox Monitor (right) */}

@@ -4,6 +4,7 @@
  */
 
 import { splitInlineSpeakerLabels } from './transcriptUtils.js';
+import type { HallConsultationCriterion } from '../types.js';
 
 export type CanonicalSpeakerRole = 'client' | 'manager';
 
@@ -114,8 +115,13 @@ export function extractRoleUtterances(transcript?: string | null): RoleUtterance
     .filter(Boolean);
 
   let hasRoleLabels = false;
-  for (const line of lines) {
+  for (const rawLine of lines) {
+    // Strip optional leading hall timecodes like [00:01:23] or [12:34]
+    const line = rawLine.replace(/^\[\d{1,3}:\d{2}(?::\d{2})?\]\s*/g, '').trim();
+    if (!line) continue;
     if (/^автоинформатор\s*:/i.test(line)) continue;
+    // Skip technical hall gap markers like "[сегмент 2 не расшифрован]" or "сегмент 2 не расшифрован"
+    if (/^\[?\s*сегмент\s+\d+\s+не\s+расшифрован\s*\]?$/i.test(line)) continue;
 
     if (/^(?:клиент|гость)\s*:/i.test(line)) {
       hasRoleLabels = true;
@@ -613,4 +619,81 @@ export function enforceSummaryQuoteRoleControl(
     mismatches,
   };
 }
+
+export interface HallManagerCriterionQuoteMismatch {
+  criterionId: string;
+  quote: string;
+  actualRole: 'Гость';
+}
+
+export interface HallManagerCriteriaQuoteGuardResult {
+  criteria: HallConsultationCriterion[];
+  flaggedCriteriaIds: string[];
+  mismatches: HallManagerCriterionQuoteMismatch[];
+}
+
+/**
+ * Проверяет цитаты критериев оценки менеджера (K1–K8) в зальной консультации:
+ * если в критерии менеджера приведена цитата, которая в стенограмме принадлежит «Гостю»
+ * (а не «Менеджеру»), помечает критерий флагом `requires_verification: true`
+ * и добавляет пометку «требует проверки» в комментарий критерия.
+ */
+export function verifyHallManagerCriteriaQuotes(
+  criteria: HallConsultationCriterion[],
+  transcript?: string | null
+): HallManagerCriteriaQuoteGuardResult {
+  if (!Array.isArray(criteria) || criteria.length === 0 || !transcript || !transcript.trim()) {
+    return { criteria: Array.isArray(criteria) ? [...criteria] : [], flaggedCriteriaIds: [], mismatches: [] };
+  }
+
+  const roleUtterances = extractRoleUtterances(transcript);
+  if (!roleUtterances.hasRoleLabels || (roleUtterances.client.length === 0 && roleUtterances.manager.length === 0)) {
+    return { criteria: criteria.map((c) => ({ ...c })), flaggedCriteriaIds: [], mismatches: [] };
+  }
+
+  const flaggedCriteriaIds: string[] = [];
+  const mismatches: HallManagerCriterionQuoteMismatch[] = [];
+
+  const updatedCriteria = criteria.map((criterion) => {
+    if (!criterion || !criterion.applicable) return { ...criterion };
+    const rawQuote = typeof criterion.quote === 'string' ? criterion.quote.trim() : '';
+    if (!rawQuote || /^(?:не\s+применимо|не\s+озвучено|нет|—|-|null)$/i.test(rawQuote)) {
+      return { ...criterion };
+    }
+
+    const inManager = doesRoleUtterancesContainQuote(roleUtterances.manager, rawQuote);
+    const inGuest = doesRoleUtterancesContainQuote(roleUtterances.client, rawQuote);
+
+    if (!inManager && inGuest) {
+      flaggedCriteriaIds.push(criterion.id);
+      mismatches.push({
+        criterionId: criterion.id,
+        quote: rawQuote,
+        actualRole: 'Гость',
+      });
+      console.warn(
+        `[Hall QuoteRoleGuard] Критерий ${criterion.id}: цитата «${rawQuote.slice(0, 80)}» принадлежит Гостю, а не Менеджеру — помечено «${NEEDS_VERIFICATION_LABEL}».`
+      );
+      const existingComment = (criterion.comment || '').trim();
+      const hasNote = existingComment.toLowerCase().includes(NEEDS_VERIFICATION_LABEL);
+      const updatedComment = hasNote
+        ? existingComment
+        : `${existingComment ? `${existingComment} ` : ''}(${NEEDS_VERIFICATION_LABEL}: цитата принадлежит Гостю)`.trim();
+      return {
+        ...criterion,
+        requires_verification: true,
+        comment: updatedComment,
+      };
+    }
+
+    return { ...criterion };
+  });
+
+  return {
+    criteria: updatedCriteria,
+    flaggedCriteriaIds,
+    mismatches,
+  };
+}
+
 

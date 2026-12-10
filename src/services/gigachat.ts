@@ -37,6 +37,7 @@ import {
   buildConciseDraftForVerifier,
   runTwoPassVerification,
   findSynthesisSupportQuoteInTranscript,
+  verifyHallConsultation,
 } from './callVerifier.js';
 import {
   enforceSummaryQuoteRoleControl,
@@ -47,12 +48,23 @@ import {
   isGreetingOnlyQuote,
   SUMMARY_FIELD_SPEAKER_META,
   NEEDS_VERIFICATION_LABEL,
+  verifyHallManagerCriteriaQuotes,
 } from './quoteRoleGuard.js';
 import {
   matchMasterToYclientsList,
   findYclientsMasterInTranscript,
   enforceYclientsMastersOnAnalysisResult,
 } from './masterMatcher.js';
+import {
+  HALL_CRITERIA_DEFINITIONS,
+  HALL_CONSULTATION_SYSTEM_PROMPT_BASE,
+  HALL_FEW_SHOT_EXAMPLES,
+  getHallConsultationSystemPrompt,
+  buildHallConsultationUserPrompt,
+  parseHallConsultationJson,
+  repairHallConsultationResult,
+  generateLocalHallFallbackAnalysis,
+} from './hallConsultationPrompt.js';
 
 export {
   VERIFIER_PROMPT,
@@ -63,6 +75,16 @@ export {
   isQuotePresentInTranscript,
   buildConciseDraftForVerifier,
   runTwoPassVerification,
+  verifyHallConsultation,
+  verifyHallManagerCriteriaQuotes,
+  HALL_CRITERIA_DEFINITIONS,
+  HALL_CONSULTATION_SYSTEM_PROMPT_BASE,
+  HALL_FEW_SHOT_EXAMPLES,
+  getHallConsultationSystemPrompt,
+  buildHallConsultationUserPrompt,
+  parseHallConsultationJson,
+  repairHallConsultationResult,
+  generateLocalHallFallbackAnalysis,
   enforceSummaryQuoteRoleControl,
   extractRoleUtterances,
   extractAttributedQuotes,
@@ -2224,12 +2246,15 @@ export type GigaChatLogCallback = (
 export interface AnalyzeWithRetryHallContext {
   isHall?: boolean;
   coverage?: HallAudioCoverageReport;
+  managerName?: string;
+  roleSource?: 'channels' | 'diarization' | 'device' | 'mixed';
 }
 
 export interface AnalyzeWithRetryOptions {
   throwOnUnavailable?: boolean;
   _timestampWarned?: boolean;
   hallContext?: AnalyzeWithRetryHallContext;
+  onLog?: GigaChatLogCallback;
 }
 
 /**
@@ -2372,7 +2397,7 @@ async function executeWithExponentialBackoff(
         customSalonName,
         customSystemPrompt,
         callTimestamp,
-        options
+        { ...options, onLog: options?.onLog || onLog }
       );
     } catch (error: any) {
       lastError = error;
@@ -2481,6 +2506,154 @@ export async function analyzeWithGigaChat(
   options?: AnalyzeWithRetryOptions
 ): Promise<AnalysisResult> {
   const model: GigaChatModel = modelOverride || (process.env.GIGACHAT_MODEL as GigaChatModel) || (process.env.GIGACHAT_DEFAULT_MODEL as GigaChatModel) || 'GigaChat:Ultra';
+
+  // ============================================================================
+  // ОТДЕЛЬНЫЙ КОНТУР АНАЛИЗА «ЗАЛЬНОЙ КОНСУЛЬТАЦИИ» (source === 'hall'):
+  // Использует собственный системный промпт (с примерами З1–З6), Hall Repair
+  // и Hall Verifier. Телефонный промпт с 17 примерами не затрагивается.
+  // ============================================================================
+  if (options?.hallContext?.isHall) {
+    const { list: crmMasters } = await getCrmMastersWithSource();
+    const hallMeta = options.hallContext;
+
+    if (!isGigaChatConfigured()) {
+      const reason = 'GigaChat не настроен (ключ отсутствует)';
+      if (options?.throwOnUnavailable) {
+        const err: any = new Error(reason);
+        err.isGigaChatUnavailable = true;
+        err.fallbackReason = reason;
+        throw err;
+      }
+      return generateLocalHallFallbackAnalysis(
+        transcript,
+        model,
+        callDurationSeconds,
+        customSalonName,
+        reason,
+        callTimestamp,
+        crmMasters,
+        hallMeta
+      );
+    }
+
+    const token = await getGigaChatToken();
+    const formattedHallDt = formatCallDateTimeInSalonTz(callTimestamp);
+    console.log(
+      `[GigaChat Hall] Анализ зальной консультации моделью ${model} (длительность: ${callDurationSeconds ?? 'н/д'} сек., время: ${formattedHallDt || 'не указано'}, role_source: ${hallMeta.roleSource || 'mixed'}, мастеров YClients: ${crmMasters.length})`
+    );
+
+    const gigachatApiUrl =
+      process.env.GIGACHAT_API_URL || 'https://gigachat.devices.sberbank.ru/api/v1/chat/completions';
+
+    const hallSystemPrompt = getHallConsultationSystemPrompt({
+      salonName: customSalonName,
+      mastersList: crmMasters,
+      callTimestamp: formattedHallDt || callTimestamp,
+      managerName: hallMeta.managerName,
+      roleSource: hallMeta.roleSource,
+      coverage: hallMeta.coverage,
+    });
+    const hallUserPrompt = buildHallConsultationUserPrompt(transcript, callDurationSeconds, {
+      managerName: hallMeta.managerName,
+      roleSource: hallMeta.roleSource,
+    });
+
+    const hallMessages = [
+      { role: 'system', content: hallSystemPrompt },
+      { role: 'user', content: hallUserPrompt },
+    ];
+
+    const res = await axios.post(
+      gigachatApiUrl,
+      {
+        model,
+        messages: hallMessages,
+        temperature: 0,
+        max_tokens: 4000,
+      },
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        timeout: 60000,
+      }
+    );
+
+    const rawContent = res.data.choices?.[0]?.message?.content;
+    if (!rawContent) {
+      throw new Error('GigaChat вернул пустой ответ при анализе зальной консультации');
+    }
+
+    const repairOpts = {
+      managerName: hallMeta.managerName,
+      roleSource: hallMeta.roleSource,
+      coverage: hallMeta.coverage,
+      allowedMasters: crmMasters,
+      onLog: options?.onLog,
+    };
+
+    let hallDraft: AnalysisResult;
+    try {
+      hallDraft = parseHallConsultationJson(rawContent, transcript, repairOpts);
+    } catch (parseErr: any) {
+      const errMsg = parseErr?.jsonErrorMessage || parseErr?.message || String(parseErr);
+      const errPos = parseErr?.jsonErrorPos;
+      const errSnippet = parseErr?.jsonErrorSnippet || '';
+      console.warn(
+        `[GigaChat Hall] Первый парсинг JSON не удался (${errMsg}${
+          typeof errPos === 'number' ? `, позиция ${errPos}` : ''
+        }), отправка запроса на исправление формата...`
+      );
+      const repairPrompt = [
+        'Твой предыдущий ответ содержит ошибку синтаксиса JSON и не может быть распарсен.',
+        `Текст ошибки JSON.parse: ${errMsg}${typeof errPos === 'number' ? ` (позиция ${errPos})` : ''}.`,
+        errSnippet ? `Фрагмент сырого ответа вокруг ошибки (±200 символов):\n${errSnippet}` : '',
+        'Исправь это место и верни ТОЛЬКО полный валидный JSON зальной консультации без markdown и пояснений.',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const retryRes = await axios.post(
+        gigachatApiUrl,
+        {
+          model,
+          messages: [
+            ...hallMessages,
+            { role: 'assistant', content: rawContent },
+            { role: 'user', content: repairPrompt },
+          ],
+          temperature: 0,
+          max_tokens: 4000,
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          timeout: 60000,
+        }
+      );
+
+      const retryContent = retryRes.data.choices?.[0]?.message?.content || '';
+      hallDraft = parseHallConsultationJson(retryContent, transcript, repairOpts);
+    }
+
+    const verifiedHall = verifyHallConsultation(transcript, hallDraft, {
+      allowedMasters: crmMasters,
+    });
+
+    const verifiedFlagsCount = verifiedHall.verification_flags?.length || 0;
+    const verifiedCritFlagsCount = verifiedHall.verification_report?.criteria_flags?.length || 0;
+    console.log(
+      `[GigaChat Hall Verifier] Зал (${verifiedHall.hall_class || 'H-C'}, role_confidence=${verifiedHall.role_confidence || 'high'}): вердикт="${verifiedHall.verification_report?.summary_verdict || 'ок'}", флагов=${verifiedFlagsCount}, флагов критериев=${verifiedCritFlagsCount}`
+    );
+
+    return applyHallCoverageGuardToAnalysisResult(
+      enforceYclientsMastersOnAnalysisResult(verifiedHall, crmMasters, transcript),
+      hallMeta
+    );
+  }
 
   // Жёсткий предохранитель: при длительности менее 10 секунд без живого диалога
   // ИЛИ при звонке Класса A (<= 30 сек, <= 4 реплик без темы записи/услуги/мастера/цены) LLM не вызываем —

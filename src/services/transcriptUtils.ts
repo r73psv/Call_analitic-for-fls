@@ -1112,16 +1112,31 @@ export interface ComputeHallAudioCoverageParams {
 export function computeHallAudioCoverage(
   params: ComputeHallAudioCoverageParams
 ): HallAudioCoverageReport {
+  const envGapMin =
+    typeof process !== 'undefined' && process.env
+      ? parseInt(process.env.HALL_COVERAGE_GAP_MINUTES || '', 10)
+      : NaN;
+  const envMaxGapRatioPct =
+    typeof process !== 'undefined' && process.env
+      ? parseFloat(process.env.HALL_COVERAGE_MAX_GAP_RATIO || '')
+      : NaN;
+  const defaultGapMin =
+    Number.isFinite(envGapMin) && envGapMin >= 1 ? envGapMin : DEFAULT_HALL_COVERAGE_GAP_MINUTES;
+  const defaultIncompleteRatio =
+    Number.isFinite(envMaxGapRatioPct) && envMaxGapRatioPct > 0 && envMaxGapRatioPct < 100
+      ? envMaxGapRatioPct / 100
+      : DEFAULT_HALL_INCOMPLETE_COVERAGE_THRESHOLD;
+
   const gapThresholdMinutes =
     Number.isFinite(params.gapThresholdMinutes) && (params.gapThresholdMinutes as number) >= 1
       ? Math.round(params.gapThresholdMinutes as number)
-      : DEFAULT_HALL_COVERAGE_GAP_MINUTES;
+      : defaultGapMin;
   const incompleteThresholdRatio =
     Number.isFinite(params.incompleteThresholdRatio) &&
     (params.incompleteThresholdRatio as number) > 0 &&
     (params.incompleteThresholdRatio as number) < 1
       ? (params.incompleteThresholdRatio as number)
-      : DEFAULT_HALL_INCOMPLETE_COVERAGE_THRESHOLD;
+      : defaultIncompleteRatio;
   const gapThresholdSec = gapThresholdMinutes * 60;
 
   const timedUtterances = parseTimedHallTranscriptUtterances(params.transcript || '');

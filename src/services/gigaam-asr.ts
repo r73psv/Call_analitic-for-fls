@@ -53,6 +53,43 @@ export const ASR_404_SERVICE_UNAVAILABLE_BACKOFF_MINUTES = [30, 60, 180] as cons
  */
 export const ASR_404_POST_RECOVERY_RESET_MINUTES = 15;
 
+export const ASR_DEFAULT_SILENCE_PROBE_MINUTES = 60;
+
+/**
+ * Читает последовательность интервалов повторов ASR из env ASR_RETRY_SEQUENCE_MIN (по умолчанию "30,60,180").
+ */
+export function getAsrRetrySequenceMinutes(): number[] {
+  const raw = typeof process !== 'undefined' && process.env ? process.env.ASR_RETRY_SEQUENCE_MIN : undefined;
+  if (raw && raw.trim()) {
+    const parsed = raw
+      .split(',')
+      .map((s) => parseInt(s.trim(), 10))
+      .filter((n) => Number.isFinite(n) && n >= 1);
+    if (parsed.length > 0) return parsed;
+  }
+  return [...ASR_404_SERVICE_UNAVAILABLE_BACKOFF_MINUTES];
+}
+
+/**
+ * Читает интервал повтора после восстановления ASR из env ASR_RETRY_RESET_MIN (по умолчанию 15).
+ */
+export function getAsrRetryResetMinutes(): number {
+  const raw = typeof process !== 'undefined' && process.env ? parseInt(process.env.ASR_RETRY_RESET_MIN || '', 10) : NaN;
+  return Number.isFinite(raw) && raw >= 1 ? raw : ASR_404_POST_RECOVERY_RESET_MINUTES;
+}
+
+/**
+ * Читает период фонового silence-проба из env ASR_SILENCE_PROBE_MINUTES (по умолчанию 60 мин).
+ */
+export function getAsrSilenceProbeIntervalMs(): number {
+  const raw =
+    typeof process !== 'undefined' && process.env
+      ? parseInt(process.env.ASR_SILENCE_PROBE_MINUTES || '', 10)
+      : NaN;
+  const mins = Number.isFinite(raw) && raw >= 1 ? raw : ASR_DEFAULT_SILENCE_PROBE_MINUTES;
+  return mins * 60 * 1000;
+}
+
 /**
  * Плавающий интервал авто-повтора для HTTP 404 (алиас для обратной совместимости): 30 → 60 → 180 мин.
  */
@@ -229,9 +266,9 @@ export function computeAsr404RetryDelayMs(
   options?: { afterRecoveryReset?: boolean }
 ): number {
   const safeAttempt = Number.isFinite(attemptNumber) && attemptNumber >= 1 ? Math.floor(attemptNumber) : 1;
-  const schedule = options?.afterRecoveryReset
-    ? [ASR_404_POST_RECOVERY_RESET_MINUTES, ...ASR_404_SERVICE_UNAVAILABLE_BACKOFF_MINUTES]
-    : [...ASR_404_SERVICE_UNAVAILABLE_BACKOFF_MINUTES];
+  const seq = getAsrRetrySequenceMinutes();
+  const resetMin = getAsrRetryResetMinutes();
+  const schedule = options?.afterRecoveryReset ? [resetMin, ...seq] : [...seq];
   const idx = Math.min(safeAttempt - 1, schedule.length - 1);
   return schedule[idx] * 60 * 1000;
 }

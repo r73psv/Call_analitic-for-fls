@@ -57,6 +57,13 @@ export interface DailyVkReportMetrics {
 
 export interface HallDailyReportStats {
   totalHallRecords: number;
+  classHDCount: number;
+  classHCCount: number;
+  classHBCount: number;
+  classHACount: number;
+  avgEvaluatedScore: number | null;
+  evaluatedScoredCount: number;
+  topRemarks: string[];
   totalExpectedSeconds: number;
   totalCoveredSeconds: number;
   expectedHours: number;
@@ -66,6 +73,9 @@ export interface HallDailyReportStats {
   coveragePausesCount: number;
   managerPauseCount: number;
   guestPauseCount: number;
+  incompleteTranscriptCount: number;
+  asrUnavailableCount: number;
+  inboxFailedCount: number;
 }
 
 export interface DailyReportScheduleCheck {
@@ -721,21 +731,55 @@ function incrementCanonical(
 }
 
 /**
+ * Строгая санитизация формулировок замечаний для ежедневного VK-отчёта (152-ФЗ):
+ * удаляет цитаты, номера телефонов и любые упоминания имён гостей/клиентов.
+ */
+export function sanitizeHallRemarkForVk(raw: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  let cleaned = stripPhoneNumbers(raw)
+    // Удаляем все прямые цитаты в кавычках, где могут быть персональные детали гостя
+    .replace(/«[^»]*»/g, '')
+    .replace(/"[^"]*"/g, '')
+    .replace(/'[^']*'/g, '')
+    // Удаляем таймкоды вида [00:12:34] и маркеры [скрыто] от вырезанных телефонов
+    .replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]/g, '')
+    .replace(/\[скрыто\]/g, '')
+    // Удаляем имена гостей/клиентов после слов-маркеров (с корректной границей для кириллицы)
+    .replace(
+      /(^|[^А-Яа-яЁёA-Za-z0-9_])(гость|гостья|гостя|гостю|гостем|клиент|клиентка|клиента|клиенту|клиентки|клиентке)\s+[А-ЯЁ][а-яё-]+(?:\s+[А-ЯЁ][а-яё-]+)?/g,
+      '$1$2'
+    )
+    // Удаляем префиксы критериев K1..K8 / К1..К8
+    .replace(/^\s*(?:[КK]\d+\s*[:.—–-]\s*)/i, '')
+    .replace(/\(\s*\)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s.,;:—–-]+|[\s.,;:—–-]+$/g, '')
+    .trim();
+
+  if (!cleaned || cleaned.length < 4) return '';
+  if (cleaned.length > 85) {
+    cleaned = `${cleaned.slice(0, 82).trim()}…`;
+  }
+  return capitalizeFirst(cleaned);
+}
+
+/**
  * Aggregates anonymized daily KPIs for a target calendar day (YYYY-MM-DD in salon timezone).
  */
 export function aggregateDailyCallsReport(
   calls: CallRecord[],
   dateStr: string,
-  options: { timeZone?: string; salonName?: string; includeDemo?: boolean } = {}
+  options: { timeZone?: string; salonName?: string; includeDemo?: boolean; hallInboxFailedCount?: number } = {}
 ): DailyVkReportMetrics {
   const timeZone = resolveReportTimeZone(options.timeZone);
   const salonName = resolveSalonName({ configSalonName: options.salonName, envSalonName: process.env.SALON_NAME });
   const includeDemo = options.includeDemo === true;
 
   const dayCalls = (calls || []).filter((c) => {
-    if (!c || !c.timestamp) return false;
+    const ts = c?.started_at || c?.timestamp;
+    if (!c || !ts) return false;
     if (!includeDemo && c.is_demo) return false;
-    const d = new Date(c.timestamp);
+    const d = new Date(ts);
     if (isNaN(d.getTime())) return false;
     const local = getLocalDateParts(d, timeZone);
     return local.dateStr === dateStr;
@@ -875,18 +919,74 @@ export function aggregateDailyCallsReport(
       avgScore: o.scoreCount > 0 ? Number((o.scoreSum / o.scoreCount).toFixed(1)) : null,
     }));
 
-  // Агрегация покрытия аудио по зальным записям (не влияет на телефонные метрики)
+  // Агрегация показателей зального контура (классы H-A..H-D, средний балл строго по H-C + H-D, замечания, покрытие, сбои)
   const hallDayCalls = dayCalls.filter((c) => c.source === 'hall');
   let hallStats: HallDailyReportStats | undefined;
   if (hallDayCalls.length > 0) {
+    let classHDCount = 0;
+    let classHCCount = 0;
+    let classHBCount = 0;
+    let classHACount = 0;
+    let evaluatedScoreSum = 0;
+    let evaluatedScoredCount = 0;
     let totalExpectedSeconds = 0;
     let totalCoveredSeconds = 0;
     let incompleteCoverageCount = 0;
     let coveragePausesCount = 0;
     let managerPauseCount = 0;
     let guestPauseCount = 0;
+    let incompleteTranscriptCount = 0;
+    let asrUnavailableCount = 0;
+    const remarkCounts = new Map<string, { label: string; count: number }>();
 
     for (const hCall of hallDayCalls) {
+      const hallClass = hCall.hall_consultation?.hall_class;
+      if (hallClass === 'H-D') classHDCount++;
+      else if (hallClass === 'H-C') classHCCount++;
+      else if (hallClass === 'H-B') classHBCount++;
+      else if (hallClass === 'H-A') classHACount++;
+
+      // Средний балл считается ТОЛЬКО по оцениваемым классам (H-C + H-D), H-A/H-B никогда не искажают метрику
+      const isEvaluableClass = hallClass === 'H-C' || hallClass === 'H-D';
+      const hallScore =
+        typeof hCall.hall_consultation?.overall_score === 'number'
+          ? hCall.hall_consultation.overall_score
+          : typeof hCall.operator_score === 'number'
+            ? hCall.operator_score
+            : null;
+      if (isEvaluableClass && hallScore !== null && Number.isFinite(hallScore)) {
+        evaluatedScoreSum += hallScore;
+        evaluatedScoredCount++;
+      }
+
+      // 1–2 типовых замечания дня (строго обезличенные формулировки, без имён/телефонов/цитат)
+      const structuredMistakes = Array.isArray(hCall.hall_consultation?.mistakes)
+        ? hCall.hall_consultation!.mistakes.map((m) => m?.title || '')
+        : [];
+      const rawMistakes =
+        structuredMistakes.length > 0
+          ? structuredMistakes
+          : Array.isArray(hCall.operator_mistakes)
+            ? hCall.operator_mistakes
+            : [];
+      const seenForCall = new Set<string>();
+      for (const rawRemark of rawMistakes) {
+        const sanitized = sanitizeHallRemarkForVk(rawRemark);
+        if (!sanitized) continue;
+        const key = sanitized.toLowerCase();
+        if (seenForCall.has(key)) continue;
+        seenForCall.add(key);
+        incrementCanonical(remarkCounts, sanitized);
+      }
+
+      const hStatusLower = String(hCall.status || '').toLowerCase();
+      if (hStatusLower === 'needs_transcription' || hStatusLower === 'transcription_failed') {
+        asrUnavailableCount++;
+      }
+      if (hCall.transcript_incomplete || Boolean(hCall.hall_missing_pair_track)) {
+        incompleteTranscriptCount++;
+      }
+
       const cov =
         hCall.hall_coverage ||
         computeHallAudioCoverage({
@@ -918,9 +1018,22 @@ export function aggregateDailyCallsReport(
       totalExpectedSeconds > 0
         ? Math.round((totalCoveredSeconds / totalExpectedSeconds) * 100)
         : 100;
+    const avgEvaluatedScore =
+      evaluatedScoredCount > 0 ? Number((evaluatedScoreSum / evaluatedScoredCount).toFixed(1)) : null;
+    const topRemarks = mapToSortedBreakdown(remarkCounts)
+      .slice(0, 2)
+      .map((item) => item.name);
+    const inboxFailedCount = Math.max(0, Math.floor(Number(options.hallInboxFailedCount) || 0));
 
     hallStats = {
       totalHallRecords: hallDayCalls.length,
+      classHDCount,
+      classHCCount,
+      classHBCount,
+      classHACount,
+      avgEvaluatedScore,
+      evaluatedScoredCount,
+      topRemarks,
       totalExpectedSeconds,
       totalCoveredSeconds,
       expectedHours,
@@ -930,6 +1043,9 @@ export function aggregateDailyCallsReport(
       coveragePausesCount,
       managerPauseCount,
       guestPauseCount,
+      incompleteTranscriptCount,
+      asrUnavailableCount,
+      inboxFailedCount,
     };
   }
 
@@ -1078,13 +1194,35 @@ export function formatVkDailyReportMessage(metrics: DailyVkReportMetrics): strin
     const expectedHoursStr = formatCoverageHoursDisplay(h.expectedHours);
     lines.push('');
     lines.push('🏢 Зал:');
-    lines.push(`• Записей зала: ${h.totalHallRecords}`);
+    const classParts = `Записей оформлено в зале: ${h.classHDCount} (H-D), консультаций: ${h.classHCCount} (H-C), фрагментов: ${h.classHBCount}`;
+    lines.push(h.classHACount > 0 ? `• ${classParts}, пустых (H-A): ${h.classHACount}` : `• ${classParts}`);
+    if (h.avgEvaluatedScore !== null) {
+      lines.push(`• Средний балл (H-C + H-D): ${h.avgEvaluatedScore}/10 (оценено записей: ${h.evaluatedScoredCount})`);
+    } else {
+      lines.push('• Средний балл (H-C + H-D): нет оценённых записей');
+    }
+    if (h.topRemarks.length > 0) {
+      lines.push(`• Типовые замечания дня: ${h.topRemarks.join('; ')}`);
+    }
     lines.push(`• Покрытие записи: ${coveredHoursStr} часов из ${expectedHoursStr}`);
     if (h.incompleteCoverageCount > 0) {
       lines.push(`• Неполное покрытие смены: ${h.incompleteCoverageCount} зап.`);
     }
     if (h.coveragePausesCount > 0) {
       lines.push(`• Паузы покрытия (подзарядка/отход): ${h.coveragePausesCount}`);
+    }
+    const failureParts: string[] = [];
+    if (h.incompleteTranscriptCount > 0) {
+      failureParts.push(`неполных записей: ${h.incompleteTranscriptCount}`);
+    }
+    if (h.asrUnavailableCount > 0) {
+      failureParts.push(`недоступен ASR: ${h.asrUnavailableCount}`);
+    }
+    if (h.inboxFailedCount > 0) {
+      failureParts.push(`в failed/: ${h.inboxFailedCount}`);
+    }
+    if (failureParts.length > 0) {
+      lines.push(`• Сбои: ${failureParts.join(', ')}`);
     }
   }
 

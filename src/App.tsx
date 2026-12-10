@@ -1146,6 +1146,11 @@ export default function App() {
                     dateRange={callsDateRange}
                     onDateRangeChange={setCallsDateRange}
                     isDateRangeLoading={isRefreshingCalls}
+                    onOpenHallUpload={
+                      userRole === 'admin' || userRole === 'manager'
+                        ? () => setActiveTab('hall-upload')
+                        : undefined
+                    }
                   />
                 </motion.div>
               )}
@@ -1171,6 +1176,7 @@ export default function App() {
                       userRole={userRole}
                       activeSttModel={config?.transcriptionModel}
                       salonTimeZone={salonTimeZone}
+                      ttlSettings={config?.ttlSettings}
                     />
                   ) : (
                     <div className="bg-white border border-slate-100 rounded-2xl shadow-xs py-16 flex flex-col items-center justify-center p-8 text-center text-slate-400">
@@ -1203,6 +1209,7 @@ export default function App() {
                     userRole={userRole}
                     salonId={currentSalonId}
                     salonTimeZone={salonTimeZone}
+                    ttlSettings={config?.ttlSettings}
                     onRefreshCalls={() => loadData(true)}
                     onSelectCall={(id) => {
                       setSelectedCallId(id);

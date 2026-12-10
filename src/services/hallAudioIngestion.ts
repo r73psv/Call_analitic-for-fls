@@ -9,16 +9,24 @@ import { CallRecord, HallAudioSource, HallRecorderKeyConfig } from '../types.js'
 import { detectAudioFormat, getAudioDuration } from './speechkit.js';
 import { resolveReportTimeZone, zonedWallClockToSalonTimestamps } from './vkDailyReport.js';
 
-export const HALL_MAX_FILE_SIZE_BYTES = 200 * 1024 * 1024; // 200 МБ
+export const HALL_DEFAULT_MAX_FILE_MB = 200;
+export const HALL_MAX_FILE_SIZE_BYTES = HALL_DEFAULT_MAX_FILE_MB * 1024 * 1024; // 200 МБ
 export const HALL_DEFAULT_MAX_SEGMENTS = 40;
-export const HALL_DEFAULT_SEGMENT_SECONDS = 1200; // 20 минут
-export const HALL_DEFAULT_SEGMENT_OVERLAP = 30; // 30 секунд
+export const HALL_DEFAULT_SEGMENT_SECONDS = 1800; // 30 минут (реестр ENV: HALL_SEGMENT_SECONDS=1800)
+export const HALL_DEFAULT_SEGMENT_OVERLAP = 60; // 60 секунд (реестр ENV: HALL_SEGMENT_OVERLAP=60)
 export const HALL_SEGMENTATION_THRESHOLD_SECONDS = 1800; // 30 минут
-export const HALL_MAX_DURATION_SECONDS = 13 * 3600; // 13 часов (46800 сек)
+export const HALL_DEFAULT_MAX_DURATION_HOURS = 13;
+export const HALL_MAX_DURATION_SECONDS = HALL_DEFAULT_MAX_DURATION_HOURS * 3600; // 13 часов (46800 сек)
 export const HALL_DEFAULT_INBOX_PREFIX = 'hall-inbox/';
-export const HALL_INBOX_POLL_INTERVAL_MS = 5 * 60 * 1000; // 5 минут
+export const HALL_DEFAULT_ID = 'hall-default';
+export const HALL_DEFAULT_S3_KEY_PATTERN = 'hall-inbox/${device_id}/YYYYMMDD_HHMMSS_${uuid}<ext>';
+export const HALL_DEFAULT_INBOX_POLL_INTERVAL_MIN = 5;
+export const HALL_INBOX_POLL_INTERVAL_MS = HALL_DEFAULT_INBOX_POLL_INTERVAL_MIN * 60 * 1000; // 5 минут
 export const HALL_DEFAULT_PAIR_WAIT_MINUTES = 120; // Ожидание парного трека ПК-рекордера (мин)
 export const HALL_DEFAULT_COVERAGE_GAP_MINUTES = 20; // Порог «паузы покрытия» (подзарядка передатчика, мин)
+export const HALL_DEFAULT_COVERAGE_MAX_GAP_RATIO_PCT = 30; // Порог «неполное покрытие смены» (%)
+export const HALL_DEFAULT_CLASS_MIN_WORDS = 20; // Порог слов H-A/H-B
+export const HALL_DEFAULT_CONCURRENCY = 1; // Последовательная FIFO-очередь
 
 export const HALL_LONG_RECORDING_ERROR =
   'Запись длиннее 13 часов — вероятно, диктофон забыли выключить';
@@ -75,12 +83,46 @@ export interface HallValidationResult {
   triggerVkAlert?: boolean;
 }
 
+export function getHallDefaultId(override?: string): string {
+  const raw = (override || process.env.HALL_DEFAULT_ID || HALL_DEFAULT_ID).trim();
+  return raw || HALL_DEFAULT_ID;
+}
+
+export function getHallS3KeyPattern(): string {
+  const raw = (process.env.HALL_S3_KEY_PATTERN || HALL_DEFAULT_S3_KEY_PATTERN).trim();
+  return raw || HALL_DEFAULT_S3_KEY_PATTERN;
+}
+
+export function getHallInboxPollIntervalMs(): number {
+  const rawMin = parseInt(process.env.HALL_INBOX_POLL_INTERVAL_MIN || '', 10);
+  const mins =
+    Number.isFinite(rawMin) && rawMin >= 1 ? rawMin : HALL_DEFAULT_INBOX_POLL_INTERVAL_MIN;
+  return mins * 60 * 1000;
+}
+
+export function getTtlPolicyDays() {
+  const audioRaw = parseInt(process.env.TTL_AUDIO_DAYS || '', 10);
+  const transcriptRaw = parseInt(process.env.TTL_TRANSCRIPT_DAYS || '', 10);
+  const fullDeleteRaw = parseInt(process.env.TTL_FULL_DELETE_DAYS || '', 10);
+  return {
+    audioDays: Number.isFinite(audioRaw) && audioRaw >= 1 ? audioRaw : 30,
+    transcriptDays: Number.isFinite(transcriptRaw) && transcriptRaw >= 1 ? transcriptRaw : 90,
+    fullDeleteDays: Number.isFinite(fullDeleteRaw) && fullDeleteRaw >= 1 ? fullDeleteRaw : 1095,
+  };
+}
+
 export function getHallRuntimeLimits() {
   const segmentSecRaw = parseInt(process.env.HALL_SEGMENT_SECONDS || '', 10);
   const overlapSecRaw = parseInt(process.env.HALL_SEGMENT_OVERLAP || '', 10);
   const maxSegRaw = parseInt(process.env.HALL_MAX_SEGMENTS || '', 10);
+  const maxFileMbRaw = parseInt(process.env.HALL_MAX_FILE_MB || '', 10);
+  const maxDurHoursRaw = parseFloat(process.env.HALL_MAX_DURATION_HOURS || '');
   const pairWaitMinRaw = parseInt(process.env.HALL_PAIR_WAIT_MINUTES || '', 10);
   const coverageGapMinRaw = parseInt(process.env.HALL_COVERAGE_GAP_MINUTES || '', 10);
+  const coverageMaxGapRatioRaw = parseFloat(process.env.HALL_COVERAGE_MAX_GAP_RATIO || '');
+  const classMinWordsRaw = parseInt(process.env.HALL_CLASS_MIN_WORDS || '', 10);
+  const pollIntervalMinRaw = parseInt(process.env.HALL_INBOX_POLL_INTERVAL_MIN || '', 10);
+  const concurrencyRaw = parseInt(process.env.HALL_CONCURRENCY || '', 10);
 
   const segmentSeconds =
     Number.isFinite(segmentSecRaw) && segmentSecRaw >= 60 ? segmentSecRaw : HALL_DEFAULT_SEGMENT_SECONDS;
@@ -90,6 +132,12 @@ export function getHallRuntimeLimits() {
       : HALL_DEFAULT_SEGMENT_OVERLAP;
   const maxSegments =
     Number.isFinite(maxSegRaw) && maxSegRaw >= 1 ? maxSegRaw : HALL_DEFAULT_MAX_SEGMENTS;
+  const maxFileMb =
+    Number.isFinite(maxFileMbRaw) && maxFileMbRaw >= 1 ? maxFileMbRaw : HALL_DEFAULT_MAX_FILE_MB;
+  const maxDurationHours =
+    Number.isFinite(maxDurHoursRaw) && maxDurHoursRaw > 0
+      ? maxDurHoursRaw
+      : HALL_DEFAULT_MAX_DURATION_HOURS;
   const pairWaitMinutes =
     Number.isFinite(pairWaitMinRaw) && pairWaitMinRaw >= 1
       ? pairWaitMinRaw
@@ -98,16 +146,43 @@ export function getHallRuntimeLimits() {
     Number.isFinite(coverageGapMinRaw) && coverageGapMinRaw >= 1
       ? coverageGapMinRaw
       : HALL_DEFAULT_COVERAGE_GAP_MINUTES;
+  const coverageMaxGapRatioPct =
+    Number.isFinite(coverageMaxGapRatioRaw) && coverageMaxGapRatioRaw > 0 && coverageMaxGapRatioRaw < 100
+      ? coverageMaxGapRatioRaw
+      : HALL_DEFAULT_COVERAGE_MAX_GAP_RATIO_PCT;
+  const classMinWords =
+    Number.isFinite(classMinWordsRaw) && classMinWordsRaw >= 1
+      ? classMinWordsRaw
+      : HALL_DEFAULT_CLASS_MIN_WORDS;
+  const inboxPollIntervalMinutes =
+    Number.isFinite(pollIntervalMinRaw) && pollIntervalMinRaw >= 1
+      ? pollIntervalMinRaw
+      : HALL_DEFAULT_INBOX_POLL_INTERVAL_MIN;
+  const concurrency =
+    Number.isFinite(concurrencyRaw) && concurrencyRaw >= 1
+      ? concurrencyRaw
+      : HALL_DEFAULT_CONCURRENCY;
 
   return {
-    maxFileSizeBytes: HALL_MAX_FILE_SIZE_BYTES,
+    maxFileSizeMb: maxFileMb,
+    maxFileSizeBytes: maxFileMb * 1024 * 1024,
     maxSegments,
     segmentSeconds,
     overlapSeconds,
     pairWaitMinutes,
     coverageGapMinutes,
-    maxDurationSeconds: HALL_MAX_DURATION_SECONDS,
+    coverageMaxGapRatioPct,
+    coverageMaxGapRatio: coverageMaxGapRatioPct / 100,
+    classMinWords,
+    inboxPollIntervalMinutes,
+    inboxPollIntervalMs: inboxPollIntervalMinutes * 60 * 1000,
+    concurrency,
+    maxDurationHours,
+    maxDurationSeconds: Math.round(maxDurationHours * 3600),
+    defaultHallId: getHallDefaultId(),
+    s3KeyPattern: getHallS3KeyPattern(),
     inboxPrefix: getHallInboxPrefix(),
+    ttlPolicy: getTtlPolicyDays(),
   };
 }
 
@@ -436,7 +511,7 @@ export function validateHallAudioFile(params: {
       durationSeconds: 0,
       segmentCount: 0,
       errorCode: 'size_exceeded',
-      errorMessage: `Файл "${filename}" (${sizeMb} МБ) превышает допустимый лимит 200 МБ.`,
+      errorMessage: `Файл "${filename}" (${sizeMb} МБ) превышает допустимый лимит ${limits.maxFileSizeMb} МБ.`,
     };
   }
 
@@ -612,7 +687,7 @@ export function buildHallArchiveS3Key(params: {
   const yyyy = safeDate.getUTCFullYear();
   const mm = String(safeDate.getUTCMonth() + 1).padStart(2, '0');
   const dd = String(safeDate.getUTCDate()).padStart(2, '0');
-  const safeHall = (params.hallId || 'hall-default').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const safeHall = (params.hallId || getHallDefaultId()).replace(/[^a-zA-Z0-9._-]/g, '_');
   const safeBase = path.basename(params.filename || 'recording.wav').replace(/[^a-zA-Z0-9._-]/g, '_');
   const safeCallId = params.callId.replace(/[^a-zA-Z0-9._-]/g, '_');
   const rawName = `${cleanPrefix}/hall-archive/${yyyy}/${mm}/${dd}/${safeHall}/${safeCallId}_${safeBase}`;

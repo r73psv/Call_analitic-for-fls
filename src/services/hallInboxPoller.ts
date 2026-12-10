@@ -17,7 +17,7 @@ import {
   buildHallArchiveS3Key,
   formatHallLongRecordingVkAlert,
   getHallInboxPrefix,
-  HALL_MAX_FILE_SIZE_BYTES,
+  getHallRuntimeLimits,
   HallValidationResult,
   normalizeHallSource,
   parsePcRecorderFilename,
@@ -400,10 +400,11 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
       let currentKey = item.key;
 
       try {
-        // 1. Быстрая проверка лимита 200 МБ до скачивания
-        if (item.size > HALL_MAX_FILE_SIZE_BYTES) {
+        // 1. Быстрая проверка лимита размера файла (HALL_MAX_FILE_MB, по умолчанию 200 МБ) до скачивания
+        const runtimeLimits = getHallRuntimeLimits();
+        if (item.size > runtimeLimits.maxFileSizeBytes) {
           const sizeMb = (item.size / (1024 * 1024)).toFixed(1);
-          const errorMsg = `Файл "${filename}" (${sizeMb} МБ) превышает допустимый лимит 200 МБ.`;
+          const errorMsg = `Файл "${filename}" (${sizeMb} МБ) превышает допустимый лимит ${runtimeLimits.maxFileSizeMb} МБ.`;
           const failedKey = buildFailedDestinationKey(inboxPrefix, item.key);
           await moveObject(item.key, failedKey);
           deps.appendLog('error', 'hall', `[S3 Inbox] Отклонён файл "${filename}": ${errorMsg}`, `failedKey=${failedKey}`);

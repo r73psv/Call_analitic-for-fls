@@ -22,6 +22,16 @@ import { extractStructuredCallSummary } from '../services/summaryUtils.js';
 import { extractCallEvaluation, EVALUATION_CRITERIA_DEFINITIONS, harmonizeMistakesAndEvaluation, filterOutdatedReminderMistakes, reconcileMistakesWithCriteria } from '../services/evaluationUtils.js';
 import { resolveCallAdministratorName } from '../services/administratorIdentity.js';
 import { formatNaiveDateTimeInputWithSalonOffset, parseHallStartedAtInput } from '../services/vkDailyReport.js';
+import {
+  formatFileSizeHuman,
+  formatHallUtteranceWallClock,
+  formatTtlReglamentNotice,
+  getHallClassMeta,
+  getHallRoleSourceLabel,
+  getHallSourceLabel,
+  isHallUnrecognizedSegmentLine,
+  parseTimecodeToSeconds,
+} from '../services/hallUiUtils.js';
 
 const DICTIONARY_STATUS_FIELD_SET = new Set(['booking_status', 'call_outcome']);
 
@@ -62,6 +72,12 @@ interface CallDetailsProps {
   userRole?: string;
   activeSttModel?: SttProvider;
   salonTimeZone?: string;
+  ttlSettings?: {
+    audioDays: number;
+    transcriptDays: number;
+    fullDeleteDays: number;
+    accessLogDays?: number;
+  };
 }
 
 const PRESET_TAGS = [
@@ -108,9 +124,16 @@ export function CallDetails({
   userRole = 'admin',
   activeSttModel,
   salonTimeZone = 'Europe/Samara',
+  ttlSettings,
 }: CallDetailsProps) {
   const effectiveTimeZone = call.started_at_timezone || salonTimeZone || 'Europe/Samara';
   const effectiveCallIso = call.started_at || call.timestamp;
+  const isHallCoverageViewer = userRole === 'admin' || userRole === 'manager';
+  const isHallPcPair =
+    call.source === 'hall' && (call.hall_source === 'pc_recorder' || call.role_source === 'device');
+  const effectiveHallClass = call.hall_class || call.hall_consultation?.hall_class;
+  const hallClassMeta = call.source === 'hall' ? getHallClassMeta(effectiveHallClass) : null;
+  const ttlReglamentText = formatTtlReglamentNotice(ttlSettings);
   const [sendingVk, setSendingVk] = useState(false);
   const [sentVk, setSentVk] = useState(false);
   const [vkError, setVkError] = useState<string | null>(null);
@@ -143,6 +166,7 @@ export function CallDetails({
   const [isConfirmingHall, setIsConfirmingHall] = useState(false);
   const [hallConfirmError, setHallConfirmError] = useState<string | null>(null);
   const [downloadingOriginalS3, setDownloadingOriginalS3] = useState(false);
+  const [hallTranscriptLayout, setHallTranscriptLayout] = useState<'interleaved' | 'columns'>('interleaved');
 
   useEffect(() => {
     setAudioError(null);
@@ -157,13 +181,45 @@ export function CallDetails({
     setDownloadingOriginalS3(false);
   }, [call.call_id, call.audio_url]);
 
+  // Живой опрос прогресса обработки зальной записи без перезагрузки страницы
+  useEffect(() => {
+    if (call.source !== 'hall' || call.status !== 'processing' || !onCallUpdated) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const token = typeof window !== 'undefined' ? localStorage.getItem('callqa_auth_token') : null;
+        const headers: Record<string, string> = { 'x-user-role': userRole };
+        if (token) headers['Authorization'] = `Bearer ${token}`;
+        const res = await fetch(`/api/calls/${encodeURIComponent(call.call_id)}`, { headers });
+        if (!res.ok || cancelled) return;
+        const fresh = (await res.json()) as CallRecord;
+        if (!cancelled && fresh && fresh.call_id === call.call_id) {
+          onCallUpdated(fresh);
+        }
+      } catch {
+        // silent retry on next tick
+      }
+    };
+    const timer = window.setInterval(poll, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [call.call_id, call.source, call.status, userRole, onCallUpdated]);
+
   const canDecryptS3Original =
     (userRole === 'admin' || userRole === 'manager') &&
     !call.audio_deleted &&
     !call.audio_archive_deleted_at &&
-    Boolean(call.hall_archive_s3_key || call.phone_archive_s3_key || call.pending_asr_s3_key);
+    Boolean(
+      call.hall_archive_s3_key ||
+        call.phone_archive_s3_key ||
+        call.pending_asr_s3_key ||
+        call.hall_pair_tracks?.rx1?.archiveS3Key ||
+        call.hall_pair_tracks?.rx2?.archiveS3Key
+    );
 
-  const handleDownloadDecryptedOriginalS3 = async () => {
+  const handleDownloadDecryptedOriginalS3 = async (track?: 'rx1' | 'rx2') => {
     if (downloadingOriginalS3) return;
     setDownloadingOriginalS3(true);
     setAudioError(null);
@@ -175,7 +231,11 @@ export function CallDetails({
       if (token) {
         headers['Authorization'] = `Bearer ${token}`;
       }
-      const res = await fetch(`/api/calls/${encodeURIComponent(call.call_id)}/audio-original`, {
+      const endpoint =
+        call.source === 'hall'
+          ? `/api/hall/audio/${encodeURIComponent(call.call_id)}/original${track ? `?track=${track}` : ''}`
+          : `/api/calls/${encodeURIComponent(call.call_id)}/audio-original`;
+      const res = await fetch(endpoint, {
         method: 'GET',
         headers,
       });
@@ -1825,39 +1885,49 @@ export function CallDetails({
               <>
                 <span className="text-slate-300">·</span>
                 <span className="font-semibold text-teal-800">
-                  Источник: Зал ({call.hall_source === 'petlichka' ? 'петличка' : call.hall_source === 'pc_recorder' ? 'ПК-рекордер' : 'диктофон'})
+                  Источник: {getHallSourceLabel(call.hall_source)}
                 </span>
                 {call.hall_id && (
                   <>
                     <span className="text-slate-300">·</span>
-                    <span>Зал: {call.hall_id}</span>
+                    <span>hall_id: <span className="font-mono text-slate-700">{call.hall_id}</span></span>
                   </>
                 )}
                 {call.device_id && (
                   <>
                     <span className="text-slate-300">·</span>
-                    <span>Устройство: {call.device_id}</span>
+                    <span>device_id: <span className="font-mono text-slate-700">{call.device_id}</span></span>
+                  </>
+                )}
+                {call.role_source && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span>role_source: <span className="font-mono text-slate-700">{getHallRoleSourceLabel(call.role_source)}</span></span>
+                  </>
+                )}
+                {typeof call.duration_seconds === 'number' && call.duration_seconds > 0 && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span>
+                      Длительность:{' '}
+                      <span className="font-mono text-slate-700">
+                        {Math.floor(call.duration_seconds / 60)} мин {call.duration_seconds % 60} с
+                      </span>
+                    </span>
+                  </>
+                )}
+                {typeof call.file_size_bytes === 'number' && call.file_size_bytes > 0 && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span>
+                      Размер: <span className="font-mono text-slate-700">{formatFileSizeHuman(call.file_size_bytes)}</span>
+                    </span>
                   </>
                 )}
                 {call.segment_count && (
                   <>
                     <span className="text-slate-300">·</span>
                     <span>Сегментов: {call.segment_count}</span>
-                  </>
-                )}
-                {call.role_source && (
-                  <>
-                    <span className="text-slate-300">·</span>
-                    <span>
-                      Роли:{' '}
-                      {call.role_source === 'channels'
-                        ? 'Каналы L/R (Менеджер/Гость)'
-                        : call.role_source === 'device'
-                        ? 'Устройство (rx1=Менеджер / rx2=Гость)'
-                        : call.role_source === 'mixed'
-                        ? 'Сведение в моно (диктофон)'
-                        : 'Диаризация'}
-                    </span>
                   </>
                 )}
                 {call.hall_pair_sync_method === 'control_marker' && (
@@ -1914,7 +1984,7 @@ export function CallDetails({
                     </span>
                   </>
                 )}
-                {call.hall_coverage && (
+                {isHallCoverageViewer && call.hall_coverage && (
                   <>
                     <span className="text-slate-300">·</span>
                     <span
@@ -1927,21 +1997,23 @@ export function CallDetails({
                     </span>
                   </>
                 )}
-                {(call.hall_coverage_incomplete || call.hall_coverage?.incompleteShiftCoverage) && (
-                  <>
-                    <span className="text-slate-300">·</span>
-                    <span
-                      id={`incomplete-coverage-indicator-${call.call_id}`}
-                      className="font-semibold text-amber-800"
-                      title="Суммарные паузы покрытия превышают 30% длительности записи (вероятна подзарядка передатчика). Только метаданные — оценка и класс не снижаются."
-                    >
-                      {call.hall_coverage_incomplete_label ||
-                        call.hall_coverage?.incompleteLabel ||
-                        'неполное покрытие смены'}
-                    </span>
-                  </>
-                )}
-                {!call.hall_coverage_incomplete &&
+                {isHallCoverageViewer &&
+                  (call.hall_coverage_incomplete || call.hall_coverage?.incompleteShiftCoverage) && (
+                    <>
+                      <span className="text-slate-300">·</span>
+                      <span
+                        id={`incomplete-coverage-indicator-${call.call_id}`}
+                        className="font-semibold text-amber-800"
+                        title="Суммарные паузы покрытия превышают порог длительности записи (вероятна подзарядка передатчика). Только метаданные — оценка и класс не снижаются."
+                      >
+                        {call.hall_coverage_incomplete_label ||
+                          call.hall_coverage?.incompleteLabel ||
+                          'неполное покрытие смены'}
+                      </span>
+                    </>
+                  )}
+                {isHallCoverageViewer &&
+                  !call.hall_coverage_incomplete &&
                   !call.hall_coverage?.incompleteShiftCoverage &&
                   call.hall_coverage?.managerOnlyPauseDetected && (
                     <>
@@ -1956,6 +2028,21 @@ export function CallDetails({
                       </span>
                     </>
                   )}
+                {hallClassMeta && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span
+                      id={`hall-class-indicator-${call.call_id}`}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold ${hallClassMeta.badgeClass}`}
+                      title={`Шкала классов зальных записей: ${hallClassMeta.code} — ${hallClassMeta.label}`}
+                    >
+                      <span className={`w-1.5 h-1.5 rounded-full ${hallClassMeta.dotClass}`} />
+                      <span>
+                        {hallClassMeta.code} · {hallClassMeta.label}
+                      </span>
+                    </span>
+                  </>
+                )}
                 {call.audio_sha256 && (
                   <>
                     <span className="text-slate-300">·</span>
@@ -1965,60 +2052,306 @@ export function CallDetails({
               </>
             )}
           </div>
-          {call.source === 'hall' && call.hall_coverage?.hasAnyPauses && (
+          {call.source === 'hall' && call.status === 'processing' && (
+            <div
+              id={`hall-live-progress-${call.call_id}`}
+              className="mt-2.5 rounded-lg border border-sky-200 bg-sky-50/80 px-3 py-2 text-xs text-sky-900 flex items-center gap-2"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-sky-600 animate-spin shrink-0" />
+              <span className="font-semibold">
+                {call.transcription_status || 'Зальная запись: выполняется обработка…'}
+              </span>
+              <span className="text-[11px] text-sky-700 ml-auto">обновляется автоматически</span>
+            </div>
+          )}
+          {call.source === 'hall' && call.role_confidence === 'low' && (
+            <div
+              id={`hall-role-low-banner-${call.call_id}`}
+              className="mt-2.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 flex items-start gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-semibold">Требует проверки: роли не разделены</div>
+                <div className="text-[11px] text-amber-800 mt-0.5">
+                  Стенограмма записана в один канал с низкой уверенностью разделения ролей Менеджер/Гость (role_confidence: low). Оценка по критериям не выставляется — проверьте запись вручную.
+                </div>
+              </div>
+            </div>
+          )}
+          {call.source === 'hall' && isHallCoverageViewer && call.hall_coverage && (
             <div
               id={`hall-coverage-pauses-${call.call_id}`}
-              className="mt-2.5 border-l-2 border-amber-400 bg-amber-50/60 px-3 py-2 text-[11px] text-slate-700 space-y-1"
+              className={`mt-2.5 rounded-lg border px-3 py-2.5 text-[11px] text-slate-700 space-y-1.5 ${
+                call.hall_coverage_incomplete || call.hall_coverage.incompleteShiftCoverage
+                  ? 'border-amber-300 bg-amber-50/70'
+                  : 'border-slate-200 bg-slate-50/70'
+              }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-slate-800">
-                  Паузы покрытия аудио (интервалы &gt;{call.hall_coverage.gapThresholdMinutes} мин без речи · вероятна подзарядка передатчика)
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-slate-900">
+                    Покрытие записи: {call.hall_coverage.coveragePct}%
+                  </span>
+                  <span className="font-mono text-slate-600 tabular-nums">
+                    ({(call.hall_coverage.coveredSeconds / 3600).toFixed(1)} ч из{' '}
+                    {(call.hall_coverage.expectedDurationSeconds / 3600).toFixed(1)} ч)
+                  </span>
+                  {(call.hall_coverage_incomplete || call.hall_coverage.incompleteShiftCoverage) && (
+                    <span className="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-100 text-amber-900 font-semibold text-[10px]">
+                      {call.hall_coverage_incomplete_label ||
+                        call.hall_coverage.incompleteLabel ||
+                        'неполное покрытие смены'}
+                    </span>
+                  )}
+                </div>
                 <span className="text-[10px] text-slate-500">
-                  Метаданные · не снижает оценку и не меняет класс
+                  Видно только управляющему/админу · не снижает оценку и не меняет класс
                 </span>
               </div>
-              {call.hall_coverage.perChannelMonitored && call.hall_coverage.channels ? (
-                <div className="space-y-0.5 tabular-nums">
-                  {call.hall_coverage.channels.manager.pauses.length > 0 && (
-                    <div>
-                      <span className="font-medium text-slate-800">Канал Менеджера</span>{' '}
-                      <span className="text-slate-500">
-                        (покрытие {call.hall_coverage.channels.manager.coveragePct}%):
-                      </span>{' '}
-                      {call.hall_coverage.channels.manager.pauses
-                        .map(
-                          (p) =>
-                            `${p.startTimecode}–${p.endTimecode} (${Math.round(p.durationSec / 60)} мин)`
-                        )
-                        .join(', ')}
-                    </div>
-                  )}
-                  {call.hall_coverage.channels.guest.pauses.length > 0 && (
-                    <div>
-                      <span className="font-medium text-slate-800">Канал Гостя</span>{' '}
-                      <span className="text-slate-500">
-                        (покрытие {call.hall_coverage.channels.guest.coveragePct}%):
-                      </span>{' '}
-                      {call.hall_coverage.channels.guest.pauses
-                        .map(
-                          (p) =>
-                            `${p.startTimecode}–${p.endTimecode} (${Math.round(p.durationSec / 60)} мин)`
-                        )
-                        .join(', ')}
-                    </div>
-                  )}
-                </div>
+              {call.hall_coverage.hasAnyPauses ? (
+                call.hall_coverage.perChannelMonitored && call.hall_coverage.channels ? (
+                  <div className="space-y-0.5 tabular-nums">
+                    {call.hall_coverage.channels.manager.pauses.length > 0 && (
+                      <div>
+                        <span className="font-medium text-slate-800">Паузы — канал Менеджера</span>{' '}
+                        <span className="text-slate-500">
+                          (покрытие {call.hall_coverage.channels.manager.coveragePct}%):
+                        </span>{' '}
+                        {call.hall_coverage.channels.manager.pauses
+                          .map(
+                            (p) =>
+                              `${p.startTimecode}–${p.endTimecode} (${Math.round(p.durationSec / 60)} мин)`
+                          )
+                          .join(', ')}
+                      </div>
+                    )}
+                    {call.hall_coverage.channels.guest.pauses.length > 0 && (
+                      <div>
+                        <span className="font-medium text-slate-800">Паузы — канал Гостя</span>{' '}
+                        <span className="text-slate-500">
+                          (покрытие {call.hall_coverage.channels.guest.coveragePct}%):
+                        </span>{' '}
+                        {call.hall_coverage.channels.guest.pauses
+                          .map(
+                            (p) =>
+                              `${p.startTimecode}–${p.endTimecode} (${Math.round(p.durationSec / 60)} мин)`
+                          )
+                          .join(', ')}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="tabular-nums">
+                    <span className="font-medium text-slate-800">Интервалы пауз (&gt;{call.hall_coverage.gapThresholdMinutes} мин): </span>
+                    {call.hall_coverage.pauses
+                      .map(
+                        (p) =>
+                          `${p.startTimecode}–${p.endTimecode} (${Math.round(p.durationSec / 60)} мин)`
+                      )
+                      .join(', ')}
+                  </div>
+                )
               ) : (
-                <div className="tabular-nums">
-                  {call.hall_coverage.pauses
-                    .map(
-                      (p) =>
-                        `${p.startTimecode}–${p.endTimecode} (${Math.round(p.durationSec / 60)} мин)`
-                    )
-                    .join(', ')}
+                <div className="text-slate-500">
+                  Непрерывных пауз покрытия длиннее {call.hall_coverage.gapThresholdMinutes} мин не обнаружено.
                 </div>
               )}
+            </div>
+          )}
+          {call.source === 'hall' && call.hall_consultation && (
+            <div
+              id={`hall-consultation-card-${call.call_id}`}
+              className="mt-3 rounded-xl border border-slate-200 bg-white p-3.5 text-xs text-slate-700 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-bold text-slate-900">Консультация в зале</span>
+                  {hallClassMeta && (
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold ${hallClassMeta.badgeClass}`}
+                    >
+                      <span className={`w-1.5 h-1.5 rounded-full ${hallClassMeta.dotClass}`} />
+                      {hallClassMeta.code} — {hallClassMeta.label}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-slate-500">
+                  {call.hall_consultation.manager_name &&
+                    call.hall_consultation.manager_name !== 'не указано' && (
+                      <span>Менеджер: <strong className="text-slate-800">{call.hall_consultation.manager_name}</strong></span>
+                    )}
+                  {typeof call.hall_consultation.overall_score === 'number' && (
+                    <span className="font-mono font-bold text-slate-900">
+                      Итоговый балл: {call.hall_consultation.overall_score}/10
+                    </span>
+                  )}
+                  <span>
+                    Роли:{' '}
+                    {call.hall_consultation.role_confidence === 'high'
+                      ? 'высокая точность'
+                      : call.hall_consultation.role_confidence === 'medium'
+                      ? 'средняя точность'
+                      : 'требует проверки'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Выделенные ключевые блоки: Итог консультации и Персональные детали */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                <div className="rounded-lg border border-emerald-200/80 bg-emerald-50/40 p-2.5">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 mb-0.5">
+                    Итог консультации
+                  </div>
+                  <div className="text-xs font-semibold text-slate-900">
+                    {call.hall_consultation.summary.consultation_outcome || 'не озвучено'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-indigo-200/80 bg-indigo-50/40 p-2.5">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-indigo-800 mb-0.5">
+                    Персональные детали (для мастера и CRM)
+                  </div>
+                  <div className="text-xs text-slate-800">
+                    {call.hall_consultation.summary.personal_details || 'не озвучено'}
+                  </div>
+                </div>
+              </div>
+
+              {/* Остальные параметры резюме (все 8 параметров блока «Консультация») */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-[11px] bg-slate-50/70 rounded-lg p-2.5 border border-slate-100">
+                <div>
+                  <span className="font-medium text-slate-500">1. Услуга / интерес гостя: </span>
+                  <span className="text-slate-800">{call.hall_consultation.summary.service_interest || 'не озвучено'}</span>
+                </div>
+                <div>
+                  <span className="font-medium text-slate-500">2. Возражения и сомнения: </span>
+                  <span className="text-slate-800">{call.hall_consultation.summary.objections || 'не озвучено'}</span>
+                </div>
+                <div>
+                  <span className="font-medium text-slate-500">3. Что пообещал менеджер: </span>
+                  <span className="text-slate-800">{call.hall_consultation.summary.manager_promises || '—'}</span>
+                </div>
+                <div>
+                  <span className="font-medium text-slate-500">4. Упомянутые услуги и цены: </span>
+                  <span className="text-slate-800">{call.hall_consultation.summary.mentioned_services_prices || 'не озвучено'}</span>
+                </div>
+                <div>
+                  <span className="font-medium text-slate-500">5. Предложенные допы: </span>
+                  <span className="text-slate-800">{call.hall_consultation.summary.offered_upsells || 'не озвучено'}</span>
+                </div>
+                <div>
+                  <span className="font-medium text-slate-500">6. Настроение гостя: </span>
+                  <span className="text-slate-800">{call.hall_consultation.summary.guest_mood || 'не озвучено'}</span>
+                </div>
+              </div>
+
+              {/* Критерии K1–K8 с баллами и цитатами с таймкодом и ролью */}
+              {Array.isArray(call.hall_consultation.criteria) && call.hall_consultation.criteria.length > 0 && (
+                <div className="border-t border-slate-200 pt-2.5 space-y-2" id={`hall-criteria-k1-k8-${call.call_id}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                      Критерии зальной консультации (K1–K8)
+                    </span>
+                    <span className="text-[10px] text-slate-500">
+                      Цитаты с привязкой к роли и таймкоду стенограммы
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {call.hall_consultation.criteria.map((crit) => {
+                      const rawQuote = (crit.quote || '').trim();
+                      // Поиск таймкода и роли в стенограмме, если в самой цитате их нет
+                      let quoteTimecode: string | null = null;
+                      let quoteRole: string | null = null;
+                      if (rawQuote) {
+                        const directTc = rawQuote.match(/(\[\d{1,3}:\d{2}(?::\d{2})?\])/);
+                        if (directTc) quoteTimecode = directTc[1];
+                        const directRole = rawQuote.match(/\b(Менеджер|Гость):/i);
+                        if (directRole) quoteRole = directRole[1];
+                        if (!quoteTimecode || !quoteRole) {
+                          const normQ = rawQuote.toLowerCase().replace(/[«»"']/g, '').slice(0, 40);
+                          const matchedLine = parsedTranscriptLines.find((l) =>
+                            l.toLowerCase().includes(normQ)
+                          );
+                          if (matchedLine) {
+                            const lineTc = matchedLine.match(/^(\[\d{1,3}:\d{2}(?::\d{2})?\])/);
+                            const lineRole = matchedLine.match(/\b(Менеджер|Гость):/i);
+                            if (!quoteTimecode && lineTc) quoteTimecode = lineTc[1];
+                            if (!quoteRole && lineRole) quoteRole = lineRole[1];
+                          }
+                        }
+                      }
+                      const scoreVal = typeof crit.score === 'number' ? crit.score : null;
+                      const scoreBadgeClass =
+                        scoreVal === null
+                          ? 'bg-slate-100 text-slate-600 border-slate-200'
+                          : scoreVal >= 8
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : scoreVal >= 5
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-rose-50 text-rose-800 border-rose-200';
+                      return (
+                        <div
+                          key={crit.id}
+                          className="rounded-lg border border-slate-200/80 bg-slate-50/40 p-2.5 space-y-1"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="text-[11px] font-semibold text-slate-900">
+                              <span className="font-mono text-slate-500 mr-1">{crit.id}</span>
+                              {crit.name}
+                            </div>
+                            <span className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border shrink-0 ${scoreBadgeClass}`}>
+                              {scoreVal !== null ? `${scoreVal}/10` : 'н/п'}
+                            </span>
+                          </div>
+                          {crit.comment && (
+                            <p className="text-[11px] text-slate-600 leading-snug">{crit.comment}</p>
+                          )}
+                          {rawQuote && (
+                            <div className="text-[10.5px] text-slate-700 bg-white border border-slate-200/70 rounded px-2 py-1 italic">
+                              {(quoteTimecode || quoteRole) && (
+                                <span className="not-italic font-mono text-[10px] text-slate-500 mr-1.5">
+                                  {quoteTimecode ? `${quoteTimecode} ` : ''}
+                                  {quoteRole ? `${quoteRole}:` : ''}
+                                </span>
+                              )}
+                              «{rawQuote}»
+                            </div>
+                          )}
+                          {crit.requires_verification && (
+                            <div className="text-[10px] font-semibold text-amber-800 inline-flex items-center gap-1">
+                              <AlertTriangle className="w-3 h-3 text-amber-600" />
+                              Требует проверки (цитата не подтверждена)
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {call.hall_consultation.mistakes.length > 0 && (
+                <div className="border-t border-slate-200 pt-2 space-y-1">
+                  <div className="text-[11px] font-semibold text-rose-700">
+                    Замечания аудитора ({call.hall_consultation.mistakes.length}):
+                  </div>
+                  {call.hall_consultation.mistakes.map((m, idx) => (
+                    <div key={idx} className="text-[11px] text-slate-700">
+                      <span className="font-medium text-slate-900">{m.title}</span>
+                      {m.quote ? <span className="text-slate-500"> · «{m.quote}»</span> : null}
+                      {m.fix ? <span className="text-emerald-700"> → {m.fix}</span> : null}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* 152-ФЗ регламентная строка хранения (динамически из TTL-настроек/ENV) */}
+              <div
+                id={`hall-ttl-reglament-${call.call_id}`}
+                className="border-t border-slate-200 pt-2 text-[10.5px] text-slate-500 flex items-center gap-1.5"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span>152-ФЗ: {ttlReglamentText}.</span>
+              </div>
             </div>
           )}
         </div>
@@ -3811,16 +4144,44 @@ export function CallDetails({
                   </a>
                 )}
                 {canDecryptS3Original && (
-                  <button
-                    type="button"
-                    onClick={handleDownloadDecryptedOriginalS3}
-                    disabled={downloadingOriginalS3}
-                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200/80 rounded-md transition-colors disabled:opacity-60"
-                    title="Расшифровать AES-256-GCM оригинал из S3 (.enc) — только админ/управляющий"
-                  >
-                    <Lock className="w-3 h-3" />
-                    {downloadingOriginalS3 ? 'Расшифровка…' : 'Оригинал S3 (.enc)'}
-                  </button>
+                  <>
+                    {call.source === 'hall' && call.hall_pair_tracks?.rx1?.archiveS3Key && (
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadDecryptedOriginalS3('rx1')}
+                        disabled={downloadingOriginalS3}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200/80 rounded-md transition-colors disabled:opacity-60"
+                        title="Расшифровать AES-256-GCM оригинал трека менеджера (pc-rx1) из S3 — только админ/управляющий"
+                      >
+                        <Lock className="w-3 h-3" />
+                        {downloadingOriginalS3 ? 'Расшифровка…' : 'Оригинал rx1 (.enc)'}
+                      </button>
+                    )}
+                    {call.source === 'hall' && call.hall_pair_tracks?.rx2?.archiveS3Key && (
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadDecryptedOriginalS3('rx2')}
+                        disabled={downloadingOriginalS3}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200/80 rounded-md transition-colors disabled:opacity-60"
+                        title="Расшифровать AES-256-GCM оригинал трека стойки/гостя (pc-rx2) из S3 — только админ/управляющий"
+                      >
+                        <Lock className="w-3 h-3" />
+                        {downloadingOriginalS3 ? 'Расшифровка…' : 'Оригинал rx2 (.enc)'}
+                      </button>
+                    )}
+                    {(!call.hall_pair_tracks?.rx1?.archiveS3Key && !call.hall_pair_tracks?.rx2?.archiveS3Key) && (
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadDecryptedOriginalS3()}
+                        disabled={downloadingOriginalS3}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200/80 rounded-md transition-colors disabled:opacity-60"
+                        title="Расшифровать AES-256-GCM оригинал из S3 (.enc) — только админ/управляющий"
+                      >
+                        <Lock className="w-3 h-3" />
+                        {downloadingOriginalS3 ? 'Расшифровка…' : 'Оригинал S3 (.enc)'}
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             </div>
@@ -3831,7 +4192,7 @@ export function CallDetails({
                 <div>
                   <div className="font-semibold">Аудиозапись удалена по регламенту</div>
                   <div className="text-[11px] text-amber-700 mt-0.5">
-                    Срок хранения аудиозаписи (30 дней) истек. Запись безвозвратно удалена из хранилища в соответствии с 152-ФЗ.
+                    Срок хранения аудиозаписи истёк ({ttlReglamentText}). Запись безвозвратно удалена из хранилища в соответствии с 152-ФЗ.
                   </div>
                 </div>
               </div>
@@ -3876,17 +4237,22 @@ export function CallDetails({
                   </div>
                 )}
                 <div className="text-[10px] text-slate-400">
-                  * Запись хранится не более 30 дней, затем автоматически очищается ежедневным фоновым заданием.
+                  * 152-ФЗ регламент: {ttlReglamentText}.
                 </div>
               </div>
             ) : (
-              <div className="text-xs text-slate-400 italic">Аудиозапись не прикреплена</div>
+              <div className="space-y-1">
+                <div className="text-xs text-slate-400 italic">Аудиозапись не прикреплена</div>
+                {call.source === 'hall' && (
+                  <div className="text-[10px] text-slate-400">* 152-ФЗ регламент: {ttlReglamentText}.</div>
+                )}
+              </div>
             )}
           </div>
 
           {/* Transcript / Privacy Restriction */}
           <div className="border border-slate-100 rounded-xl flex flex-col h-[400px]">
-            <div className="p-3.5 border-b border-slate-100 bg-slate-50/50 flex items-center justify-between gap-2">
+            <div className="p-3.5 border-b border-slate-100 bg-slate-50/50 flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2 min-w-0">
                 <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
                   <MessageSquare className="w-4 h-4 text-slate-400" /> Стенограмма разговора
@@ -3901,9 +4267,41 @@ export function CallDetails({
                   </span>
                 )}
               </div>
-              <span className="text-[11px] font-mono font-semibold text-slate-500 shrink-0">
-                {getSttEngineDisplayName(call.transcription_engine)}
-              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                {isHallPcPair && (
+                  <div
+                    className="inline-flex rounded-md border border-slate-200 bg-white p-0.5 text-[10px] font-semibold"
+                    role="group"
+                    aria-label="Режим отображения парных треков rx1/rx2"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setHallTranscriptLayout('interleaved')}
+                      className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                        hallTranscriptLayout === 'interleaved'
+                          ? 'bg-slate-800 text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      Чередование
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHallTranscriptLayout('columns')}
+                      className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                        hallTranscriptLayout === 'columns'
+                          ? 'bg-slate-800 text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      2 колонки (rx1 / rx2)
+                    </button>
+                  </div>
+                )}
+                <span className="text-[11px] font-mono font-semibold text-slate-500 shrink-0">
+                  {getSttEngineDisplayName(call.transcription_engine)}
+                </span>
+              </div>
             </div>
 
             {call.transcript_incomplete && userRole !== 'viewer' && (
@@ -3942,18 +4340,115 @@ export function CallDetails({
                   <div className="h-full flex items-center justify-center text-slate-400 text-xs">
                     Стенограмма отсутствует
                   </div>
+                ) : isHallPcPair && hallTranscriptLayout === 'columns' ? (
+                  <div className="space-y-2" id={`hall-transcript-columns-${call.call_id}`}>
+                    <div className="grid grid-cols-2 gap-3 pb-1.5 border-b border-slate-200 text-[10px] font-bold uppercase tracking-wider text-slate-500 sticky top-0 bg-white/95 z-10 py-1">
+                      <div>Менеджер · pc-rx1</div>
+                      <div>Гость / стойка · pc-rx2</div>
+                    </div>
+                    {parsedTranscriptLines.map((line, idx) => {
+                      const tcMatch = line.match(/^(\[\d{1,3}:\d{2}(?::\d{2})?\])\s*(.*)$/);
+                      const timecode = tcMatch ? tcMatch[1] : null;
+                      const body = tcMatch ? tcMatch[2] : line;
+                      const offsetSec = timecode ? parseTimecodeToSeconds(timecode) : null;
+                      const wallClock = formatHallUtteranceWallClock(effectiveCallIso, offsetSec, effectiveTimeZone);
+
+                      if (isHallUnrecognizedSegmentLine(body)) {
+                        return (
+                          <div
+                            key={idx}
+                            className="py-1 text-center text-[11px] italic text-slate-400 border-y border-dashed border-slate-200/80"
+                          >
+                            {timecode && <span className="font-mono not-italic text-[10px] mr-1.5">{timecode}</span>}
+                            <span>{body}</span>
+                          </div>
+                        );
+                      }
+
+                      const isManager =
+                        /^Менеджер:/i.test(body) ||
+                        /^Администратор:/i.test(body) ||
+                        /^Оператор:/i.test(body);
+                      const cleanLine = body.replace(
+                        /^(Менеджер:|Клиент:|Гость:|Администратор:|Оператор:|Автоинформатор:|Неизвестный:)\s*/i,
+                        ''
+                      );
+
+                      return (
+                        <div key={idx} className="grid grid-cols-2 gap-3 items-start group">
+                          <div>
+                            {isManager && (
+                              <div className="space-y-0.5">
+                                {timecode && (
+                                  <span
+                                    className="font-mono text-[10px] text-slate-400 inline-flex items-center gap-1"
+                                    title={wallClock ? `Локальное время салона (${effectiveTimeZone}): ${wallClock}` : undefined}
+                                  >
+                                    <span>{timecode}</span>
+                                    {wallClock && (
+                                      <span className="opacity-0 group-hover:opacity-100 transition-opacity text-slate-500">
+                                        · {wallClock}
+                                      </span>
+                                    )}
+                                  </span>
+                                )}
+                                <div className="p-2 rounded-lg text-xs leading-relaxed bg-indigo-50 border border-indigo-200/70 text-slate-800">
+                                  {cleanLine}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                          <div>
+                            {!isManager && (
+                              <div className="space-y-0.5">
+                                {timecode && (
+                                  <span
+                                    className="font-mono text-[10px] text-slate-400 inline-flex items-center gap-1"
+                                    title={wallClock ? `Локальное время салона (${effectiveTimeZone}): ${wallClock}` : undefined}
+                                  >
+                                    <span>{timecode}</span>
+                                    {wallClock && (
+                                      <span className="opacity-0 group-hover:opacity-100 transition-opacity text-slate-500">
+                                        · {wallClock}
+                                      </span>
+                                    )}
+                                  </span>
+                                )}
+                                <div className="p-2 rounded-lg text-xs leading-relaxed bg-white border border-slate-200 text-slate-800">
+                                  {cleanLine}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 ) : (
                   parsedTranscriptLines.map((line, idx) => {
                     const tcMatch = line.match(/^(\[\d{1,3}:\d{2}(?::\d{2})?\])\s*(.*)$/);
                     const timecode = tcMatch ? tcMatch[1] : null;
                     const body = tcMatch ? tcMatch[2] : line;
+                    const offsetSec = timecode && call.source === 'hall' ? parseTimecodeToSeconds(timecode) : null;
+                    const wallClock =
+                      call.source === 'hall'
+                        ? formatHallUtteranceWallClock(effectiveCallIso, offsetSec, effectiveTimeZone)
+                        : null;
 
-                    if (/сегмент\s+\d+\s+не\s+расшифрован/i.test(body)) {
+                    // Маркеры «сегмент N не расшифрован» — серый курсив, без принадлежности к репликам
+                    if (isHallUnrecognizedSegmentLine(body)) {
                       return (
-                        <div key={idx} className="flex flex-col items-center my-1.5">
-                          <div className="px-3 py-1.5 rounded-lg text-[11px] font-medium bg-amber-50 border border-amber-200 text-amber-900 flex items-center gap-1.5 max-w-[95%]">
-                            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                            {timecode && <span className="font-mono text-[10px] text-amber-700">{timecode}</span>}
+                        <div key={idx} className="flex items-center justify-center my-1.5">
+                          <div className="px-3 py-1 text-[11px] italic text-slate-500 border-y border-dashed border-slate-200 flex items-center gap-1.5 max-w-[95%]">
+                            {timecode && (
+                              <span
+                                className="font-mono not-italic text-[10px] text-slate-400"
+                                title={wallClock ? `Локальное время салона (${effectiveTimeZone}): ${wallClock}` : undefined}
+                              >
+                                {timecode}
+                                {wallClock ? ` · ${wallClock}` : ''}
+                              </span>
+                            )}
                             <span>{body}</span>
                           </div>
                         </div>
@@ -3973,6 +4468,11 @@ export function CallDetails({
                       body.match(
                         /^(Менеджер:|Клиент:|Гость:|Администратор:|Оператор:|Автоинформатор:|Неизвестный:)/i
                       )?.[0] || 'Неизвестный:';
+                    const roleDisplay = isHallPcPair
+                      ? isManager
+                        ? 'Менеджер · pc-rx1'
+                        : 'Гость · pc-rx2'
+                      : speakerLabel.replace(':', '');
 
                     if (isIvr) {
                       return (
@@ -3990,11 +4490,23 @@ export function CallDetails({
                     return (
                       <div 
                         key={idx} 
-                        className={`flex flex-col max-w-[85%] ${isManager ? 'ml-auto items-end' : 'mr-auto items-start'}`}
+                        className={`group flex flex-col max-w-[85%] ${isManager ? 'ml-auto items-end' : 'mr-auto items-start'}`}
                       >
                         <span className="text-[10px] font-medium text-slate-400 mb-0.5 flex items-center gap-1.5">
-                          {timecode && <span className="font-mono text-[10px] text-slate-400">{timecode}</span>}
-                          <span className="capitalize">{speakerLabel.replace(':', '')}</span>
+                          {timecode && (
+                            <span
+                              className="font-mono text-[10px] text-slate-400 inline-flex items-center gap-1"
+                              title={wallClock ? `Локальное время салона (${effectiveTimeZone}): ${wallClock}` : undefined}
+                            >
+                              <span>{timecode}</span>
+                              {wallClock && (
+                                <span className="opacity-0 group-hover:opacity-100 transition-opacity text-slate-500">
+                                  · {wallClock}
+                                </span>
+                              )}
+                            </span>
+                          )}
+                          <span className="capitalize">{roleDisplay}</span>
                         </span>
                         <div className={`p-2.5 rounded-xl text-xs leading-relaxed ${
                           isManager 

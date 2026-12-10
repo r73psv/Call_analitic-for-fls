@@ -97,7 +97,8 @@ consentsRouter.get('/', requireRole(['admin', 'manager']), async (req: Request, 
           (c.client_phone_masked && c.client_phone_masked.toLowerCase().includes(search)) ||
           (c.consent_id && c.consent_id.toLowerCase().includes(search)) ||
           (c.consent_method && c.consent_method.toLowerCase().includes(search)) ||
-          (c.call_id_origin && c.call_id_origin.toLowerCase().includes(search))
+          (c.call_id_origin && c.call_id_origin.toLowerCase().includes(search)) ||
+          (c.hall_id && c.hall_id.toLowerCase().includes(search))
       );
     }
 
@@ -239,20 +240,26 @@ consentsRouter.post('/', requireRole(['admin']), async (req: Request, res: Respo
   }
 });
 
-// POST /api/consents/:id/revoke — Отзыв согласия
+// POST /api/consents/:id/revoke — Отзыв согласия (телефон + зал, включая удаление аудио из S3)
 consentsRouter.post('/:id/revoke', requireRole(['admin']), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    await revokeConsent(id);
+    const deletion = await revokeConsent(id);
 
     await logAccess(
       getCurrentUserRole(req),
       'consent_revoke',
-      `Отзыв согласия ${id} и удаление данных 152-ФЗ`,
+      `Отзыв согласия ${id} и удаление данных 152-ФЗ (записей: ${deletion.deletedCallsCount}, зал: ${deletion.deletedHallCallsCount}, S3: ${deletion.deletedS3Keys.length})`,
       req.ip || '127.0.0.1'
     );
 
-    res.json({ status: 'revoked', data_deleted: true });
+    res.json({
+      status: 'revoked',
+      data_deleted: true,
+      deleted_calls_count: deletion.deletedCallsCount,
+      deleted_hall_calls_count: deletion.deletedHallCallsCount,
+      deleted_s3_keys_count: deletion.deletedS3Keys.length,
+    });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }

@@ -36,6 +36,7 @@ import {
   ASR_404_POST_RECOVERY_RESET_MINUTES,
   ASR_SERVICE_UNAVAILABLE_STATUS_LABEL,
   ASR_CLIENT_FRIENDLY_WAITING_TEXT,
+  getAsrSilenceProbeIntervalMs,
 } from './src/services/gigaam-asr.js';
 import {
   savePendingTranscriptionAudio,
@@ -47,7 +48,7 @@ import {
   getArchiveS3Client,
   probeAndConfigureHallBucketProtection,
 } from './src/services/s3-archive.js';
-import { analyzeWithRetry, getGigaChatQueueStatus, extractEssenceDetails, formatSummaryWithEssence, generateNextStepsWithAI, isMasterNameValid, clarifyCallContextWithGigaChat, extractStructuredCallSummary, extractCallEvaluation, harmonizeMistakesAndEvaluation, filterOutdatedReminderMistakes, reconcileMistakesWithCriteria, generateLocalFallbackAnalysis, clearCrmMastersCache } from './src/services/gigachat.js';
+import { analyzeWithRetry, getGigaChatQueueStatus, extractEssenceDetails, formatSummaryWithEssence, generateNextStepsWithAI, isMasterNameValid, clarifyCallContextWithGigaChat, extractStructuredCallSummary, extractCallEvaluation, harmonizeMistakesAndEvaluation, filterOutdatedReminderMistakes, reconcileMistakesWithCriteria, generateLocalFallbackAnalysis, generateLocalHallFallbackAnalysis, clearCrmMastersCache } from './src/services/gigachat.js';
 import { clearYclientsCache, fetchYclientsMasters, isYclientsDailySyncDue, normalizeYclientsSyncTime, getYclientsMastersSyncStatus, getEffectiveYclientsConfig, getPersistedYclientsMasterNames } from './src/services/yclients.js';
 import { matchMasterToYclientsList } from './src/services/masterMatcher.js';
 import { detectSalonTheme, resolveSalonName, LOGIN_FORM_TITLE } from './src/services/salonBranding.js';
@@ -84,8 +85,15 @@ import {
   setHallTrackArchiveKey,
   releaseExpiredWaitingHallPairs,
 } from './src/routes/hall.js';
-import { runHallInboxPollCycle } from './src/services/hallInboxPoller.js';
-import { HALL_INBOX_POLL_INTERVAL_MS, HALL_MISSING_PAIR_NOTE, getHallInboxPrefix, getHallRuntimeLimits } from './src/services/hallAudioIngestion.js';
+import { runHallInboxPollCycle, getHallInboxPollerState } from './src/services/hallInboxPoller.js';
+import {
+  HALL_MISSING_PAIR_NOTE,
+  getHallDefaultId,
+  getHallInboxPollIntervalMs,
+  getHallInboxPrefix,
+  getHallRuntimeLimits,
+  getTtlPolicyDays,
+} from './src/services/hallAudioIngestion.js';
 import { createHallSequentialPipelineQueue } from './src/services/hallPipelineQueue.js';
 import {
   aggregateDailyCallsReport,
@@ -908,7 +916,7 @@ async function executeSingleModelAttempt(
 
 const PENDING_ASR_RETRY_DELAY_MS = 12 * 60 * 1000; // 12 минут (окно 10–15 мин)
 const PENDING_ASR_MAX_DEFERRED_ATTEMPTS = 5;
-const ASR_HEALTHCHECK_INTERVAL_MS = 60 * 60 * 1000; // 1 час — фоновая проверка 1-сек silence WAV
+const ASR_HEALTHCHECK_INTERVAL_MS = getAsrSilenceProbeIntervalMs(); // По умолчанию 60 мин (ASR_SILENCE_PROBE_MINUTES) — фоновая проверка 1-сек silence WAV
 const ASR_MODEL_ALERT_COOLDOWN_MS = 30 * 60 * 1000; // Защита от спама в VK: не чаще 1 раза в 30 мин
 const asrModelAlertLastSentAt = new Map<string, number>();
 let consecutiveAsr404Failures = 0;
@@ -1102,6 +1110,7 @@ async function analyzeCallTextOrAudio(
     source?: AudioSourceType;
     hallSource?: HallAudioSource;
     roleSource?: 'channels' | 'diarization' | 'device' | 'mixed';
+    managerName?: string;
     hallPairBuffers?: {
       rx1?: Buffer;
       rx2?: Buffer;
@@ -1679,7 +1688,14 @@ async function analyzeCallTextOrAudio(
       }
     : {};
   const hallContext =
-    options?.source === 'hall' ? { isHall: true, coverage: hallCoverage } : undefined;
+    options?.source === 'hall'
+      ? {
+          isHall: true,
+          coverage: hallCoverage,
+          managerName: options?.managerName,
+          roleSource: hallPipelineMeta?.role_source || options?.roleSource,
+        }
+      : undefined;
 
   // 3. Select GigaChat model
   const db = readDb();
@@ -1752,6 +1768,11 @@ async function analyzeCallTextOrAudio(
       ...(usedTranscriptionEngine ? { transcription_engine: usedTranscriptionEngine } : {}),
       ...(hallPipelineMeta || {}),
       ...hallCoverageFields,
+      ...(analysis.hall_class ? { hall_class: analysis.hall_class } : {}),
+      ...(analysis.role_confidence ? { role_confidence: analysis.role_confidence } : {}),
+      ...(analysis.hall_status_label ? { hall_status_label: analysis.hall_status_label } : {}),
+      ...(analysis.hall_consultation ? { hall_consultation: analysis.hall_consultation } : {}),
+      ...(analysis.hall_class && !isMissingPairSingleTrack ? { hall_record_class: analysis.hall_class } : {}),
       ...(isMissingPairSingleTrack
         ? {
             hall_missing_pair_track: true,
@@ -1782,16 +1803,28 @@ async function analyzeCallTextOrAudio(
       throw propagated;
     }
     appendLog('error', 'gigachat', `[GigaChat FALLBACK] Анализ выполнен локальным резервом. Причина: ${fallbackReason}`);
-    const fallbackRes = generateLocalFallbackAnalysis(
-      cleanTranscript,
-      modelToUse,
-      callDurationSeconds,
-      currentSalon,
-      fallbackReason,
-      callTimestamp,
-      getPersistedYclientsMasterNames(),
-      hallContext
-    );
+    const fallbackRes =
+      options?.source === 'hall'
+        ? generateLocalHallFallbackAnalysis(
+            cleanTranscript,
+            modelToUse,
+            callDurationSeconds,
+            currentSalon,
+            fallbackReason,
+            callTimestamp,
+            getPersistedYclientsMasterNames(),
+            hallContext
+          )
+        : generateLocalFallbackAnalysis(
+            cleanTranscript,
+            modelToUse,
+            callDurationSeconds,
+            currentSalon,
+            fallbackReason,
+            callTimestamp,
+            getPersistedYclientsMasterNames(),
+            hallContext
+          );
     const isMissingPairSingleTrack = Boolean(
       options?.missingPairTrack || hallPipelineMeta?.hall_missing_pair_track
     );
@@ -1812,7 +1845,7 @@ async function analyzeCallTextOrAudio(
         structured_summary: fallbackRes.structured_summary,
         evaluation: fallbackRes.evaluation,
         criteria_scores: fallbackRes.criteria_scores,
-        promises: []
+        promises: fallbackRes.key_facts?.promises || []
       },
       trigger_phrases: [],
       recommendations: Array.isArray(fallbackRes.recommendations)
@@ -1823,6 +1856,8 @@ async function analyzeCallTextOrAudio(
       operator_comment: isMissingPairSingleTrack
         ? `${missingPairPrefix}${fallbackRes.operator_comment || ''}`.trim()
         : fallbackRes.operator_comment,
+      verification_report: fallbackRes.verification_report,
+      verification_flags: fallbackRes.verification_flags,
       summary_source: 'template',
       mistakes_source: 'template',
       feedback_source: 'template',
@@ -1831,6 +1866,11 @@ async function analyzeCallTextOrAudio(
       ...(usedTranscriptionEngine ? { transcription_engine: usedTranscriptionEngine } : {}),
       ...(hallPipelineMeta || {}),
       ...hallCoverageFields,
+      ...(fallbackRes.hall_class ? { hall_class: fallbackRes.hall_class } : {}),
+      ...(fallbackRes.role_confidence ? { role_confidence: fallbackRes.role_confidence } : {}),
+      ...(fallbackRes.hall_status_label ? { hall_status_label: fallbackRes.hall_status_label } : {}),
+      ...(fallbackRes.hall_consultation ? { hall_consultation: fallbackRes.hall_consultation } : {}),
+      ...(fallbackRes.hall_class && !isMissingPairSingleTrack ? { hall_record_class: fallbackRes.hall_class } : {}),
       ...(isMissingPairSingleTrack
         ? {
             hall_missing_pair_track: true,
@@ -6724,6 +6764,7 @@ async function performCallReanalysis(
         source: call.source,
         hallSource: call.hall_source,
         roleSource: call.role_source,
+        managerName: call.operator_name || undefined,
         hallPairBuffers,
         missingPairTrack: isMissingPairTrack,
         onHallProgress,
@@ -7110,10 +7151,20 @@ app.get('/api/config', (req, res) => {
     },
   };
 
+  const envTtl = getTtlPolicyDays();
+  const effectiveTtlSettings = {
+    audioDays: db.config.ttlSettings?.audioDays || envTtl.audioDays,
+    transcriptDays: db.config.ttlSettings?.transcriptDays || envTtl.transcriptDays,
+    fullDeleteDays: db.config.ttlSettings?.fullDeleteDays || envTtl.fullDeleteDays,
+    accessLogDays: db.config.ttlSettings?.accessLogDays || 365,
+  };
+
   if (userRole === 'admin') {
     return res.json({
       ...db.config,
       ...sttMeta,
+      ttlSettings: effectiveTtlSettings,
+      salonTimeZone: resolveReportTimeZone(),
       salonName: getEffectiveSalonName(db.config),
     });
   }
@@ -7122,6 +7173,8 @@ app.get('/api/config', (req, res) => {
   const safeConfig = {
     ...db.config,
     ...sttMeta,
+    ttlSettings: effectiveTtlSettings,
+    salonTimeZone: resolveReportTimeZone(),
     salonName: getEffectiveSalonName(db.config),
     credentials: undefined, // strip credentials
     megafon: {
@@ -7525,9 +7578,11 @@ async function runVkDailyReport(options: {
     }
 
     const salonName = getEffectiveSalonName(db.config);
+    const hallInboxFailedCount = getHallInboxPollerState().lastPollResult?.failedCount || 0;
     const metrics = aggregateDailyCallsReport(db.calls || [], targetDate, {
       timeZone,
       salonName,
+      hallInboxFailedCount,
     });
     const message = formatVkDailyReportMessage(metrics);
 
@@ -7623,9 +7678,11 @@ app.get('/api/vk/daily-report/preview', requireRole(['admin', 'manager']), (req,
   const targetDate = rawDate || getLocalDateParts(new Date(), timeZone).dateStr;
   const db = readDb();
   const salonName = getEffectiveSalonName(db.config);
+  const hallInboxFailedCount = getHallInboxPollerState().lastPollResult?.failedCount || 0;
   const metrics = aggregateDailyCallsReport(db.calls || [], targetDate, {
     timeZone,
     salonName,
+    hallInboxFailedCount,
   });
   const message = formatVkDailyReportMessage(metrics);
   const vkCfg = db.config?.vk;
@@ -8158,22 +8215,38 @@ async function sendHallVkAlertMessage(message: string): Promise<void> {
 }
 
 function registerHallSignageConsent(call: CallRecord): void {
+  const effectiveHallId = (call.hall_id && call.hall_id.trim()) || getHallDefaultId();
   const display = call.hall_id
     ? `Зал ${call.hall_id}`
-    : `Зал (${call.device_id || call.hall_source || 'зал'})`;
+    : `Зал (${effectiveHallId})`;
   void registerConsent({
     client_phone: display,
     consent_type: 'hall_signage',
     status: 'active',
     call_id: call.call_id,
     call_date: call.started_at || call.timestamp,
-  }).catch((err: any) => {
-    appendLog(
-      'warning',
-      'compliance',
-      `[152-ФЗ] Не удалось зафиксировать согласие hall_signage для зальной записи ${call.call_id}: ${err?.message || err}`
-    );
-  });
+    hall_id: effectiveHallId,
+  })
+    .then((consent) => {
+      if (consent?.consent_id && !call.consent_id) {
+        const db = readDb();
+        const target = (db.calls || []).find((c: CallRecord) => c.call_id === call.call_id);
+        if (target && !target.consent_id) {
+          target.consent_id = consent.consent_id;
+          target.consent_status =
+            consent.status === 'expired' ? 'not_applicable' : consent.status;
+          target.consent_method = 'hall_signage';
+          writeDb(db);
+        }
+      }
+    })
+    .catch((err: any) => {
+      appendLog(
+        'warning',
+        'compliance',
+        `[152-ФЗ] Не удалось зафиксировать согласие hall_signage для зальной записи ${call.call_id}: ${err?.message || err}`
+      );
+    });
 }
 
 function releaseExpiredHallPairsNow(): number {
@@ -8270,7 +8343,9 @@ function executeHallInboxPoll() {
 let hallInboxPollTimer: NodeJS.Timeout | null = null;
 function initHallInboxPollingScheduler(): void {
   if (hallInboxPollTimer) return;
-  console.log(`[Hall S3 Inbox] Планировщик опроса ${getHallInboxPrefix()} запущен (интервал: 5 мин).`);
+  const pollIntervalMs = getHallInboxPollIntervalMs();
+  const pollIntervalMin = Math.max(1, Math.round(pollIntervalMs / 60000));
+  console.log(`[Hall S3 Inbox] Планировщик опроса ${getHallInboxPrefix()} запущен (интервал: ${pollIntervalMin} мин).`);
   setTimeout(() => {
     executeHallInboxPoll().catch((err: any) => {
       console.error('[Hall S3 Inbox] Ошибка стартового опроса:', err?.message || err);
@@ -8280,7 +8355,7 @@ function initHallInboxPollingScheduler(): void {
     executeHallInboxPoll().catch((err: any) => {
       console.error('[Hall S3 Inbox] Ошибка планового опроса:', err?.message || err);
     });
-  }, HALL_INBOX_POLL_INTERVAL_MS);
+  }, pollIntervalMs);
 }
 
 // Serve Frontend Vite bundle in production / fallback routing

@@ -105,6 +105,53 @@ export interface HallAudioCoverageReport {
   hasTimedUtterances: boolean;
 }
 
+export type HallConsultationClass = 'H-A' | 'H-B' | 'H-C' | 'H-D';
+
+export type HallRoleConfidence = 'high' | 'medium' | 'low';
+
+export type HallConsultationCriterionId = 'K1' | 'K2' | 'K3' | 'K4' | 'K5' | 'K6' | 'K7' | 'K8';
+
+export interface HallConsultationSummaryParams {
+  service_interest: string;
+  consultation_outcome: string;
+  objections: string;
+  personal_details: string;
+  manager_promises: string;
+  mentioned_services_prices: string;
+  offered_upsells: string;
+  guest_mood: string;
+}
+
+export interface HallConsultationCriterion {
+  id: HallConsultationCriterionId;
+  name?: string;
+  applicable: boolean;
+  score: number | null;
+  quote: string;
+  comment: string;
+  requires_verification?: boolean;
+}
+
+export interface HallConsultationMistake {
+  title: string;
+  quote: string;
+  fix: string;
+}
+
+export interface HallConsultationData {
+  hall_class: HallConsultationClass;
+  role_confidence: HallRoleConfidence;
+  manager_name: string;
+  status_label?: string;
+  summary: HallConsultationSummaryParams;
+  short_summary: string;
+  criteria: HallConsultationCriterion[];
+  overall_score: number | null;
+  auditor_verdict: string;
+  mistakes: HallConsultationMistake[];
+  next_steps: string[];
+}
+
 export interface HallRecorderKeyConfig {
   keyId: string;
   secretHash: string;
@@ -385,6 +432,10 @@ export interface CallRecord {
   hall_missing_pair_track?: boolean;
   hall_missing_pair_note?: string;
   hall_record_class?: string;
+  hall_class?: HallConsultationClass;
+  role_confidence?: HallRoleConfidence;
+  hall_status_label?: string;
+  hall_consultation?: HallConsultationData;
   hall_coverage?: HallAudioCoverageReport;
   hall_coverage_pct?: number;
   hall_coverage_incomplete?: boolean;
@@ -498,6 +549,7 @@ export interface ConsentRecord {
   consent_method: 'voice' | 'written' | 'digital' | 'hall_signage';
   consent_source: 'auto' | 'manual';
   call_id_origin?: string;         // ID of the originating call
+  hall_id?: string;                // Идентификатор зала / зоны (для зальных записей, 152-ФЗ)
   consent_text_version: string;    // '1.0'
   purposes: string[];              // ['quality_control', 'ai_analysis', 'loyalty_program']
   data_categories: string[];       // ['phone', 'voice', 'call_content', 'name']
@@ -658,6 +710,7 @@ export interface SystemConfig {
     fullDeleteDays: number;
     accessLogDays: number;
   };
+  salonTimeZone?: string;
   autoCleanup?: AutoCleanupSettings;
   hallRecorderAuth?: HallRecorderKeyConfig;
 }
@@ -776,6 +829,10 @@ export interface AnalysisResult {
   feedback_source?: 'model' | 'template';
   feedback_reason?: string;
   fallback_reason?: string;
+  hall_class?: HallConsultationClass;
+  role_confidence?: HallRoleConfidence;
+  hall_status_label?: string;
+  hall_consultation?: HallConsultationData;
 }
 
 export interface BatchAnalysisQueueFailedItem {

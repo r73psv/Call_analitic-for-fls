@@ -1338,3 +1338,400 @@ export async function runTwoPassVerification(
   }
   return verifiedResult;
 }
+
+// ============================================================================
+// HALL CONSULTATION VERIFIER (Зальные консультации — отдельный контур,
+// телефонный Verifier и VERIFIER_PROMPT остаются полностью неизменными)
+// ============================================================================
+
+const HALL_BOOKING_MARKER_RE =
+  /(?:записал[аи]?|записыва(?:ю|йте|емся)|запишу\s+вас|забронировал[аи]?|жду\s+вас|жд[её]м\s+вас|в\s+журнал|в\s+crm|до\s+(?:понедельника|вторника|среды|четверга|пятницы|субботы|воскресенья|завтра)|давайте\s+на\s+\d|подходит|договорились\s+на)/iu;
+
+const HALL_SLOT_DATE_TIME_RE =
+  /(?:сегодня|завтра|послезавтра|понедельник|вторник|сред[ауе]|четверг|пятниц[ауе]|суббот[ауе]|воскресень[еяю]|\b\d{1,2}\s*(?:январ|феврал|март|апрел|ма[йя]|июн|июл|август|сентябр|октябр|ноябр|декабр)[а-яё]*|\b\d{1,2}[:.]\d{2}\b|\bв\s+(?:\d{1,2}|час|два|три|четыре|пять|шесть|семь|восемь|девять|десять|одиннадцать|двенадцать|четырнадцать|пятнадцать|шестнадцать|семнадцать|восемнадцать|девятнадцать|двадцать)\b|утра|дня|вечера|полдень)/iu;
+
+const HALL_REGULAR_GUEST_CLAIM_RE =
+  /(?:постоянн[а-яё]*\s+(?:гост|клиент)|знаком[а-яё]*\s+(?:гост|клиент)|был[аи]?\s+раньше|уже\s+(?:бывал[аи]?|ходил[аи]?|посещал[аи]?|делал[аи]?|был[аи]?)|прошл[а-яё]*(?:\s+раз|\s+визит)|ранее\s+(?:посещал[аи]?|был[аи]?|обслуживал[а-яё]*)|вернул(?:ась|ся)\s+(?:после|из|снова)|снова\s+приш(?:ла|ел|ёл)|клиент\s+уже\s+обращал)/iu;
+
+const HALL_REGULAR_GUEST_TRANSCRIPT_CUE_RE =
+  /(?:в\s+прошлый\s+раз|прошл[а-яё]*\s+визит|как\s+обычно|как\s+всегда|давно\s+не\s+виделись|вернул(?:ась|ся)\s+из\s+отпуска|был[аи]?\s+в\s+отпуске|раньше\s+у\s+вас|дорого\s+у\s+вас\s+стало|у\s+вас\s+(?:же\s+)?был[аи]?|опять\s+к\s+вам|снова\s+к\s+вам|постоянн[а-яё]*\s+(?:клиент|гост)|уже\s+(?:был[аи]?|делал[аи]?)\s+у\s+вас|в\s+тот\s+раз|месяц\s+назад|два\s+месяца\s+назад|неделю\s+назад|после\s+отпуска|у\s+нас\s+уже\s+был)/iu;
+
+const HALL_NAME_STOPWORDS = new Set([
+  'Гость', 'Гостья', 'Клиент', 'Клиентка', 'Менеджер', 'Мастер', 'Администратор', 'Салон', 'Зал',
+  'Постоянный', 'Постоянная', 'Новый', 'Новая', 'Знакомый', 'Знакомая', 'Запись', 'Услуга',
+  'Стрижка', 'Окрашивание', 'Маникюр', 'Педикюр', 'Укладка', 'Уход', 'Брови', 'Ресницы',
+  'Четверг', 'Пятница', 'Суббота', 'Воскресенье', 'Понедельник', 'Вторник', 'Среда',
+  'Сегодня', 'Завтра', 'Отпуск', 'Скидка', 'Цена', 'Стоимость', 'Итог', 'Персональные',
+  'Детали', 'Имя', 'Нет', 'Не', 'Да', 'Без', 'Для', 'При', 'После', 'Ранее', 'Уже',
+]);
+
+function stripHallTranscriptTimecodes(transcript: string): string {
+  return String(transcript || '')
+    .split('\n')
+    .map((line) => line.replace(/^\[\d{1,3}:\d{2}(?::\d{2})?\]\s*/g, '').trim())
+    .filter((line) => line && !/^\[?\s*сегмент\s+\d+\s+не\s+расшифрован\s*\]?$/i.test(line))
+    .join('\n');
+}
+
+function levenshteinDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const dp: number[] = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const temp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  return dp[b.length];
+}
+
+/**
+ * Проверяет наличие слова/имени (например, «Марина», «Виктория») в стенограмме
+ * с допуском на падежные окончания и ASR-искажения (1 буква / основа >= 4 символов).
+ */
+function hasAsrTolerantWordInTranscript(normTranscript: string, token: string): boolean {
+  const normTok = normalizeForQuoteMatch(token);
+  if (!normTok || normTok.length < 2) return true;
+  if (normTranscript.includes(normTok)) return true;
+
+  const tWords = normTranscript.split(' ').filter(Boolean);
+  const stemLen = normTok.length >= 6 ? normTok.length - 2 : normTok.length >= 4 ? normTok.length - 1 : normTok.length;
+  const stem = normTok.slice(0, Math.max(3, stemLen));
+
+  for (const tw of tWords) {
+    if (tw === normTok) return true;
+    if (stem.length >= 4 && tw.startsWith(stem)) return true;
+    if (normTok.length >= 4 && tw.length >= 4) {
+      const maxDist = normTok.length >= 7 ? 2 : 1;
+      if (Math.abs(tw.length - normTok.length) <= maxDist && levenshteinDistance(normTok, tw) <= maxDist) {
+        return true;
+      }
+      // Сравнение основ длиной >= 4 с допуском 1 искажения (например, «Марина» <-> «Морине»)
+      const twStem = tw.slice(0, Math.min(tw.length, stem.length));
+      if (stem.length >= 4 && twStem.length >= 4 && levenshteinDistance(stem, twStem) <= 1) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function findMatchingTranscriptLine(cleanTranscript: string, predicate: (line: string) => boolean): string | null {
+  const lines = cleanTranscript
+    .split('\n')
+    .map((l) => l.replace(/^(?:менеджер|гость|клиент|администратор|оператор)\s*:\s*/i, '').trim())
+    .filter((l) => l.length >= 2);
+  for (const line of lines) {
+    if (predicate(line)) return line;
+  }
+  return null;
+}
+
+function extractQuotedFragments(text: string): string[] {
+  const quotes: string[] = [];
+  const re = /[«"„]([^»"“]{3,160})[»"“]/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const q = m[1].trim();
+    if (q.length >= 3) quotes.push(q);
+  }
+  return quotes;
+}
+
+/**
+ * Независимый верификатор для зальных консультаций (Hall Verifier).
+ * Проверяет:
+ * 1) Синтез-поле «Итог консультации» (`consultation_outcome`) по составным фактам
+ *    (маркер записи «записала»/«записывайте» + упоминание мастера/даты/времени).
+ * 2) Параметр «Персональные детали» (`personal_details`): имена гостя и мастера с допуском
+ *    на ASR-искажения (через `hasSoftSubstringCoverage` и нечёткое сравнение слов).
+ * 3) Утверждение «гость постоянный / был раньше» — подтверждается ТОЛЬКО прямой цитатой
+ *    или прямым речевым маркером из стенограммы; без подтверждения → `unconfirmed`.
+ * 4) Цитаты критериев K1–K8 на фактическое присутствие в стенограмме.
+ */
+export function verifyHallConsultation(
+  transcript: string,
+  draft: AnalysisResult,
+  options?: { allowedMasters?: string[] }
+): AnalysisResult {
+  const hall = draft.hall_consultation;
+  if (!hall) return draft;
+
+  const cleanTranscript = stripHallTranscriptTimecodes(transcript || draft.formatted_transcript || '');
+  const normTranscript = normalizeForQuoteMatch(cleanTranscript);
+
+  const fields: VerifierField[] = [];
+  const flags: string[] = [...(draft.verification_flags || [])];
+  const criteriaFlags: string[] = [...(draft.verification_report?.criteria_flags || [])];
+  const criteriaItems: CriteriaVerificationItem[] = [];
+  let caughtQuotes = 0;
+
+  // 1. Синтез-поле «Итог консультации» (consultation_outcome)
+  const outcomeDraft = hall.summary?.consultation_outcome || '';
+  const claimsBooking =
+    hall.hall_class === 'H-D' ||
+    /запись\s+оформлена|оформлена\s+запись|записан[ао]?/i.test(outcomeDraft);
+
+  if (hall.hall_class === 'H-A' || isAbsenceValue(outcomeDraft)) {
+    fields.push({
+      field: 'consultation_outcome',
+      draft_value: outcomeDraft || 'не озвучено',
+      verdict: 'confirmed',
+      quote: null,
+      corrected_value: null,
+    });
+  } else if (claimsBooking) {
+    const bookingLine = findMatchingTranscriptLine(cleanTranscript, (l) => HALL_BOOKING_MARKER_RE.test(l));
+    const hasSlotInTranscript =
+      HALL_SLOT_DATE_TIME_RE.test(cleanTranscript) ||
+      /(?:к|у)\s+[А-ЯЁ][а-яё]{2,}/u.test(cleanTranscript) ||
+      Boolean(
+        options?.allowedMasters?.some((m) => m && hasAsrTolerantWordInTranscript(normTranscript, m))
+      );
+
+    if (bookingLine) {
+      const slotLine = hasSlotInTranscript
+        ? findMatchingTranscriptLine(cleanTranscript, (l) => HALL_SLOT_DATE_TIME_RE.test(l))
+        : null;
+      const supportQuote =
+        slotLine && slotLine !== bookingLine ? `${bookingLine} | ${slotLine}` : bookingLine;
+      fields.push({
+        field: 'consultation_outcome',
+        draft_value: outcomeDraft,
+        verdict: 'confirmed',
+        quote: supportQuote,
+        corrected_value: null,
+      });
+    } else {
+      fields.push({
+        field: 'consultation_outcome',
+        draft_value: outcomeDraft,
+        verdict: 'unconfirmed',
+        quote: null,
+        corrected_value: null,
+      });
+      flags.push('consultation_outcome');
+      caughtQuotes++;
+    }
+  } else {
+    const synthQuote = findSynthesisSupportQuoteInTranscript(cleanTranscript, outcomeDraft);
+    fields.push({
+      field: 'consultation_outcome',
+      draft_value: outcomeDraft,
+      verdict: 'confirmed',
+      quote: synthQuote,
+      corrected_value: null,
+    });
+  }
+
+  // 2. Параметр «Персональные детали» (имя гостя / имя мастера — допуск на ASR-искажения через hasSoftSubstringCoverage + fuzzy word match)
+  const personalDraft = hall.summary?.personal_details || '';
+  if (!isAbsenceValue(personalDraft)) {
+    const normPersonal = normalizeForQuoteMatch(personalDraft);
+    const hasSoft =
+      isQuotePresentInTranscript(cleanTranscript, personalDraft) ||
+      hasSoftSubstringCoverage(normTranscript, normPersonal, 0.65, 2);
+
+    // Извлекаем имена собственные (после «гость/гостья/мастер/имя», в начале вида «Марина — ...» или в середине текста)
+    const properNames = new Set<string>();
+    const explicitNameRe = /(?:имя|гост(?:ья|ью|ь|я|ю)|клиент(?:ка|ку|а)?|мастер[ау]?|к|у)\s+([А-ЯЁ][а-яё]{2,})/giu;
+    let em: RegExpExecArray | null;
+    while ((em = explicitNameRe.exec(personalDraft)) !== null) {
+      if (!HALL_NAME_STOPWORDS.has(em[1])) properNames.add(em[1]);
+    }
+    const leadingNameMatch = personalDraft.trim().match(/^([А-ЯЁ][а-яё]{2,})(?:\s*[,—–-]|$)/u);
+    if (leadingNameMatch && !HALL_NAME_STOPWORDS.has(leadingNameMatch[1])) {
+      properNames.add(leadingNameMatch[1]);
+    }
+    const anyCapRe = /(?:^|[\s,;(«"])([А-ЯЁ][а-яё]{2,})\b/gu;
+    let cm: RegExpExecArray | null;
+    while ((cm = anyCapRe.exec(personalDraft)) !== null) {
+      const candidate = cm[1];
+      if (!HALL_NAME_STOPWORDS.has(candidate) && cm.index > 0) {
+        properNames.add(candidate);
+      }
+    }
+
+    const nameList = Array.from(properNames);
+    const missingNames = nameList.filter((name) => !hasAsrTolerantWordInTranscript(normTranscript, name));
+
+    // Проверяем общую покрываемость токенов personal_details, если имён собственных нет
+    let contentSupported = hasSoft;
+    if (!contentSupported && nameList.length > 0) {
+      contentSupported = missingNames.length === 0;
+    } else if (!contentSupported) {
+      const tokens = normPersonal
+        .split(' ')
+        .filter((w) => w.length >= 4 && !SYNTHESIS_STOP_WORDS.has(w));
+      if (tokens.length === 0) {
+        contentSupported = true;
+      } else {
+        const hits = tokens.filter((t) => hasAsrTolerantWordInTranscript(normTranscript, t)).length;
+        contentSupported = hits / tokens.length >= 0.4;
+      }
+    }
+
+    if (missingNames.length > 0 || !contentSupported) {
+      fields.push({
+        field: 'personal_details',
+        draft_value: personalDraft,
+        verdict: 'unconfirmed',
+        quote: null,
+        corrected_value: null,
+      });
+      flags.push('personal_details');
+      caughtQuotes++;
+    } else {
+      const firstHitName = nameList[0];
+      const supportLine =
+        (firstHitName
+          ? findMatchingTranscriptLine(cleanTranscript, (l) =>
+              hasAsrTolerantWordInTranscript(normalizeForQuoteMatch(l), firstHitName)
+            )
+          : null) || findSynthesisSupportQuoteInTranscript(cleanTranscript, personalDraft);
+      fields.push({
+        field: 'personal_details',
+        draft_value: personalDraft,
+        verdict: 'confirmed',
+        quote: supportLine,
+        corrected_value: null,
+      });
+    }
+  }
+
+  // 3. Утверждение «гость постоянный / был раньше» — ТОЛЬКО при наличии прямой цитаты/доказательства в стенограмме
+  const regularClaimSources = [
+    personalDraft,
+    hall.short_summary || '',
+    hall.auditor_verdict || '',
+  ].join(' ');
+  if (HALL_REGULAR_GUEST_CLAIM_RE.test(regularClaimSources)) {
+    const quotedInClaim = extractQuotedFragments(regularClaimSources).find((q) =>
+      isQuotePresentInTranscript(cleanTranscript, q)
+    );
+    const transcriptCueLine = findMatchingTranscriptLine(cleanTranscript, (l) =>
+      HALL_REGULAR_GUEST_TRANSCRIPT_CUE_RE.test(l)
+    );
+
+    if (quotedInClaim || transcriptCueLine) {
+      fields.push({
+        field: 'personal_details_regular_guest',
+        draft_value: 'гость постоянный / был раньше',
+        verdict: 'confirmed',
+        quote: quotedInClaim || transcriptCueLine,
+        corrected_value: null,
+      });
+    } else {
+      fields.push({
+        field: 'personal_details_regular_guest',
+        draft_value: 'гость постоянный / был раньше',
+        verdict: 'unconfirmed',
+        quote: null,
+        corrected_value: null,
+      });
+      flags.push('personal_details_regular_guest');
+      caughtQuotes++;
+    }
+  }
+
+  // 4. Проверка цитат критериев K1–K8 в стенограмме (с сохранением флагов из quoteRoleGuard)
+  const updatedHallCriteria = (hall.criteria || []).map((c) => {
+    if (!c.applicable) return { ...c };
+    const q = (c.quote || '').trim();
+    if (!q || isAbsenceValue(q)) {
+      if (c.requires_verification) {
+        criteriaFlags.push(c.id);
+        criteriaItems.push({ id: c.id, verdict: 'unconfirmed', quote: null });
+      }
+      return { ...c };
+    }
+
+    const foundInTranscript =
+      isQuotePresentInTranscript(cleanTranscript, q) ||
+      hasSoftSubstringCoverage(normTranscript, normalizeForQuoteMatch(q), 0.65, 3);
+
+    if (!foundInTranscript) {
+      criteriaFlags.push(c.id);
+      caughtQuotes++;
+      criteriaItems.push({
+        id: c.id,
+        verdict: 'unconfirmed',
+        quote: null,
+        hallucinated_quote: true,
+        rejected_quote: q,
+      });
+      return { ...c, requires_verification: true };
+    }
+
+    if (c.requires_verification) {
+      criteriaFlags.push(c.id);
+      criteriaItems.push({
+        id: c.id,
+        verdict: 'unconfirmed',
+        quote: q,
+      });
+      return { ...c };
+    }
+
+    criteriaItems.push({ id: c.id, verdict: 'confirmed', quote: q });
+    return { ...c };
+  });
+
+  const uniqueFlags = Array.from(new Set(flags));
+  const uniqueCriteriaFlags = Array.from(new Set(criteriaFlags));
+
+  // Синхронизируем requires_verification в evaluation.criteria / criteria_scores
+  const flaggedCritSet = new Set(uniqueCriteriaFlags);
+  const syncEvalCriteria = (list?: CallEvaluationCriterion[]): CallEvaluationCriterion[] | undefined => {
+    if (!Array.isArray(list)) return list;
+    return list.map((item) =>
+      flaggedCritSet.has(item.id) ? { ...item, requires_verification: true } : { ...item }
+    );
+  };
+
+  const verificationReport: CallVerificationReport = {
+    summary_verdict:
+      uniqueFlags.length > 0 || uniqueCriteriaFlags.length > 0 ? 'есть противоречия' : 'ок',
+    fields,
+    flags: uniqueFlags,
+    criteria_flags: uniqueCriteriaFlags,
+    criteria_items: criteriaItems,
+    hallucinated_quotes_caught: caughtQuotes,
+    verified_at: new Date().toISOString(),
+  };
+
+  const updatedHall = {
+    ...hall,
+    criteria: updatedHallCriteria,
+  };
+
+  const updatedEval = draft.evaluation
+    ? {
+        ...draft.evaluation,
+        criteria: syncEvalCriteria(draft.evaluation.criteria) || draft.evaluation.criteria,
+      }
+    : draft.evaluation;
+
+  const updatedCriteriaScores = syncEvalCriteria(draft.criteria_scores);
+
+  return {
+    ...draft,
+    hall_consultation: updatedHall,
+    ...(updatedEval ? { evaluation: updatedEval } : {}),
+    ...(updatedCriteriaScores ? { criteria_scores: updatedCriteriaScores } : {}),
+    key_facts: {
+      ...draft.key_facts,
+      ...(updatedEval ? { evaluation: updatedEval } : {}),
+      ...(updatedCriteriaScores ? { criteria_scores: updatedCriteriaScores } : {}),
+    },
+    verification_report: verificationReport,
+    verification_flags: uniqueFlags,
+  };
+}
+

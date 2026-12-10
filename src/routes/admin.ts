@@ -32,6 +32,7 @@ import {
   buildTimewebHallInboxIamPolicy,
   generateHallRecorderKeyPair,
   getHallInboxPrefix,
+  getTtlPolicyDays,
   normalizeHallSource,
 } from '../services/hallAudioIngestion.js';
 import { clearYclientsCache, fetchYclientsMasters, testYclientsReadOnlyConnection, getYclientsMastersSyncStatus } from '../services/yclients.js';
@@ -174,13 +175,16 @@ adminRouter.get('/credentials', async (req: Request, res: Response) => {
       yclientsEnabled: !!store.config.yclients.enabled,
       yclientsReadOnly: true,
 
-      // 152-ФЗ TTL settings
-      ttlSettings: store.config.ttlSettings || {
-        audioDays: 14,
-        transcriptDays: 30,
-        fullDeleteDays: 90,
-        accessLogDays: 365,
-      },
+      // 152-ФЗ TTL settings (значения по умолчанию из ENV TTL_AUDIO_DAYS / TTL_TRANSCRIPT_DAYS / TTL_FULL_DELETE_DAYS)
+      ttlSettings: (() => {
+        const envTtl = getTtlPolicyDays();
+        return store.config.ttlSettings || {
+          audioDays: envTtl.audioDays,
+          transcriptDays: envTtl.transcriptDays,
+          fullDeleteDays: envTtl.fullDeleteDays,
+          accessLogDays: 365,
+        };
+      })(),
 
       // Метаданные источников переменных окружения (без значений секретов)
       envStatus: getServerEnvStatus(),
@@ -585,10 +589,11 @@ adminRouter.post('/credentials', async (req: Request, res: Response) => {
 
     // 7. TTL Settings
     if (body.ttlSettings) {
+      const envTtl = getTtlPolicyDays();
       store.config.ttlSettings = {
-        audioDays: Math.max(1, parseInt(body.ttlSettings.audioDays, 10) || 14),
-        transcriptDays: Math.max(1, parseInt(body.ttlSettings.transcriptDays, 10) || 30),
-        fullDeleteDays: Math.max(1, parseInt(body.ttlSettings.fullDeleteDays, 10) || 90),
+        audioDays: Math.max(1, parseInt(body.ttlSettings.audioDays, 10) || envTtl.audioDays),
+        transcriptDays: Math.max(1, parseInt(body.ttlSettings.transcriptDays, 10) || envTtl.transcriptDays),
+        fullDeleteDays: Math.max(1, parseInt(body.ttlSettings.fullDeleteDays, 10) || envTtl.fullDeleteDays),
         accessLogDays: Math.max(1, parseInt(body.ttlSettings.accessLogDays, 10) || 365),
       };
     }

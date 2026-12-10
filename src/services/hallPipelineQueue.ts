@@ -11,8 +11,17 @@ export interface HallPipelineQueueItem {
   enqueuedAt: string;
 }
 
+export function getHallConcurrency(): number {
+  const raw =
+    typeof process !== 'undefined' && process.env
+      ? parseInt(process.env.HALL_CONCURRENCY || '', 10)
+      : NaN;
+  return Number.isFinite(raw) && raw >= 1 ? raw : 1;
+}
+
 export interface HallPipelineQueueStatus {
   running: boolean;
+  concurrency: number;
   activeCallId: string | null;
   pendingCallIds: string[];
   pendingCount: number;
@@ -38,7 +47,7 @@ export interface CreateHallPipelineQueueOptions {
 }
 
 /**
- * Строгая последовательная FIFO-очередь обработки зальных записей (concurrency = 1).
+ * Строгая последовательная FIFO-очередь обработки зальных записей (HALL_CONCURRENCY=1 по умолчанию).
  * Исключает параллельный всплеск запросов к ffmpeg, STT-провайдерам (SpeechKit / T-Bank / GigaASR) и GigaChat
  * при одновременной загрузке пакета (/api/hall/audio/batch) или разборе накопившихся файлов в S3 hall-inbox/.
  */
@@ -59,6 +68,7 @@ export function createHallSequentialPipelineQueue(
 
   const getStatus = (): HallPipelineQueueStatus => ({
     running,
+    concurrency: getHallConcurrency(),
     activeCallId,
     pendingCallIds: pending.map((item) => item.callId),
     pendingCount: pending.length,

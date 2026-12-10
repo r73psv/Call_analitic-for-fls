@@ -15,6 +15,12 @@ import { CallRecord } from '../types.js';
 import { getTagBadgeStyle } from './CallDetails.js';
 import { deduplicateCalls } from '../services/callUtils.js';
 import { resolveCallAdministratorName, UNIDENTIFIED_ADMINISTRATOR_LABEL } from '../services/administratorIdentity.js';
+import {
+  CallListSortMode,
+  getHallClassMeta,
+  getHallSourceLabel,
+  sortCallsPreservingHallClassRules,
+} from '../services/hallUiUtils.js';
 
 interface CallListProps {
   calls: CallRecord[];
@@ -28,6 +34,7 @@ interface CallListProps {
   dateRange?: string;
   onDateRangeChange?: (nextDateRange: string) => void;
   isDateRangeLoading?: boolean;
+  onOpenHallUpload?: () => void;
 }
 
 const STATUS_BADGES: Record<string, { label: string; className: string }> = {
@@ -160,6 +167,7 @@ export function CallList({
   dateRange = 'all',
   onDateRangeChange,
   isDateRangeLoading = false,
+  onOpenHallUpload,
 }: CallListProps) {
   const [searchTerm, setSearchTerm] = useState('');
   
@@ -183,6 +191,12 @@ export function CallList({
   const [disputeFilter, setDisputeFilter] = useState<string>('all');
   const [tagFilter, setTagFilter] = useState<string>('all');
   const [quickPreset, setQuickPreset] = useState<string>('all');
+
+  // Hall & Source filters + sorting (H-A never floated to top in problematic sort)
+  const [sourceFilter, setSourceFilter] = useState<string>('all');
+  const [hallClassFilter, setHallClassFilter] = useState<string>('all');
+  const [hallIdFilter, setHallIdFilter] = useState<string>('all');
+  const [sortMode, setSortMode] = useState<CallListSortMode>('date_desc');
 
   // Panel state
   const [isFilterPanelOpen, setIsFilterPanelOpen] = useState<boolean>(true);
@@ -235,6 +249,30 @@ export function CallList({
     });
     return Array.from(tagSet).sort((a, b) => a.localeCompare(b, 'ru'));
   }, [uniqueCalls]);
+
+  // Available unique hall_id values across hall records + total hall count
+  const availableHallIds = useMemo(() => {
+    const set = new Set<string>();
+    uniqueCalls.forEach((c) => {
+      if (c.source === 'hall' && c.hall_id && c.hall_id.trim()) {
+        set.add(c.hall_id.trim());
+      }
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'ru'));
+  }, [uniqueCalls]);
+
+  const hallCallsCount = useMemo(
+    () => uniqueCalls.filter((c) => c.source === 'hall').length,
+    [uniqueCalls]
+  );
+
+  const isHallFilterActive =
+    sourceFilter === 'hall' ||
+    sourceFilter === 'dictaphone' ||
+    sourceFilter === 'petlichka' ||
+    sourceFilter === 'pc_recorder' ||
+    hallClassFilter !== 'all' ||
+    hallIdFilter !== 'all';
 
   // Quick statistics calculation for preset chip badges
   const presetStats = useMemo(() => {
@@ -606,10 +644,36 @@ export function CallList({
         if (!Array.isArray(call.tags) || !call.tags.includes(tagFilter)) return false;
       }
 
+      // 12. Source filter (Телефон / Зал / Диктофон / Петличка / ПК-рекордер)
+      if (sourceFilter !== 'all') {
+        const isHall = call.source === 'hall';
+        if (sourceFilter === 'phone' && isHall) return false;
+        if (sourceFilter === 'hall' && !isHall) return false;
+        if (sourceFilter === 'dictaphone' && (!isHall || (call.hall_source && call.hall_source !== 'dictaphone'))) return false;
+        if (sourceFilter === 'petlichka' && (!isHall || call.hall_source !== 'petlichka')) return false;
+        if (sourceFilter === 'pc_recorder' && (!isHall || call.hall_source !== 'pc_recorder')) return false;
+      }
+
+      // 13. Hall class filter (H-A..H-D)
+      if (hallClassFilter !== 'all') {
+        const callHallClass = call.hall_class || call.hall_consultation?.hall_class;
+        if (call.source !== 'hall' || callHallClass !== hallClassFilter) return false;
+      }
+
+      // 14. Hall ID filter
+      if (hallIdFilter !== 'all') {
+        if (call.source !== 'hall' || (call.hall_id || '').trim() !== hallIdFilter) return false;
+      }
+
       seenIds.add(call.call_id);
       return true;
     });
-  }, [uniqueCalls, searchTerm, keywordFilter, datePreset, startDate, endDate, starFilter, starFilterMode, operatorFilter, scoreFilter, toneFilter, quickPreset, statusFilter, modelFilter, disputeFilter, tagFilter, salonTimeZone]);
+  }, [uniqueCalls, searchTerm, keywordFilter, datePreset, startDate, endDate, starFilter, starFilterMode, operatorFilter, scoreFilter, toneFilter, quickPreset, statusFilter, modelFilter, disputeFilter, tagFilter, sourceFilter, hallClassFilter, hallIdFilter, salonTimeZone]);
+
+  // Сортировка списка: по умолчанию по времени; при сортировке по проблемности/баллам пустые H-A не поднимаются наверх
+  const sortedFilteredCalls = useMemo(() => {
+    return sortCallsPreservingHallClassRules(filteredCalls, sortMode);
+  }, [filteredCalls, sortMode]);
 
   // Count active filters
   const activeFiltersCount = useMemo(() => {
@@ -626,8 +690,11 @@ export function CallList({
     if (modelFilter !== 'all') count++;
     if (disputeFilter !== 'all') count++;
     if (tagFilter !== 'all') count++;
+    if (sourceFilter !== 'all') count++;
+    if (hallClassFilter !== 'all') count++;
+    if (hallIdFilter !== 'all') count++;
     return count;
-  }, [searchTerm, keywordFilter, datePreset, startDate, endDate, starFilter, operatorFilter, scoreFilter, toneFilter, quickPreset, statusFilter, modelFilter, disputeFilter, tagFilter]);
+  }, [searchTerm, keywordFilter, datePreset, startDate, endDate, starFilter, operatorFilter, scoreFilter, toneFilter, quickPreset, statusFilter, modelFilter, disputeFilter, tagFilter, sourceFilter, hallClassFilter, hallIdFilter]);
 
   const resetAllFilters = () => {
     setSearchTerm('');
@@ -646,6 +713,10 @@ export function CallList({
     setModelFilter('all');
     setDisputeFilter('all');
     setTagFilter('all');
+    setSourceFilter('all');
+    setHallClassFilter('all');
+    setHallIdFilter('all');
+    setSortMode('date_desc');
   };
 
   const getScoreColor = (score: number | null | undefined) => {
@@ -1766,6 +1837,86 @@ export function CallList({
             </div>
           </div>
 
+          {/* 3.5 Фильтры источника (Телефон / Зал), класса зала H-A…H-D, hall_id и сортировки */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-2 border-t border-slate-200/70">
+            <div>
+              <label htmlFor="filter-source-select" className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1">
+                Источник записи
+              </label>
+              <select
+                id="filter-source-select"
+                value={sourceFilter}
+                onChange={(e) => setSourceFilter(e.target.value)}
+                className={`w-full text-xs rounded-lg p-1.5 focus:outline-hidden transition-colors font-medium border ${
+                  sourceFilter !== 'all' ? 'bg-teal-50 border-teal-300 text-teal-950 font-semibold' : 'bg-white border-slate-200 text-slate-700'
+                }`}
+              >
+                <option value="all">Все источники (Телефон + Зал)</option>
+                <option value="phone">Только Телефон (АТС)</option>
+                <option value="hall">Все записи Зала ({hallCallsCount})</option>
+                <option value="dictaphone">Зал · Диктофон</option>
+                <option value="petlichka">Зал · Петличка</option>
+                <option value="pc_recorder">Зал · ПК-рекордер</option>
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="filter-hall-class-select" className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1">
+                Класс зала (H-A…H-D)
+              </label>
+              <select
+                id="filter-hall-class-select"
+                value={hallClassFilter}
+                onChange={(e) => setHallClassFilter(e.target.value)}
+                className={`w-full text-xs rounded-lg p-1.5 focus:outline-hidden transition-colors font-medium border ${
+                  hallClassFilter !== 'all' ? 'bg-amber-50 border-amber-300 text-amber-950 font-semibold' : 'bg-white border-slate-200 text-slate-700'
+                }`}
+              >
+                <option value="all">Все классы зала</option>
+                <option value="H-D">H-D — Запись оформлена в зале</option>
+                <option value="H-C">H-C — Полноценная консультация</option>
+                <option value="H-B">H-B — Фрагмент / частичный контакт</option>
+                <option value="H-A">H-A — Пустая запись</option>
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="filter-hall-id-select" className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1">
+                Идентификатор зала (hall_id)
+              </label>
+              <select
+                id="filter-hall-id-select"
+                value={hallIdFilter}
+                onChange={(e) => setHallIdFilter(e.target.value)}
+                className={`w-full text-xs rounded-lg p-1.5 focus:outline-hidden transition-colors font-medium border ${
+                  hallIdFilter !== 'all' ? 'bg-teal-50 border-teal-300 text-teal-950 font-semibold' : 'bg-white border-slate-200 text-slate-700'
+                }`}
+              >
+                <option value="all">Все залы ({availableHallIds.length})</option>
+                {availableHallIds.map((hid) => (
+                  <option key={hid} value={hid}>{hid}</option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="filter-sort-select" className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1">
+                Сортировка списка
+              </label>
+              <select
+                id="filter-sort-select"
+                value={sortMode}
+                onChange={(e) => setSortMode(e.target.value as CallListSortMode)}
+                className="w-full text-xs rounded-lg p-1.5 focus:outline-hidden transition-colors font-medium border bg-white border-slate-200 text-slate-700"
+              >
+                <option value="date_desc">По времени: сначала новые</option>
+                <option value="date_asc">По времени: сначала старые</option>
+                <option value="problematic">Сначала низкий балл (H-A в конце)</option>
+                <option value="score_desc">Сначала высокий балл</option>
+              </select>
+            </div>
+          </div>
+
           {/* 4. Active Criteria Tags & One-Click Dismiss */}
           {activeFiltersCount > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-200/80">
@@ -1866,6 +2017,43 @@ export function CallList({
                 </span>
               )}
 
+              {/* Source active tag */}
+              {sourceFilter !== 'all' && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold bg-teal-50 text-teal-800 border border-teal-200 px-2 py-0.5 rounded-lg shadow-3xs">
+                  <span>
+                    Источник:{' '}
+                    {sourceFilter === 'phone'
+                      ? 'Телефон (АТС)'
+                      : sourceFilter === 'hall'
+                      ? 'Все записи Зала'
+                      : `Зал · ${getHallSourceLabel(sourceFilter)}`}
+                  </span>
+                  <button type="button" onClick={() => setSourceFilter('all')} className="hover:opacity-70 ml-0.5 cursor-pointer">
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+
+              {/* Hall class active tag */}
+              {hallClassFilter !== 'all' && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 px-2 py-0.5 rounded-lg shadow-3xs">
+                  <span>Класс зала: {hallClassFilter}</span>
+                  <button type="button" onClick={() => setHallClassFilter('all')} className="hover:opacity-70 ml-0.5 cursor-pointer">
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+
+              {/* Hall ID active tag */}
+              {hallIdFilter !== 'all' && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold bg-teal-50 text-teal-800 border border-teal-200 px-2 py-0.5 rounded-lg shadow-3xs">
+                  <span>Зал: {hallIdFilter}</span>
+                  <button type="button" onClick={() => setHallIdFilter('all')} className="hover:opacity-70 ml-0.5 cursor-pointer">
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+
               <button
                 type="button"
                 onClick={resetAllFilters}
@@ -1913,27 +2101,54 @@ export function CallList({
               <Filter className="w-6 h-6" />
             </div>
             <div>
-              <p className="text-sm font-semibold text-slate-700">Ничего не найдено</p>
-              <p className="text-xs text-slate-400 mt-1 max-w-[280px]">
-                По выбранным параметрам фильтрации записей нет. Попробуйте изменить или сбросить фильтры.
+              <p className="text-sm font-semibold text-slate-700">
+                {isHallFilterActive && hallCallsCount === 0
+                  ? 'Зальных записей нет'
+                  : isHallFilterActive
+                  ? 'Нет зальных записей по выбранным фильтрам'
+                  : 'Нет записей'}
+              </p>
+              <p className="text-xs text-slate-500 mt-1 max-w-[340px]">
+                {isHallFilterActive && hallCallsCount === 0
+                  ? 'В выбранном периоде зальных записей пока нет. Загрузите аудио во вкладке «Зал: загрузка» или дождитесь поступления файлов из S3-инбокса.'
+                  : 'По выбранным параметрам фильтрации записей нет. Попробуйте изменить или сбросить фильтры.'}
               </p>
             </div>
-            {activeFiltersCount > 0 && (
-              <button
-                onClick={resetAllFilters}
-                className="mt-2 text-xs font-semibold px-3 py-1.5 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 rounded-lg inline-flex items-center gap-1.5 transition-colors"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Сбросить все фильтры</span>
-              </button>
-            )}
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              {activeFiltersCount > 0 && (
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="text-xs font-semibold px-3 py-1.5 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 rounded-lg inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Сбросить все фильтры</span>
+                </button>
+              )}
+              {isHallFilterActive &&
+                hallCallsCount === 0 &&
+                onOpenHallUpload &&
+                (userRole === 'admin' || userRole === 'manager') && (
+                  <button
+                    type="button"
+                    id="empty-state-open-hall-upload-btn"
+                    onClick={onOpenHallUpload}
+                    className="text-xs font-semibold px-3 py-1.5 bg-slate-900 text-white hover:bg-slate-800 rounded-lg inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <span>Перейти в «Зал: загрузка»</span>
+                  </button>
+                )}
+            </div>
           </div>
         ) : (
-          filteredCalls.map((call, idx) => {
+          sortedFilteredCalls.map((call, idx) => {
             const isSelected = call.call_id === selectedCallId;
             const displayName = call.client_phone_masked || call.client_name || 'Неизвестный клиент';
             const sentiment = getCallSentimentVisual(call);
             const isProblemSentiment = sentiment.level === 'aggressive' || sentiment.level === 'discontent';
+            const canSeeHallCoverage = userRole === 'admin' || userRole === 'manager';
+            const effectiveHallClass = call.hall_class || call.hall_consultation?.hall_class;
+            const hallClassMeta = call.source === 'hall' ? getHallClassMeta(effectiveHallClass) : null;
 
             return (
               <div
@@ -1996,16 +2211,39 @@ export function CallList({
                           <AlertTriangle className="w-2.5 h-2.5 text-amber-600" /> {call.hall_missing_pair_note || 'второй трек не получен'}
                         </span>
                       )}
-                      {(call.hall_coverage_incomplete || call.hall_coverage?.incompleteShiftCoverage) && (
+                      {canSeeHallCoverage &&
+                        (call.hall_coverage_incomplete || call.hall_coverage?.incompleteShiftCoverage) && (
+                          <span
+                            className="text-[9px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded inline-flex items-center gap-0.5"
+                            title="Паузы покрытия превышают 30% длительности (подзарядка передатчика). Только метаданные — не влияет на оценку."
+                          >
+                            <AlertTriangle className="w-2.5 h-2.5 text-amber-600" />{' '}
+                            {call.hall_coverage_incomplete_label || 'неполное покрытие смены'}
+                          </span>
+                        )}
+                      {hallClassMeta && (
                         <span
-                          className="text-[9px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded inline-flex items-center gap-0.5"
-                          title="Паузы покрытия превышают 30% длительности (подзарядка передатчика). Только метаданные — не влияет на оценку."
+                          className={`text-[9px] font-semibold px-1.5 py-0.2 rounded border ${hallClassMeta.badgeClass}`}
+                          title={`${hallClassMeta.code}: ${hallClassMeta.label}`}
                         >
-                          <AlertTriangle className="w-2.5 h-2.5 text-amber-600" />{' '}
-                          {call.hall_coverage_incomplete_label || 'неполное покрытие смены'}
+                          {hallClassMeta.code} · {hallClassMeta.shortLabel}
                         </span>
                       )}
-                      {!call.hall_coverage_incomplete &&
+                      {call.source === 'hall' && call.hall_id && (
+                        <span className="text-[9px] font-mono text-slate-500">
+                          {call.hall_id}
+                        </span>
+                      )}
+                      {call.source === 'hall' && call.role_confidence === 'low' && (
+                        <span
+                          className="text-[9px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded inline-flex items-center gap-0.5"
+                          title="Требует проверки: роли Менеджер/Гость не разделены"
+                        >
+                          <AlertTriangle className="w-2.5 h-2.5 text-amber-600" /> роли не разделены
+                        </span>
+                      )}
+                      {canSeeHallCoverage &&
+                        !call.hall_coverage_incomplete &&
                         !call.hall_coverage?.incompleteShiftCoverage &&
                         call.hall_coverage?.managerOnlyPauseDetected && (
                           <span
@@ -2019,22 +2257,10 @@ export function CallList({
                     <h3 className="text-sm font-semibold text-slate-800 leading-tight flex items-center gap-1.5">
                       {call.source === 'hall' ? (
                         <span
-                          className="text-[10px] font-semibold text-teal-800 shrink-0"
-                          title={`Зальная запись: ${
-                            call.hall_source === 'petlichka'
-                              ? 'петличка'
-                              : call.hall_source === 'pc_recorder'
-                              ? 'ПК-рекордер'
-                              : 'диктофон'
-                          }`}
+                          className="text-[10px] font-semibold text-teal-800 bg-teal-50 border border-teal-200 px-1.5 py-0.2 rounded shrink-0"
+                          title={`Зальная запись: ${getHallSourceLabel(call.hall_source)}`}
                         >
-                          {`Зал · ${
-                            call.hall_source === 'petlichka'
-                              ? 'Петличка'
-                              : call.hall_source === 'pc_recorder'
-                              ? 'ПК-рекордер'
-                              : 'Диктофон'
-                          }`}
+                          {`Зал · ${getHallSourceLabel(call.hall_source)}`}
                         </span>
                       ) : call.type === 'outgoing' ? (
                         <span className="text-[9px] font-bold text-blue-600 bg-blue-50 px-1 py-0.5 rounded border border-blue-200/50 uppercase shrink-0 inline-flex items-center gap-0.5" title="Исходящий звонок">

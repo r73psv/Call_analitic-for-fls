@@ -95,8 +95,9 @@ function handleMulterUpload(middleware: any) {
       if (!err) return next();
       if (err instanceof multer.MulterError) {
         if (err.code === 'LIMIT_FILE_SIZE') {
+          const limits = getHallRuntimeLimits();
           return res.status(413).json({
-            error: 'Размер загружаемого файла превышает лимит 200 МБ.',
+            error: `Размер загружаемого файла превышает лимит ${limits.maxFileSizeMb} МБ.`,
           });
         }
         if (err.code === 'LIMIT_FILE_COUNT') {
@@ -1112,10 +1113,11 @@ export function createHallRouter(deps: HallRouterDeps): Router {
     req.on('data', (chunk: Buffer) => {
       if (aborted) return;
       totalBytes += chunk.length;
-      if (totalBytes > HALL_MAX_FILE_SIZE_BYTES) {
+      const runtimeLimits = getHallRuntimeLimits();
+      if (totalBytes > runtimeLimits.maxFileSizeBytes) {
         aborted = true;
         res.status(413).json({
-          error: 'Размер загружаемого файла превышает лимит 200 МБ.',
+          error: `Размер загружаемого файла превышает лимит ${runtimeLimits.maxFileSizeMb} МБ.`,
         });
         req.destroy();
         return;
@@ -1454,13 +1456,26 @@ export function createHallRouter(deps: HallRouterDeps): Router {
           salonTimeZoneOffset,
           limits: {
             maxFileSizeBytes: limits.maxFileSizeBytes,
-            maxFileSizeMb: Math.round(limits.maxFileSizeBytes / (1024 * 1024)),
+            maxFileSizeMb: limits.maxFileSizeMb,
             maxSegments: limits.maxSegments,
             segmentSeconds: limits.segmentSeconds,
             overlapSeconds: limits.overlapSeconds,
-            maxDurationHours: Math.round(limits.maxDurationSeconds / 3600),
+            maxDurationHours: limits.maxDurationHours,
             pairWaitMinutes: limits.pairWaitMinutes,
             coverageGapMinutes: limits.coverageGapMinutes,
+            coverageMaxGapRatioPct: limits.coverageMaxGapRatioPct,
+            classMinWords: limits.classMinWords,
+            inboxPollIntervalMinutes: limits.inboxPollIntervalMinutes,
+            concurrency: limits.concurrency,
+            defaultHallId: limits.defaultHallId,
+            s3KeyPattern: limits.s3KeyPattern,
+            ttlPolicy: store.config.ttlSettings
+              ? {
+                  audioDays: store.config.ttlSettings.audioDays || limits.ttlPolicy.audioDays,
+                  transcriptDays: store.config.ttlSettings.transcriptDays || limits.ttlPolicy.transcriptDays,
+                  fullDeleteDays: store.config.ttlSettings.fullDeleteDays || limits.ttlPolicy.fullDeleteDays,
+                }
+              : limits.ttlPolicy,
           },
           poller: pollerState,
           pipelineQueue: pipelineQueue.getStatus(),
