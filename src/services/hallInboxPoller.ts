@@ -16,6 +16,7 @@ import { encryptAudioBufferPayload, ensureEncryptedS3Key, getArchiveS3Client } f
 import {
   buildHallArchiveS3Key,
   formatHallLongRecordingVkAlert,
+  getHallAudioMimeType,
   getHallInboxPrefix,
   getHallRuntimeLimits,
   HallValidationResult,
@@ -526,8 +527,9 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
         }
 
         const mimeType =
-          downloaded.contentType ||
-          (validation.format === 'wav' ? 'audio/wav' : 'audio/mpeg');
+          downloaded.contentType && downloaded.contentType !== 'application/octet-stream'
+            ? downloaded.contentType
+            : getHallAudioMimeType(validation.format);
 
         // 6. Сохранение в конвейер (с автоматической парной группировкой для ПК-рекордера)
         const ingested = await deps.ingestValidatedFile({

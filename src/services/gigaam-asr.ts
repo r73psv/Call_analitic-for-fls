@@ -26,6 +26,7 @@ import {
   formatSttNetworkError,
   extractHttpStatus,
 } from './sttRetry.js';
+import { isMp4FtypBuffer } from './hallAudioIngestion.js';
 
 export const CLOUDRU_GIGAASR_TRANSCRIPTIONS_URL =
   'https://foundation-models.api.cloud.ru/v1/audio/transcriptions';
@@ -1021,9 +1022,14 @@ export function isGigaAmConfigured(): boolean {
   return true;
 }
 
-function getFileMeta(audioFormat: 'mp3' | 'oggopus' | 'lpcm', mimeType?: string): { ext: string; mime: string } {
+export function resolveGigaAmFileMeta(
+  audioFormat: 'mp3' | 'oggopus' | 'lpcm',
+  mimeType?: string,
+  audioBuffer?: Buffer
+): { ext: string; mime: string } {
   if (audioFormat === 'oggopus') return { ext: 'ogg', mime: 'audio/ogg' };
   if (audioFormat === 'lpcm') return { ext: 'wav', mime: 'audio/wav' };
+  if (isMp4FtypBuffer(audioBuffer)) return { ext: 'm4a', mime: 'audio/mp4' };
   const lowerMime = (mimeType || '').toLowerCase();
   if (lowerMime.includes('wav')) return { ext: 'wav', mime: 'audio/wav' };
   if (lowerMime.includes('ogg')) return { ext: 'ogg', mime: 'audio/ogg' };
@@ -1031,6 +1037,14 @@ function getFileMeta(audioFormat: 'mp3' | 'oggopus' | 'lpcm', mimeType?: string)
   if (lowerMime.includes('webm')) return { ext: 'webm', mime: 'audio/webm' };
   if (lowerMime.includes('mp4') || lowerMime.includes('m4a')) return { ext: 'm4a', mime: 'audio/mp4' };
   return { ext: 'mp3', mime: 'audio/mpeg' };
+}
+
+function getFileMeta(
+  audioFormat: 'mp3' | 'oggopus' | 'lpcm',
+  mimeType?: string,
+  audioBuffer?: Buffer
+): { ext: string; mime: string } {
+  return resolveGigaAmFileMeta(audioFormat, mimeType, audioBuffer);
 }
 
 export function extractTextFromGigaAmResponse(data: any): string {
@@ -2020,7 +2034,7 @@ async function postAudioToGigaAm(
 ): Promise<string> {
   const meta = ctx?.isPreparedWav
     ? { ext: 'wav', mime: 'audio/wav' }
-    : getFileMeta(detectAudioFormat(audioBuffer), mimeType);
+    : getFileMeta(detectAudioFormat(audioBuffer), mimeType, audioBuffer);
   const label = config.isCloudRu ? 'GigaASR (Cloud.ru)' : 'GigaAM v3';
 
   if (config.isCloudRu) {

@@ -36,8 +36,40 @@ export const HALL_MISSING_PAIR_NOTE = 'второй трек не получен
 export const HALL_COVERAGE_PAUSE_LABEL = 'пауза покрытия';
 export const HALL_INCOMPLETE_COVERAGE_LABEL = 'неполное покрытие смены';
 
-export type HallAudioFileFormat = 'wav' | 'mp3';
+export type HallAudioFileFormat = 'wav' | 'mp3' | 'm4a';
 export type PcRecorderRxChannel = 'rx1' | 'rx2';
+
+export function getHallAudioMimeType(format?: HallAudioFileFormat | null): string {
+  if (format === 'wav') return 'audio/wav';
+  if (format === 'm4a') return 'audio/mp4';
+  return 'audio/mpeg';
+}
+
+/**
+ * Проверка сигнатуры контейнера ISO BMFF / MP4 / M4A: байты 4–7 равны 'ftyp' (0x66 0x74 0x79 0x70).
+ * Исключает заголовки RIFF (WAV) и OggS (OGG).
+ */
+export function isMp4FtypBuffer(buffer?: Buffer | null): boolean {
+  if (!buffer || buffer.length < 8) return false;
+  const isRiff =
+    buffer[0] === 0x52 &&
+    buffer[1] === 0x49 &&
+    buffer[2] === 0x46 &&
+    buffer[3] === 0x46;
+  const isOgg =
+    buffer[0] === 0x4f &&
+    buffer[1] === 0x67 &&
+    buffer[2] === 0x67 &&
+    buffer[3] === 0x53;
+  if (isRiff || isOgg) return false;
+
+  return (
+    buffer[4] === 0x66 && // f
+    buffer[5] === 0x74 && // t
+    buffer[6] === 0x79 && // y
+    buffer[7] === 0x70 // p
+  );
+}
 
 export interface ParsedPcRecorderFilename {
   matched: boolean;
@@ -255,7 +287,7 @@ export function findDuplicateHallRecord(calls: CallRecord[], sha256: string): Ca
 }
 
 /**
- * Валидация формата аудиофайла: строго WAV или MP3 (по расширению/MIME + сигнатуре заголовка).
+ * Валидация формата аудиофайла: строго WAV, MP3 или M4A (приоритет у сигнатуры заголовка + проверка расширения/MIME).
  */
 export function detectHallAudioFormat(
   filename: string,
@@ -297,8 +329,13 @@ export function detectHallAudioFormat(
     if (ext === '.ogg' || ext === '.flac') return null;
     return 'mp3';
   }
+  if (isMp4FtypBuffer(buffer)) {
+    // Предохранитель от Ogg/FLAC перепутанных расширений; приоритет — магические байты ftyp
+    if (ext === '.ogg' || ext === '.flac') return null;
+    return 'm4a';
+  }
 
-  // Дополнительный фолбэк через общий детектор (на случай нестандартных MP3 контейнеров)
+  // Дополнительный фолбэк через общий детектор (на случай нестандартных WAV/MP3 контейнеров)
   const detected = detectAudioFormat(buffer);
   if (detected === 'lpcm' && (ext === '.wav' || mime.includes('wav'))) return 'wav';
   if (detected === 'mp3' && (ext === '.mp3' || mime.includes('mpeg') || mime.includes('mp3'))) return 'mp3';
@@ -325,7 +362,7 @@ export function parsePcRecorderFilename(
   if (!baseName) return { matched: false };
 
   const match = baseName.match(
-    /(?:^|[^a-zA-Z0-9])seg_(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])_([01]\d|2[0-3])([0-5]\d)_(rx1|rx2)\.(wav|mp3)$/i
+    /(?:^|[^a-zA-Z0-9])seg_(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])_([01]\d|2[0-3])([0-5]\d)_(rx1|rx2)\.(wav|mp3|m4a)$/i
   );
   if (!match) {
     return { matched: false };
@@ -467,7 +504,7 @@ export function estimateHallSegmentCount(
  * Полная валидация зального аудиофайла:
  * - непустой буфер;
  * - <= 200 МБ;
- * - формат строго WAV или MP3;
+ * - формат строго WAV, MP3 или M4A;
  * - SHA-256 дедупликация;
  * - длительность <= 13 часов (иначе точное сообщение + VK-алерт);
  * - число сегментов <= 40.
@@ -524,7 +561,7 @@ export function validateHallAudioFile(params: {
       durationSeconds: 0,
       segmentCount: 0,
       errorCode: 'invalid_format',
-      errorMessage: `Неподдерживаемый формат файла "${filename}". Принимаются только аудиозаписи WAV и MP3.`,
+      errorMessage: `Неподдерживаемый формат файла "${filename}". Принимаются только аудиозаписи WAV, MP3 и M4A.`,
     };
   }
 
@@ -666,7 +703,14 @@ export function buildHallInboxRecorderS3Key(params: {
       .replace(/[^a-zA-Z0-9-]/g, '') || crypto.randomUUID();
 
   const rawExt = path.extname(params.filename || '').toLowerCase();
-  const safeExt = rawExt === '.mp3' ? '.mp3' : rawExt === '.wav' ? '.wav' : '.wav';
+  const safeExt =
+    rawExt === '.mp3'
+      ? '.mp3'
+      : rawExt === '.m4a' || rawExt === '.mp4'
+      ? '.m4a'
+      : rawExt === '.wav'
+      ? '.wav'
+      : '.wav';
 
   return `${cleanInbox}${safeDeviceId}/${yyyy}${mm}${dd}_${hh}${min}${sec}_${cleanUuid}${safeExt}`;
 }

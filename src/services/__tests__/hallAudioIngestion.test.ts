@@ -5,6 +5,10 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import express from 'express';
 import { AddressInfo } from 'node:net';
 import { CallRecord, LogEntry } from '../../types.js';
@@ -49,6 +53,9 @@ import {
   parseHallStartedAtInput,
   resolveReportTimeZone,
 } from '../vkDailyReport.js';
+import { convertToWav16kMono, detectAudioFormat, getAudioDuration } from '../speechkit.js';
+import { convertHallAudioToWavPcm16k } from '../hallAudioPipeline.js';
+import { resolveGigaAmFileMeta } from '../gigaam-asr.js';
 
 function createMockWavBuffer(options?: {
   durationSeconds?: number;
@@ -1515,5 +1522,253 @@ test('hallSequentialPipelineQueue: strictly sequential FIFO execution (concurren
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+function createMockM4aBuffer(payloadTag = 'm4a-hall-recording'): Buffer {
+  // Valid ISO BMFF / MP4 ftyp header: size=32 (0x00000020), type='ftyp', brand='M4A '
+  const header = Buffer.from([
+    0x00, 0x00, 0x00, 0x20,
+    0x66, 0x74, 0x79, 0x70, // ftyp
+    0x4d, 0x34, 0x41, 0x20, // M4A 
+    0x00, 0x00, 0x00, 0x00, // minor_version
+    0x4d, 0x34, 0x41, 0x20, // compatible_brand: M4A 
+    0x6d, 0x70, 0x34, 0x32, // compatible_brand: mp42
+    0x69, 0x73, 0x6f, 0x6d, // compatible_brand: isom
+    0x00, 0x00, 0x00, 0x00,
+  ]);
+  return Buffer.concat([header, Buffer.from(payloadTag, 'utf8')]);
+}
+
+test('M4A: detectHallAudioFormat recognizes ftyp signature (magic-byte priority) and rejects text/probe/fake files', () => {
+  const m4aBuf = createMockM4aBuffer('dictaphone-shift-1');
+
+  assert.equal(detectHallAudioFormat('REC_20261207_101500.m4a', 'audio/mp4', m4aBuf), 'm4a');
+  assert.equal(detectHallAudioFormat('REC_20261207_101500.M4A', 'audio/x-m4a', m4aBuf), 'm4a');
+  assert.equal(detectHallAudioFormat('REC_20261207_101500.mp4', 'audio/m4a', m4aBuf), 'm4a');
+  // Приоритет — магические байты ftyp независимо от расширения/MIME
+  assert.equal(detectHallAudioFormat('raw_upload.bin', 'application/octet-stream', m4aBuf), 'm4a');
+  assert.equal(detectHallAudioFormat('no_extension', undefined, m4aBuf), 'm4a');
+
+  // Предохранитель от Ogg/FLAC и невалидных/текстовых файлов
+  const probeText = Buffer.from('probe check ok\n', 'utf8');
+  assert.equal(detectHallAudioFormat('_probe.txt', 'text/plain', probeText), null);
+  assert.equal(detectHallAudioFormat('fake_text.m4a', 'audio/mp4', probeText), null);
+  const oggBuf = Buffer.concat([Buffer.from('OggS', 'ascii'), Buffer.from('ftyp', 'ascii'), Buffer.alloc(16)]);
+  assert.equal(detectHallAudioFormat('voice.ogg', 'audio/ogg', oggBuf), null);
+});
+
+test('M4A: validateHallAudioFile accepts M4A, enforces SHA-256 dedup & limits, and rejects _probe.txt with updated message', () => {
+  const m4aBuf = createMockM4aBuffer('unique-m4a-record-01');
+  const ok = validateHallAudioFile({
+    filename: '20261207_113000_dictaphone.m4a',
+    mimeType: 'audio/mp4',
+    buffer: m4aBuf,
+    existingCalls: [],
+    durationSecondsOverride: 600,
+  });
+
+  assert.equal(ok.valid, true);
+  assert.equal(ok.format, 'm4a');
+  assert.equal(ok.durationSeconds, 600);
+  assert.equal(ok.segmentCount, 1);
+
+  // Дедупликация по SHA-256 работает для M4A
+  const dup = validateHallAudioFile({
+    filename: '20261207_113000_dictaphone_copy.m4a',
+    mimeType: 'audio/x-m4a',
+    buffer: m4aBuf,
+    existingCalls: [{ call_id: 'hall-m4a-existing', audio_sha256: ok.sha256 } as CallRecord],
+    durationSecondsOverride: 600,
+  });
+  assert.equal(dup.valid, false);
+  assert.equal(dup.errorCode, 'duplicate_sha256');
+  assert.equal(dup.format, 'm4a');
+
+  // Лимит 13 часов работает для M4A
+  const tooLong = validateHallAudioFile({
+    filename: 'forgotten_dictaphone.m4a',
+    mimeType: 'audio/mp4',
+    buffer: m4aBuf,
+    existingCalls: [],
+    durationSecondsOverride: HALL_MAX_DURATION_SECONDS + 120,
+  });
+  assert.equal(tooLong.valid, false);
+  assert.equal(tooLong.errorCode, 'duration_exceeded_13h');
+  assert.equal(tooLong.format, 'm4a');
+
+  // Лимит сегментов работает для M4A
+  const tooManySegs = validateHallAudioFile({
+    filename: 'too_many_segments.m4a',
+    mimeType: 'audio/mp4',
+    buffer: m4aBuf,
+    existingCalls: [],
+    durationSecondsOverride: 36000,
+    maxSegmentsOverride: 5,
+  });
+  assert.equal(tooManySegs.valid, false);
+  assert.equal(tooManySegs.errorCode, 'segments_exceeded');
+
+  // _probe.txt и произвольный текст отклоняются с обновлённым сообщением
+  const probeRejected = validateHallAudioFile({
+    filename: '_probe.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('s3-health-probe-text', 'utf8'),
+    existingCalls: [],
+    durationSecondsOverride: 10,
+  });
+  assert.equal(probeRejected.valid, false);
+  assert.equal(probeRejected.errorCode, 'invalid_format');
+  assert.match(probeRejected.errorMessage || '', /Принимаются только аудиозаписи WAV, MP3 и M4A\./);
+
+  // Ключ рекордера в S3 сохраняет расширение .m4a
+  const s3Key = buildHallInboxRecorderS3Key({
+    inboxPrefix: 'hall-inbox/',
+    deviceId: 'dictaphone-01',
+    filename: 'REC_20261207_113000.m4a',
+    startedAt: '2026-12-07T07:30:00.000Z',
+    timeZone: 'Europe/Samara',
+    uuid: '11111111-2222-3333-4444-555555555555',
+  });
+  assert.equal(
+    s3Key,
+    'hall-inbox/dictaphone-01/20261207_113000_11111111-2222-3333-4444-555555555555.m4a'
+  );
+});
+
+test('M4A: S3 inbox poller ingests M4A dictaphone file without quarantining it while sending _probe.txt to failed/', async () => {
+  const m4aBuf = createMockM4aBuffer('poller-m4a-payload');
+  const objects = new Map<string, S3InboxDownloadedObject>([
+    [
+      'hall-inbox/dictaphone-01/REC_20261207_120500.m4a',
+      {
+        buffer: m4aBuf,
+        contentType: 'application/octet-stream',
+        metadata: { 'hall-source': 'dictaphone', 'hall-id': 'hall-1' },
+      },
+    ],
+    [
+      'hall-inbox/_probe.txt',
+      {
+        buffer: Buffer.from('probe-file-content', 'utf8'),
+        contentType: 'text/plain',
+      },
+    ],
+  ]);
+
+  const adapter: HallS3InboxAdapter = {
+    bucket: 'test-bucket',
+    keyPrefix: 'salon/',
+    async listObjects(prefix) {
+      return Array.from(objects.entries())
+        .filter(([k]) => k.startsWith(prefix))
+        .map(([k, v]) => ({ key: k, size: v.buffer.length }));
+    },
+    async getObject(key) {
+      const hit = objects.get(key);
+      if (!hit) throw new Error(`Not found: ${key}`);
+      return hit;
+    },
+    async copyObject(src, dest) {
+      const hit = objects.get(src);
+      if (!hit) throw new Error(`Not found: ${src}`);
+      objects.set(dest, { ...hit });
+    },
+    async deleteObject(key) {
+      objects.delete(key);
+    },
+  };
+
+  let ingestedMime = '';
+  let ingestedFormat = '';
+  const pollRes = await runHallInboxPollCycle({
+    createS3Adapter: () => adapter,
+    getExistingCalls: () => [],
+    getDurationSeconds: () => 95,
+    appendLog: () => {},
+    ingestValidatedFile: async (params) => {
+      ingestedMime = params.mimeType;
+      ingestedFormat = params.validation.format || '';
+      return { callId: 'hall-m4a-polled-1', startedAt: params.startedAt, requiresConfirmation: false };
+    },
+  });
+
+  assert.equal(pollRes.processedCount, 1);
+  assert.equal(pollRes.failedCount, 1);
+  assert.equal(ingestedFormat, 'm4a');
+  assert.equal(ingestedMime, 'audio/mp4');
+
+  const remainingKeys = Array.from(objects.keys());
+  assert.ok(remainingKeys.some((k) => k.startsWith('hall-inbox/failed/') && k.endsWith('_probe.txt')));
+  assert.ok(!remainingKeys.some((k) => k.startsWith('hall-inbox/failed/') && k.endsWith('.m4a')));
+});
+
+test('M4A: real ffmpeg duration, WAV 16kHz mono conversion, hall pipeline conversion, and GigaASR routing', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hall-m4a-test-'));
+  try {
+    const m4aPath = path.join(tmpDir, 'sample.m4a');
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=440:sample_rate=16000:duration=0.6',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '64k',
+        '-movflags',
+        '+faststart',
+        m4aPath,
+      ],
+      { stdio: 'pipe', timeout: 15000 }
+    );
+
+    const realM4aBuf = fs.readFileSync(m4aPath);
+    assert.ok(realM4aBuf.length > 100);
+
+    // 1. Валидация формата
+    assert.equal(detectHallAudioFormat('dictaphone_20261207_120000.m4a', 'audio/mp4', realM4aBuf), 'm4a');
+    const validated = validateHallAudioFile({
+      filename: 'dictaphone_20261207_120000.m4a',
+      mimeType: 'audio/mp4',
+      buffer: realM4aBuf,
+      existingCalls: [],
+    });
+    assert.equal(validated.valid, true);
+    assert.equal(validated.format, 'm4a');
+    assert.ok(validated.durationSeconds > 0 && validated.durationSeconds <= 2);
+
+    // 2. Определение длительности через getAudioDuration (ffprobe/ffmpeg)
+    const duration = getAudioDuration(realM4aBuf);
+    assert.ok(duration > 0 && duration <= 2);
+
+    // 3. Конвертация в WAV 16кГц моно через speechkit.convertToWav16kMono
+    const wav16k = convertToWav16kMono(realM4aBuf);
+    assert.ok(wav16k && wav16k.length > 44);
+    assert.equal(wav16k.subarray(0, 4).toString('ascii'), 'RIFF');
+    assert.equal(wav16k.subarray(8, 12).toString('ascii'), 'WAVE');
+    assert.equal(wav16k.readUInt16LE(22), 1); // mono
+    assert.equal(wav16k.readUInt32LE(24), 16000); // 16 kHz
+
+    // 4. Конвертация в зальном пайплайне (hallAudioPipeline.convertHallAudioToWavPcm16k)
+    const hallConverted = convertHallAudioToWavPcm16k(realM4aBuf, undefined, { forceMono: true });
+    assert.equal(hallConverted.channels, 1);
+    assert.equal(hallConverted.wavBuffer.subarray(0, 4).toString('ascii'), 'RIFF');
+    assert.equal(hallConverted.wavBuffer.subarray(8, 12).toString('ascii'), 'WAVE');
+    assert.equal(hallConverted.wavBuffer.readUInt16LE(22), 1);
+    assert.equal(hallConverted.wavBuffer.readUInt32LE(24), 16000);
+
+    // 5. GigaASR маршрутизация: detectAudioFormat остаётся нетронутым, но resolveGigaAmFileMeta определяет m4a -> audio/mp4
+    //    даже без MIME, гарантируя прохождение через convertToWav16kMono до отправки в Cloud.ru
+    const rawFormat = detectAudioFormat(realM4aBuf);
+    assert.equal(rawFormat, 'mp3');
+    const gigaMeta = resolveGigaAmFileMeta(rawFormat, 'application/octet-stream', realM4aBuf);
+    assert.deepEqual(gigaMeta, { ext: 'm4a', mime: 'audio/mp4' });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 

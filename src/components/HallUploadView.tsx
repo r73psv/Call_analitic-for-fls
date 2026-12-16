@@ -123,7 +123,7 @@ interface HallUploadViewProps {
 
 function previewParsedFilenameTimestamp(filename: string): string | null {
   const pcRec = filename.match(
-    /^seg_(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])_([01]\d|2[0-3])([0-5]\d)_(rx[12])\.(wav|mp3)$/i
+    /^seg_(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])_([01]\d|2[0-3])([0-5]\d)_(rx[12])\.(wav|mp3|m4a)$/i
   );
   if (pcRec) {
     const rx = pcRec[6].toLowerCase();
@@ -383,7 +383,7 @@ export function HallUploadView({
             Приём зальных записей
           </h2>
           <p className="text-xs text-slate-500 mt-1">
-            Пакетная ручная загрузка WAV/MP3 и автоматический беспроводной инбокс Timeweb S3 (<span className="font-mono text-slate-700">{inboxStatus?.inboxPrefix || 'hall-inbox/'}</span>).
+            Пакетная ручная загрузка WAV/MP3/M4A и автоматический беспроводной инбокс Timeweb S3 (<span className="font-mono text-slate-700">{inboxStatus?.inboxPrefix || 'hall-inbox/'}</span>).
           </p>
         </div>
 
@@ -425,7 +425,7 @@ export function HallUploadView({
           <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-100">
             <div className="flex items-center gap-2">
               <HardDriveUpload className="w-4 h-4 text-emerald-600" />
-              <h3 className="text-sm font-bold text-slate-900">Ручная пакетная загрузка (WAV / MP3)</h3>
+              <h3 className="text-sm font-bold text-slate-900">Ручная пакетная загрузка (WAV / MP3 / M4A)</h3>
             </div>
             <span className="text-[11px] font-mono text-slate-400">POST /api/hall/audio/batch</span>
           </div>
@@ -529,7 +529,7 @@ export function HallUploadView({
             >
               <Upload className="w-6 h-6 text-slate-400" />
               <div className="text-xs font-semibold text-slate-700">
-                Выберите один или несколько файлов WAV / MP3
+                Выберите один или несколько файлов WAV / MP3 / M4A
               </div>
               <div className="text-[11px] text-slate-400 text-center">
                 Дата начала считывается из <span className="font-mono text-slate-600">REC_20261207_091530.wav</span> и пар ПК-рекордера <span className="font-mono text-slate-600">seg_20261207_0915_rx1.wav</span> / <span className="font-mono text-slate-600">_rx2.wav</span> ({effectiveSalonTimeZone}).
@@ -538,7 +538,7 @@ export function HallUploadView({
                 id="hall-files-input"
                 type="file"
                 multiple
-                accept=".wav,.mp3,audio/wav,audio/mpeg"
+                accept=".wav,.mp3,.m4a,audio/wav,audio/mpeg,audio/mp4,audio/m4a,audio/x-m4a"
                 onChange={handleFileChange}
                 className="sr-only"
               />
@@ -734,7 +734,7 @@ export function HallUploadView({
 
             <div className="p-3 rounded-lg bg-slate-50 border border-slate-100 text-[11px] text-slate-600 space-y-1">
               <div className="font-semibold text-slate-800">Жизненный цикл файла в S3 и ПК-рекордер:</div>
-              <div>1. Новый файл в <span className="font-mono">{inboxStatus?.inboxPrefix || 'hall-inbox/'}</span> проверяется (WAV/MP3, 200 МБ, SHA-256, &le;13 ч, &le;40 сегм.).</div>
+              <div>1. Новый файл в <span className="font-mono">{inboxStatus?.inboxPrefix || 'hall-inbox/'}</span> проверяется (WAV/MP3/M4A, 200 МБ, SHA-256, &le;13 ч, &le;40 сегм.).</div>
               <div>2. ПК-рекордер (<span className="font-mono">seg_YYYYMMDD_HHMM_rx1/rx2.wav</span>): <span className="font-mono">rx1</span>=Менеджер, <span className="font-mono">rx2</span>=Гость; треки с одной минутой объединяются и синхронизируются по «контрольной отметке». При отсутствии пары &gt;{inboxStatus?.limits?.pairWaitMinutes || 120} мин — одиночный трек без оценки.</div>
               <div>3. Требование к ноутбуку ресепшена: включённая автосинхронизация времени (NTP) и часовой пояс салона ({effectiveSalonTimeZone}). Согласие — табличка в зале (<span className="font-mono">hall_signage</span>).</div>
             </div>

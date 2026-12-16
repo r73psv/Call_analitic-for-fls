@@ -22,6 +22,7 @@ import {
   buildHallArchiveS3Key,
   buildHallInboxRecorderS3Key,
   formatHallLongRecordingVkAlert,
+  getHallAudioMimeType,
   getHallInboxPrefix,
   getHallRuntimeLimits,
   getHallSourceLabel,
@@ -804,9 +805,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
           const mimeType =
             file.mimetype && file.mimetype !== 'application/octet-stream'
               ? file.mimetype
-              : validation.format === 'wav'
-              ? 'audio/wav'
-              : 'audio/mpeg';
+              : getHallAudioMimeType(validation.format);
 
           const ingested = ingestHallFileWithPairing({
             readDb: deps.readDb,
@@ -1349,9 +1348,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
       const mimeType =
         rawMimeType && rawMimeType !== 'application/octet-stream' && !rawMimeType.includes('multipart')
           ? rawMimeType
-          : validation.format === 'wav'
-          ? 'audio/wav'
-          : 'audio/mpeg';
+          : getHallAudioMimeType(validation.format);
 
       try {
         await s3Client.s3.send(
@@ -1570,7 +1567,12 @@ export function createHallRouter(deps: HallRouterDeps): Router {
           });
         }
 
-        const fallbackMime = targetOriginalName?.toLowerCase().endsWith('.wav') ? 'audio/wav' : 'audio/mpeg';
+        const lowerTargetName = (targetOriginalName || '').toLowerCase();
+        const fallbackMime = lowerTargetName.endsWith('.wav')
+          ? 'audio/wav'
+          : lowerTargetName.endsWith('.m4a') || lowerTargetName.endsWith('.mp4')
+          ? 'audio/mp4'
+          : 'audio/mpeg';
         const decrypted = await downloadEncryptedAudioOriginalFromS3(targetS3Key, fallbackMime);
 
         const rawName = path.basename(
