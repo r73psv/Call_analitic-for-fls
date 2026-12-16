@@ -22,6 +22,8 @@ import {
 } from '../hallAudioPipeline.js';
 import { computeHallSttBillingStats } from '../callUtils.js';
 import { refineTranscriptRoles } from '../transcriptUtils.js';
+import { HALL_NO_SPEECH_TRANSCRIPT } from '../hallAudioIngestion.js';
+import { analyzeWithGigaChat } from '../gigachat.js';
 import type { CallRecord } from '../../types.js';
 
 /**
@@ -624,4 +626,84 @@ test('PC-recorder paired rx1/rx2 tracks never invoke channelsplit even if raw WA
   assert.equal(res.roleSource, 'device');
   assert.equal(res.sttChannelsCount, 2);
 });
+
+test('Task B: hall pipeline marks ASR no-speech as noSpeechDetected without retries, preserves real STT errors, and GigaChat skips LLM call', async () => {
+  const monoWav = buildSyntheticWav({ sampleRate: 16000, channels: 1, durationSec: 4.0 });
+
+  // 1. ASR вернул вердикт «не содержит разборчивой речи» -> noSpeechDetected=true, без лишних ретраев
+  let noSpeechAttempts = 0;
+  const noSpeechResult = await transcribeHallAudioWithPipeline({
+    audioBuffer: monoWav,
+    callId: 'hall-music-only-1',
+    hallSource: 'dictaphone',
+    deps: {
+      thresholdSeconds: 30,
+      segmentMaxRetries: 2,
+      retryDelayMs: 5,
+      transcribeMonoSegment: async () => {
+        noSpeechAttempts += 1;
+        return {
+          text: '',
+          engine: 'gigaam_v3',
+          attemptedProvider: 'gigaam_v3',
+          error: HALL_NO_SPEECH_TRANSCRIPT,
+        };
+      },
+    },
+  });
+
+  assert.equal(noSpeechAttempts, 1, 'No-speech ASR verdict must not trigger wasted retries');
+  assert.equal(noSpeechResult.noSpeechDetected, true);
+  assert.equal(noSpeechResult.succeededSegmentsCount, 0);
+  assert.equal(noSpeechResult.transcriptIncomplete, false);
+  assert.deepEqual(noSpeechResult.failedSegments, []);
+  assert.equal(noSpeechResult.engine, 'gigaam_v3');
+  assert.equal(noSpeechResult.lastAsrFailReason, 'empty_audio');
+
+  // 2. Реальный сбой STT (HTTP 503) НЕ маскируется под no_speech
+  const sttOutageResult = await transcribeHallAudioWithPipeline({
+    audioBuffer: monoWav,
+    callId: 'hall-stt-outage-1',
+    hallSource: 'dictaphone',
+    deps: {
+      thresholdSeconds: 30,
+      segmentMaxRetries: 0,
+      retryDelayMs: 5,
+      transcribeMonoSegment: async () => ({
+        text: '',
+        engine: 'none',
+        attemptedProvider: 'gigaam_v3',
+        httpStatus: 503,
+        error: 'HTTP 503 Service Unavailable',
+        asrFailReason: 'service_unavailable',
+      }),
+    },
+  });
+
+  assert.equal(sttOutageResult.noSpeechDetected, false);
+  assert.equal(sttOutageResult.transcriptIncomplete, true);
+  assert.equal(sttOutageResult.failedSegments.length, 1);
+
+  // 3. Defense-in-depth: analyzeWithGigaChat для hall no-speech не делает вызов GigaChat
+  //    (даже с throwOnUnavailable: true возвращает пустой null-score результат без ошибки ключа)
+  const skippedAnalysis = await analyzeWithGigaChat(
+    HALL_NO_SPEECH_TRANSCRIPT,
+    'GigaChat:Ultra',
+    45,
+    'Тест Салон',
+    undefined,
+    '2026-12-16T10:35:12.000Z',
+    {
+      throwOnUnavailable: true,
+      hallContext: { isHall: true, roleSource: 'mixed' },
+    }
+  );
+  assert.equal(skippedAnalysis.is_conversation, false);
+  assert.equal(skippedAnalysis.operator_score, null);
+  assert.equal(skippedAnalysis.transcript_summary, '');
+  assert.deepEqual(skippedAnalysis.recommendations, []);
+  assert.deepEqual(skippedAnalysis.operator_mistakes, []);
+  assert.equal(skippedAnalysis.key_facts.call_outcome, 'речь не обнаружена');
+});
+
 

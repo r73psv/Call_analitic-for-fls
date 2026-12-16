@@ -229,6 +229,7 @@ export function sortCallsPreservingHallClassRules(
 
   const isNonEvaluatedEmptyHall = (c: CallRecord): boolean => {
     if (c.source !== 'hall') return false;
+    if (c.status === 'no_speech') return true;
     const cls = c.hall_consultation?.hall_class;
     return cls === 'H-A' || (cls === 'H-B' && c.operator_score === null);
   };

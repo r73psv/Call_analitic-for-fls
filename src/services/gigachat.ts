@@ -27,6 +27,7 @@ import {
   normalizeAdministratorFirstName,
 } from './administratorIdentity.js';
 import { GigaChatModel, AnalysisResult, CallRecord, NextStepItem, KeyFacts, TokenUsage, ContextClarification, StructuredCallSummary, CallEvaluationCriterion, CallEvaluation, HallAudioCoverageReport } from '../types.js';
+import { HALL_NO_SPEECH_MESSAGE, isHallTranscriptNoSpeech } from './hallAudioIngestion.js';
 import {
   VERIFIER_PROMPT,
   CRITERIA_VERIFIER_PROMPT,
@@ -2248,6 +2249,7 @@ export interface AnalyzeWithRetryHallContext {
   coverage?: HallAudioCoverageReport;
   managerName?: string;
   roleSource?: 'channels' | 'diarization' | 'device' | 'mixed';
+  forceAnalyzeNoSpeech?: boolean;
 }
 
 export interface AnalyzeWithRetryOptions {
@@ -2513,8 +2515,30 @@ export async function analyzeWithGigaChat(
   // и Hall Verifier. Телефонный промпт с 17 примерами не затрагивается.
   // ============================================================================
   if (options?.hallContext?.isHall) {
-    const { list: crmMasters } = await getCrmMastersWithSource();
     const hallMeta = options.hallContext;
+    if (!hallMeta.forceAnalyzeNoSpeech && isHallTranscriptNoSpeech(transcript)) {
+      console.log('[GigaChat Hall] Пропуск LLM-анализа: в зальной стенограмме отсутствует разборчивая речь.');
+      return {
+        is_conversation: false,
+        transcript_summary: '',
+        booking_status: 'не применимо',
+        key_facts: {
+          is_dispute: false,
+          dispute_reason: null,
+          promises: [],
+          tone_client: 'нейтральный',
+          tone_manager: 'нейтральный',
+          call_outcome: 'речь не обнаружена',
+          booking_status: 'не применимо',
+          client_issue: HALL_NO_SPEECH_MESSAGE,
+        },
+        recommendations: [],
+        operator_score: null,
+        operator_comment: '',
+        operator_mistakes: [],
+      };
+    }
+    const { list: crmMasters } = await getCrmMastersWithSource();
 
     if (!isGigaChatConfigured()) {
       const reason = 'GigaChat не настроен (ключ отсутствует)';

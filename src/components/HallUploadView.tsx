@@ -136,9 +136,17 @@ function previewParsedFilenameTimestamp(filename: string): string | null {
   const sep = filename.match(
     /(?:^|[^0-9])(20\d{2})[-._](0[1-9]|1[0-2])[-._](0[1-9]|[12]\d|3[01])[_\-\sT]([01]\d|2[0-3])[-.:]([0-5]\d)[-.:]([0-5]\d)(?:[^0-9]|$)/
   );
-  const m = compact || sep;
+  const compactShort = filename.match(
+    /(?:^|[^0-9])(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[_\-\sT]([01]\d|2[0-3])([0-5]\d)([0-5]\d)(?:[^0-9]|$)/
+  );
+  const sepShort = filename.match(
+    /(?:^|[^0-9])(\d{2})[-._](0[1-9]|1[0-2])[-._](0[1-9]|[12]\d|3[01])[_\-\sT]([01]\d|2[0-3])[-.:]([0-5]\d)[-.:]([0-5]\d)(?:[^0-9]|$)/
+  );
+  const fourDigit = compact || sep;
+  const m = fourDigit || compactShort || sepShort;
   if (!m) return null;
-  return `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6]}`;
+  const yearStr = fourDigit ? m[1] : `20${m[1]}`;
+  return `${yearStr}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6]}`;
 }
 
 function getHallSourceLabelRu(source?: HallAudioSource): string {

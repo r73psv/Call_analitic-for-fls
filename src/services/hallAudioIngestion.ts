@@ -35,9 +35,137 @@ export const HALL_CONFIRMATION_STATUS_LABEL = 'Требует подтвержд
 export const HALL_MISSING_PAIR_NOTE = 'второй трек не получен';
 export const HALL_COVERAGE_PAUSE_LABEL = 'пауза покрытия';
 export const HALL_INCOMPLETE_COVERAGE_LABEL = 'неполное покрытие смены';
+export const HALL_NO_SPEECH_STATUS_LABEL = 'Речь не обнаружена';
+export const HALL_NO_SPEECH_MESSAGE =
+  'Аудиозапись не содержит разборчивой речи — оценка качества менеджера не проводилась';
+export const HALL_NO_SPEECH_TRANSCRIPT =
+  'Аудиозапись не содержит разборчивой речи (тишина или звуковой сигнал).';
 
 export type HallAudioFileFormat = 'wav' | 'mp3' | 'm4a';
 export type PcRecorderRxChannel = 'rx1' | 'rx2';
+
+/**
+ * Определяет, является ли строка/вердикт ASR сообщением об отсутствии разборчивой речи
+ * (тишина, фоновая музыка или звуковой сигнал), а не техническим сбоем провайдера.
+ */
+export function isAsrNoSpeechMessage(text?: string | null): boolean {
+  const raw = String(text || '').trim().toLowerCase();
+  if (!raw) return false;
+  return (
+    raw.includes('не содержит разборчивой речи') ||
+    raw.includes('тишина или звуковой сигнал') ||
+    raw.includes('речь не обнаружена') ||
+    raw.includes('отсутствует разборчивая речь') ||
+    raw.includes('отсутствует речь') ||
+    raw.includes('вернуло пустой текст') ||
+    raw.includes('пустой результат распознавания') ||
+    raw === 'empty_audio'
+  );
+}
+
+/**
+ * Проверяет, содержит ли стенограмма зальной записи реальную разборчивую речь.
+ * Возвращает `true`, если речь отсутствует (пустая строка, вердикт ASR «нет речи»
+ * или только таймкоды/метки дикторов/шума без слов).
+ * НЕ маскирует технические ошибки STT (404/503/таймауты/ошибки авторизации).
+ */
+export function isHallTranscriptNoSpeech(
+  transcript?: string | null,
+  sttErrorReason?: string | null,
+  asrFailReason?: string | null
+): boolean {
+  if (asrFailReason === 'empty_audio') return true;
+
+  const rawTranscript = String(transcript || '').trim();
+  const rawError = String(sttErrorReason || '').trim();
+
+  if (isAsrNoSpeechMessage(rawTranscript)) return true;
+
+  // Убираем таймкоды, служебные маркеры сегментов, метки ролей и теги шума/музыки
+  const stripped = rawTranscript
+    .replace(/\[\d{1,3}:\d{2}(?::\d{2})?\]/g, ' ')
+    .replace(/\[?\s*сегмент\s+\d+\s+не\s+расшифрован[^\]]*\]?/gi, ' ')
+    .replace(/(?:^|\n)\s*(?:менеджер|гость|оператор|клиент|сотрудник|собеседник|спикер\s*\d*)\s*:/gi, ' ')
+    .replace(/\[(?:музыка|тишина|шум|фоновый\s+шум|аплодисменты|смех|гудки|пауза|неразборчиво|music|silence|noise|applause)[^\]]*\]/gi, ' ')
+    .replace(/\((?:музыка|тишина|шум|фоновый\s+шум|гудки|пауза|неразборчиво|music|silence|noise)[^)]*\)/gi, ' ')
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .trim();
+
+  const speechWords = stripped
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && /\p{L}/u.test(w));
+
+  if (speechWords.length > 0) {
+    return false;
+  }
+
+  // Если текста речи нет, но была техническая ошибка STT (не вердикт «нет речи») — это технический сбой, а не no_speech
+  if (rawError && !isAsrNoSpeechMessage(rawError)) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Формирует чистую структуру обновления CallRecord для зальной записи без разборчивой речи (`no_speech`):
+ * - без вызова GigaChat, без резюме, без Next Steps, без тегов и без оценки по 10-балльной шкале;
+ * - исключается из VK-алертов и средних показателей оценки менеджеров.
+ */
+export function buildHallNoSpeechCallUpdate(params?: {
+  transcript?: string;
+  engine?: string;
+  hallPipelineMeta?: Partial<CallRecord>;
+}): Partial<CallRecord> {
+  const cleanMsg =
+    params?.transcript && isAsrNoSpeechMessage(params.transcript)
+      ? params.transcript.trim()
+      : HALL_NO_SPEECH_TRANSCRIPT;
+
+  return {
+    status: 'no_speech',
+    transcription_status: HALL_NO_SPEECH_STATUS_LABEL,
+    hall_status_label: HALL_NO_SPEECH_STATUS_LABEL,
+    hall_class: undefined,
+    hall_record_class: undefined,
+    hall_consultation: undefined,
+    transcript: cleanMsg,
+    summary: '',
+    booking_status: 'не применимо',
+    structured_summary: undefined,
+    evaluation: undefined,
+    criteria_scores: undefined,
+    key_facts: {
+      is_dispute: false,
+      dispute_reason: null,
+      promises: [],
+      tone_client: 'нейтральный',
+      tone_manager: 'нейтральный',
+      call_outcome: 'речь не обнаружена',
+      booking_status: 'не применимо',
+      client_issue: HALL_NO_SPEECH_MESSAGE,
+    },
+    trigger_phrases: [],
+    recommendations: [],
+    tags: [],
+    next_steps: [],
+    next_steps_items: [],
+    operator_score: null,
+    operator_comment: '',
+    operator_mistakes: [],
+    missed_opportunities: undefined,
+    verification_report: undefined,
+    verification_flags: undefined,
+    summary_source: undefined,
+    mistakes_source: undefined,
+    feedback_source: undefined,
+    feedback_reason: undefined,
+    fallback_reason: undefined,
+    error_message: undefined,
+    ...(params?.engine ? { transcription_engine: params.engine } : {}),
+    ...(params?.hallPipelineMeta || {}),
+  };
+}
 
 export function getHallAudioMimeType(format?: HallAudioFileFormat | null): string {
   if (format === 'wav') return 'audio/wav';
@@ -416,6 +544,8 @@ export function parsePcRecorderFilename(
  * - REC-2026-12-07_09-15-30.mp3
  * - 20261207_091530.wav
  * - hall1_20261207-091530.wav
+ * - Голос 261216_143512.m4a / Voice 261216_143512.m4a / Запись 261216_143512.wav (YYMMDD_HHMMSS диктофона)
+ * - Голос 20261216_143512.m4a (YYYYMMDD_HHMMSS с любым словом-префиксом)
  * - seg_20261207_0915_rx1.wav / seg_20261207_0915_rx2.wav (ПК-рекордер)
  */
 export function parseStartedAtFromFilename(
@@ -439,29 +569,63 @@ export function parseStartedAtFromFilename(
     };
   }
 
-  // Pattern 1: YYYYMMDD[_- ]HHMMSS
-  const compactMatch = baseName.match(/(?:^|[^0-9])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[_\-\sT]([01]\d|2[0-3])([0-5]\d)([0-5]\d)(?:[^0-9]|$)/);
-  // Pattern 2: YYYY-MM-DD[_- T]HH[-:]MM[-:]SS
-  const separatedMatch = baseName.match(/(?:^|[^0-9])(20\d{2})[-._](0[1-9]|1[0-2])[-._](0[1-9]|[12]\d|3[01])[_\-\sT]([01]\d|2[0-3])[-.:]([0-5]\d)[-.:]([0-5]\d)(?:[^0-9]|$)/);
+  // Pattern 1: YYYYMMDD[_- T]HHMMSS (с необязательной UTC-меткой Z в конце)
+  const compactMatch = baseName.match(
+    /(?:^|[^0-9])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[_\-\sT]([01]\d|2[0-3])([0-5]\d)([0-5]\d)(Z)?(?:[^0-9]|$)/
+  );
+  // Pattern 2: YYYY-MM-DD[_- T]HH[-.:]MM[-.:]SS (с необязательной UTC-меткой Z в конце)
+  const separatedMatch = baseName.match(
+    /(?:^|[^0-9])(20\d{2})[-._](0[1-9]|1[0-2])[-._](0[1-9]|[12]\d|3[01])[_\-\sT]([01]\d|2[0-3])[-.:]([0-5]\d)[-.:]([0-5]\d)(Z)?(?:[^0-9]|$)/
+  );
+  // Pattern 3: диктофон YYMMDD[_- T]HHMMSS (например «Голос 261216_143512.m4a», «Voice 261216_143512.m4a», «REC-OK_261216_143512.wav»)
+  const compactShortYearMatch = baseName.match(
+    /(?:^|[^0-9])(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[_\-\sT]([01]\d|2[0-3])([0-5]\d)([0-5]\d)(Z)?(?:[^0-9]|$)/
+  );
+  // Pattern 4: диктофон YY-MM-DD[_- T]HH[-.:]MM[-.:]SS
+  const separatedShortYearMatch = baseName.match(
+    /(?:^|[^0-9])(\d{2})[-._](0[1-9]|1[0-2])[-._](0[1-9]|[12]\d|3[01])[_\-\sT]([01]\d|2[0-3])[-.:]([0-5]\d)[-.:]([0-5]\d)(Z)?(?:[^0-9]|$)/
+  );
 
-  const match = compactMatch || separatedMatch;
+  const fourDigitMatch = compactMatch || separatedMatch;
+  const twoDigitMatch = !fourDigitMatch ? (compactShortYearMatch || separatedShortYearMatch) : null;
+  const match = fourDigitMatch || twoDigitMatch;
   if (!match) {
     return { parsed: false };
   }
 
-  const year = Number(match[1]);
+  const year = fourDigitMatch ? Number(match[1]) : 2000 + Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
   const hour = Number(match[4]);
   const minute = Number(match[5]);
   const second = Number(match[6]);
+  const isExplicitUtcZ = match[7] === 'Z';
 
-  const timeZone = typeof timeZoneOrOffset === 'string' ? resolveReportTimeZone(timeZoneOrOffset) : resolveReportTimeZone();
-  const explicitOffsetMinutes = typeof timeZoneOrOffset === 'number' ? timeZoneOrOffset : undefined;
+  // Проверка реальной календарной даты (отсекаем, например, 30 февраля)
+  const calCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    calCheck.getUTCFullYear() !== year ||
+    calCheck.getUTCMonth() !== month - 1 ||
+    calCheck.getUTCDate() !== day
+  ) {
+    return { parsed: false };
+  }
+
+  const yyyyStr = String(year).padStart(4, '0');
+  const timeZone =
+    typeof timeZoneOrOffset === 'string'
+      ? resolveReportTimeZone(timeZoneOrOffset)
+      : resolveReportTimeZone();
+  const explicitOffsetMinutes =
+    isExplicitUtcZ
+      ? 0
+      : typeof timeZoneOrOffset === 'number'
+      ? timeZoneOrOffset
+      : undefined;
 
   const converted = zonedWallClockToSalonTimestamps(
     { year, month, day, hour, minute, second },
-    timeZone,
+    isExplicitUtcZ ? 'UTC' : timeZone,
     explicitOffsetMinutes
   );
   if (!converted) {
@@ -474,7 +638,7 @@ export function parseStartedAtFromFilename(
     startedAtLocal: converted.localIsoWithOffset,
     startedAtTimezone: converted.timeZone,
     startedAtOffset: converted.offset,
-    matchedPattern: `${match[1]}-${match[2]}-${match[3]} ${match[4]}:${match[5]}:${match[6]}`,
+    matchedPattern: `${yyyyStr}-${match[2]}-${match[3]} ${match[4]}:${match[5]}:${match[6]}${isExplicitUtcZ ? 'Z' : ''}`,
   };
 }
 

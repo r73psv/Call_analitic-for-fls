@@ -38,6 +38,7 @@ interface CallListProps {
 }
 
 const STATUS_BADGES: Record<string, { label: string; className: string }> = {
+  no_speech: { label: 'Речь не обнаружена', className: 'bg-slate-100 text-slate-700 border-slate-300' },
   needs_transcription: { label: 'Требует расшифровки', className: 'bg-amber-100 text-amber-800 border-amber-300' },
   missed: { label: 'Пропущен', className: 'bg-amber-50 text-amber-600 border-amber-200' },
   Cancel: { label: 'Отменен', className: 'bg-rose-50 text-rose-600 border-rose-200' },
@@ -2221,7 +2222,7 @@ export function CallList({
                             {call.hall_coverage_incomplete_label || 'неполное покрытие смены'}
                           </span>
                         )}
-                      {hallClassMeta && (
+                      {hallClassMeta && call.status !== 'no_speech' && (
                         <span
                           className={`text-[9px] font-semibold px-1.5 py-0.2 rounded border ${hallClassMeta.badgeClass}`}
                           title={`${hallClassMeta.code}: ${hallClassMeta.label}`}
@@ -2364,8 +2365,10 @@ export function CallList({
                 </div>
 
                 <div className="text-xs text-slate-500 line-clamp-2 mb-2">
-                  {call.asr_fail_reason === 'service_unavailable' ||
-                  call.transcription_status === 'Ожидает расшифровки (сервис ASR недоступен)'
+                  {call.status === 'no_speech'
+                    ? 'Аудиозапись не содержит разборчивой речи — оценка качества менеджера не проводилась'
+                    : call.asr_fail_reason === 'service_unavailable' ||
+                      call.transcription_status === 'Ожидает расшифровки (сервис ASR недоступен)'
                     ? 'Звонок будет обработан после восстановления сервиса расшифровки'
                     : call.summary || call.transcript || 'Загрузка...'}
                 </div>
@@ -2393,7 +2396,7 @@ export function CallList({
                     <span className="font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/60 px-1.5 py-0.2 rounded-sm text-[10px]">
                       {call.model_used || 'GigaChat:Lite'}
                     </span>
-                    {(call.booking_status || call.key_facts?.booking_status) && (
+                    {call.status !== 'no_speech' && (call.booking_status || call.key_facts?.booking_status) && (
                       <span className={`font-semibold px-1.5 py-0.2 rounded-sm text-[10px] border ${
                         (call.booking_status || call.key_facts?.booking_status) === 'согласие'
                           ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
@@ -2407,7 +2410,7 @@ export function CallList({
                       </span>
                     )}
                     {/* Tone Badge */}
-                    {call.key_facts?.tone_client && (
+                    {call.status !== 'no_speech' && call.key_facts?.tone_client && (
                       <span
                         className={`font-semibold px-1.5 py-0.2 rounded-sm text-[10px] border flex items-center gap-0.5 ${sentiment.badgeClass}`}
                         title={`Тональность: ${call.key_facts.tone_client}`}

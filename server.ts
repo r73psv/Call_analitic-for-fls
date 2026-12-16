@@ -88,11 +88,16 @@ import {
 import { runHallInboxPollCycle, getHallInboxPollerState } from './src/services/hallInboxPoller.js';
 import {
   HALL_MISSING_PAIR_NOTE,
+  HALL_NO_SPEECH_STATUS_LABEL,
+  HALL_NO_SPEECH_TRANSCRIPT,
+  buildHallNoSpeechCallUpdate,
   getHallDefaultId,
   getHallInboxPollIntervalMs,
   getHallInboxPrefix,
   getHallRuntimeLimits,
   getTtlPolicyDays,
+  isAsrNoSpeechMessage,
+  isHallTranscriptNoSpeech,
 } from './src/services/hallAudioIngestion.js';
 import { createHallSequentialPipelineQueue } from './src/services/hallPipelineQueue.js';
 import {
@@ -745,6 +750,7 @@ function isTechnicalFailedCall(call: any): boolean {
     call.is_answered === false ||
     call.status === 'missed' ||
     call.status === 'needs_transcription' ||
+    call.status === 'no_speech' ||
     call.requires_confirmation === true ||
     call.asr_fail_reason === 'service_unavailable'
   ) {
@@ -809,6 +815,7 @@ function isTechnicalFailedCall(call: any): boolean {
 // Helper to inspect parsed result for technical failure markers
 function isTechnicalErrorResult(res: Partial<CallRecord>): boolean {
   if (!res) return true;
+  if (res.status === 'no_speech') return false;
   if (res.error_message && String(res.error_message).trim().length > 0) {
     return true;
   }
@@ -1119,10 +1126,12 @@ async function analyzeCallTextOrAudio(
     };
     missingPairTrack?: boolean;
     onHallProgress?: (completedSegments: number, totalSegments: number) => void;
+    forceAnalyzeNoSpeech?: boolean;
   }
 ): Promise<Partial<CallRecord>> {
   let cleanTranscript = (transcriptInput || '').trim();
   let usedTranscriptionEngine: string | undefined;
+  let hallPipelineNoSpeech = false;
   let sttAttempts = 1;
   let preparedWavBuffer: Buffer | undefined;
   let sttHttpStatus: number | undefined;
@@ -1295,6 +1304,36 @@ async function analyzeCallTextOrAudio(
             'hall',
             `[Hall Pipeline] Стенограмма зала сформирована (${getSttProviderLabel(attemptedSttProvider)}, role_source=${pipelineRes.roleSource}, сегментов=${pipelineRes.segmentCount}, сбоев=${pipelineRes.failedSegments.length}, STT=${pipelineRes.sttBilledHours.toFixed(2)}ч).`
           );
+        } else if (pipelineRes.noSpeechDetected) {
+          hallPipelineNoSpeech = true;
+          const isMissingPair = Boolean(options?.missingPairTrack || pipelineRes.missingPairTrack);
+          hallPipelineMeta = {
+            role_source: pipelineRes.roleSource,
+            segment_count: pipelineRes.segmentCount,
+            transcript_incomplete: false,
+            failed_segments: undefined,
+            stt_billed_seconds: pipelineRes.sttBilledSeconds,
+            stt_channels_count: pipelineRes.sttChannelsCount,
+            ...(pipelineRes.syncMethod
+              ? {
+                  hall_pair_sync_offset_sec: pipelineRes.syncOffsetSec ?? 0,
+                  hall_pair_sync_method: pipelineRes.syncMethod,
+                }
+              : {}),
+            ...(isMissingPair
+              ? {
+                  hall_missing_pair_track: true,
+                  hall_missing_pair_note: HALL_MISSING_PAIR_NOTE,
+                }
+              : {}),
+          };
+          sttErrorReason = pipelineRes.lastError || HALL_NO_SPEECH_TRANSCRIPT;
+          usedTranscriptionEngine = pipelineRes.engine !== 'none' ? pipelineRes.engine : undefined;
+          appendLog(
+            'info',
+            'hall',
+            `[Hall Pipeline] Разборчивая речь не обнаружена (${getSttProviderLabel(attemptedSttProvider)}). Статус no_speech — оценка качества не проводится.`
+          );
         } else {
           hallPipelineMeta = undefined;
           sttErrorReason =
@@ -1398,10 +1437,40 @@ async function analyzeCallTextOrAudio(
       // ВАЖНО: используем именно того провайдера, который фактически запускался,
       // а не повторный вызов resolveActiveSttProvider() (глобальная настройка могла поменяться пока шёл запрос).
       const activeProviderLabel = getSttProviderLabel(attemptedSttProvider);
+      const isNoSpeechVerdict = Boolean(
+        hallPipelineNoSpeech ||
+        isAsrNoSpeechMessage(sttErrorReason) ||
+        sttFailReason === 'empty_audio'
+      );
       const isHardSttFailure = Boolean(
         sttErrorReason &&
-        !sttErrorReason.includes('не содержит разборчивой речи')
+        !isNoSpeechVerdict
       );
+
+      // Для зальных записей без разборчивой речи (тишина / фоновая музыка) не вызываем GigaChat,
+      // не выставляем оценку и присваиваем статус no_speech (если администратор не запросил принудительный пересчёт).
+      if (options?.source === 'hall' && !isHardSttFailure) {
+        if (options?.forceAnalyzeNoSpeech) {
+          appendLog(
+            'info',
+            'hall',
+            `[Hall Pipeline] Принудительный пересчёт администратором для записи без речи (${options?.callId || 'hall'}).`
+          );
+          cleanTranscript =
+            '[Принудительный анализ администратором: ASR не обнаружил разборчивой речи в аудиозаписи (тишина или фоновый звук).]';
+        } else {
+          appendLog(
+            'info',
+            'hall',
+            `[Hall Pipeline] Запись ${options?.callId || 'hall'} не содержит разборчивой речи — присвоен статус no_speech, вызов GigaChat пропущен.`
+          );
+          return buildHallNoSpeechCallUpdate({
+            transcript: sttErrorReason || HALL_NO_SPEECH_TRANSCRIPT,
+            engine: usedTranscriptionEngine,
+            hallPipelineMeta,
+          });
+        }
+      }
 
       if (isHardSttFailure) {
         const resolvedFailReason =
@@ -1634,25 +1703,46 @@ async function analyzeCallTextOrAudio(
       };
     }
 
-    appendLog('warning', 'gigachat', 'Отсутствует аудиозапись или текст диалога для анализа. Вызов ИИ пропущен.');
-    return {
-      transcript: 'Запись разговора и стенограмма отсутствуют',
-      summary: 'Звонок не состоялся или аудиозапись не была сохранена на сервере АТС.',
-      key_facts: {
-        is_dispute: false,
-        dispute_reason: null,
-        promises: [],
-        tone_client: 'нейтральный',
-        tone_manager: 'нейтральный',
-        call_outcome: 'не состоялся',
-        booking_status: 'не применимо',
-        client_issue: 'Отсутствует аудиозапись или текст для анализа'
-      },
-      trigger_phrases: [],
-      recommendations: ['Обеспечить наличие аудиозаписи или текста диалога для проведения анализа.'],
-      operator_score: null,
-      operator_comment: 'Оценка не выставлена: аудиозапись отсутствует.'
-    };
+    if (!cleanTranscript) {
+      appendLog('warning', 'gigachat', 'Отсутствует аудиозапись или текст диалога для анализа. Вызов ИИ пропущен.');
+      return {
+        transcript: 'Запись разговора и стенограмма отсутствуют',
+        summary: 'Звонок не состоялся или аудиозапись не была сохранена на сервере АТС.',
+        key_facts: {
+          is_dispute: false,
+          dispute_reason: null,
+          promises: [],
+          tone_client: 'нейтральный',
+          tone_manager: 'нейтральный',
+          call_outcome: 'не состоялся',
+          booking_status: 'не применимо',
+          client_issue: 'Отсутствует аудиозапись или текст для анализа'
+        },
+        trigger_phrases: [],
+        recommendations: ['Обеспечить наличие аудиозаписи или текста диалога для проведения анализа.'],
+        operator_score: null,
+        operator_comment: 'Оценка не выставлена: аудиозапись отсутствует.'
+      };
+    }
+  }
+
+  // Дополнительная защита для зальных записей: если ASR вернул только вердикт об отсутствии речи,
+  // теги шума/музыки или пустой диалог — не отправляем в GigaChat (кроме принудительного пересчёта админом).
+  if (
+    options?.source === 'hall' &&
+    !options?.forceAnalyzeNoSpeech &&
+    isHallTranscriptNoSpeech(cleanTranscript, sttErrorReason, sttFailReason)
+  ) {
+    appendLog(
+      'info',
+      'hall',
+      `[Hall Pipeline] Стенограмма зальной записи ${options?.callId || 'hall'} не содержит разборчивой речи — присвоен статус no_speech, вызов GigaChat пропущен.`
+    );
+    return buildHallNoSpeechCallUpdate({
+      transcript: sttErrorReason || cleanTranscript || HALL_NO_SPEECH_TRANSCRIPT,
+      engine: usedTranscriptionEngine,
+      hallPipelineMeta,
+    });
   }
 
   // 2. Anonymize transcript per 152-ФЗ before sending to LLM
@@ -1694,6 +1784,7 @@ async function analyzeCallTextOrAudio(
           coverage: hallCoverage,
           managerName: options?.managerName,
           roleSource: hallPipelineMeta?.role_source || options?.roleSource,
+          forceAnalyzeNoSpeech: Boolean(options?.forceAnalyzeNoSpeech),
         }
       : undefined;
 
@@ -2032,8 +2123,12 @@ async function sendToVk(call: CallRecord, config: VkConfig, force: boolean = fal
     return { success: false, error: 'Интеграция с VK отключена или отсутствует токен' };
   }
 
-  // Do NOT send to VK if recording was failed or transcript is missing / loading / error placeholder or technical error occurred
+  // Do NOT send to VK if recording has no speech, failed, or transcript is missing / loading / error placeholder
   const statusStr = String(call.status);
+  if (statusStr === 'no_speech') {
+    appendLog('info', 'vk', `[Интеграция VK] Запись ${call.call_id} имеет статус no_speech (речь не обнаружена) — отправка в VK пропущена.`);
+    return { success: false, skipped: true, error: 'Запись без разборчивой речи не отправляется в VK' };
+  }
   const isTechnicalError = isTechnicalErrorResult(call) || isTechnicalFailedCall(call);
   const isFailedOrLoading = statusStr === 'failed' || 
                             statusStr === 'error' || 
@@ -6097,16 +6192,32 @@ app.post('/api/calls/:id/reanalyze', async (req, res) => {
     return res.status(403).json({ error: 'Недостаточно прав для переанализа (доступно только Администраторам и Управляющим)' });
   }
 
-  const { model: modelOverride, sttProvider, transcriptionModel, transcription_model, forceRetranscribe } = req.body || {};
+  const {
+    model: modelOverride,
+    sttProvider,
+    transcriptionModel,
+    transcription_model,
+    forceRetranscribe,
+    forceAnalyzeNoSpeech,
+  } = req.body || {};
+  const wantsForceAnalyzeNoSpeech = Boolean(forceAnalyzeNoSpeech);
+  if (wantsForceAnalyzeNoSpeech && userRole !== 'admin') {
+    return res.status(403).json({
+      error: 'Принудительный пересчёт записи без речи доступен только Администратору',
+    });
+  }
   const rawRequestedStt = sttProvider ?? transcriptionModel ?? transcription_model;
   const normalizedStt = rawRequestedStt ? normalizeSttProvider(String(rawRequestedStt)) : undefined;
   const shouldForceRetranscribe =
-    forceRetranscribe !== undefined ? Boolean(forceRetranscribe) : Boolean(normalizedStt);
+    forceRetranscribe !== undefined
+      ? Boolean(forceRetranscribe)
+      : Boolean(normalizedStt || wantsForceAnalyzeNoSpeech);
   try {
     const updatedCall = await performCallReanalysis(id, modelOverride, {
       sttProvider: normalizedStt,
       forceRetranscribe: shouldForceRetranscribe,
       isManual: true,
+      forceAnalyzeNoSpeech: wantsForceAnalyzeNoSpeech,
     });
     const isModelUnavailableFallback = Boolean(
       updatedCall &&
@@ -6432,7 +6543,12 @@ const latestReanalysisSeqByCallId = new Map<string, number>();
 async function performCallReanalysis(
   callId: string,
   modelOverride?: string,
-  options?: { sttProvider?: SttProvider; forceRetranscribe?: boolean; isManual?: boolean }
+  options?: {
+    sttProvider?: SttProvider;
+    forceRetranscribe?: boolean;
+    isManual?: boolean;
+    forceAnalyzeNoSpeech?: boolean;
+  }
 ): Promise<any> {
   const reanalysisSeq = (latestReanalysisSeqByCallId.get(callId) || 0) + 1;
   latestReanalysisSeqByCallId.set(callId, reanalysisSeq);
@@ -6643,9 +6759,15 @@ async function performCallReanalysis(
         };
       } else if (call.source === 'hall' && call.hall_archive_s3_key && !call.audio_deleted) {
         try {
+          const lowerOrig = (call.original_filename || '').toLowerCase();
+          const fallbackHallMime = lowerOrig.endsWith('.wav')
+            ? 'audio/wav'
+            : lowerOrig.endsWith('.m4a') || lowerOrig.endsWith('.mp4')
+            ? 'audio/mp4'
+            : 'audio/mpeg';
           const decrypted = await downloadEncryptedAudioOriginalFromS3(
             call.hall_archive_s3_key,
-            call.original_filename?.toLowerCase().endsWith('.wav') ? 'audio/wav' : 'audio/mpeg'
+            fallbackHallMime
           );
           if (decrypted && decrypted.buffer.length > 0) {
             saveAudioToCache(decrypted.buffer, decrypted.mimeType, callId, audioUrl);
@@ -6768,6 +6890,7 @@ async function performCallReanalysis(
         hallPairBuffers,
         missingPairTrack: isMissingPairTrack,
         onHallProgress,
+        forceAnalyzeNoSpeech: options?.forceAnalyzeNoSpeech,
       }
     );
 
@@ -6819,8 +6942,10 @@ async function performCallReanalysis(
       }
 
       const isDeferredAsr = analysisResult.status === 'needs_transcription';
+      const isNoSpeech = analysisResult.status === 'no_speech';
       const isFailed =
         !isDeferredAsr &&
+        !isNoSpeech &&
         ((audioDownloadFailed && !existingTranscript) ||
           Boolean(analysisResult.error_message) ||
           isTechnicalErrorResult(analysisResult));
@@ -6828,7 +6953,11 @@ async function performCallReanalysis(
         s3Key: finalDb.calls[finalCallIdx].pending_asr_s3_key,
         localPath: finalDb.calls[finalCallIdx].pending_asr_local_path,
       };
-      const nextStatus: CallRecord['status'] = isDeferredAsr ? 'needs_transcription' : (isFailed ? 'failed' : 'completed');
+      const nextStatus: CallRecord['status'] = isDeferredAsr
+        ? 'needs_transcription'
+        : isNoSpeech
+        ? 'no_speech'
+        : (isFailed ? 'failed' : 'completed');
 
       finalDb.calls[finalCallIdx] = {
         ...finalDb.calls[finalCallIdx],
@@ -6842,6 +6971,10 @@ async function performCallReanalysis(
         ...(nextStatus === 'completed'
           ? {
               transcription_status: undefined,
+              hall_status_label:
+                finalDb.calls[finalCallIdx].hall_status_label === HALL_NO_SPEECH_STATUS_LABEL
+                  ? undefined
+                  : analysisResult.hall_status_label ?? finalDb.calls[finalCallIdx].hall_status_label,
               asr_fail_reason: undefined,
               asr_failed_model: undefined,
               asr_last_request_id: undefined,
@@ -6858,6 +6991,40 @@ async function performCallReanalysis(
               pending_asr_last_error: undefined,
             }
           : {}),
+        ...(nextStatus === 'no_speech'
+          ? {
+              transcription_status: HALL_NO_SPEECH_STATUS_LABEL,
+              hall_status_label: HALL_NO_SPEECH_STATUS_LABEL,
+              hall_class: undefined,
+              hall_record_class: undefined,
+              hall_consultation: undefined,
+              evaluation: undefined,
+              criteria_scores: undefined,
+              structured_summary: undefined,
+              next_steps: [],
+              next_steps_items: [],
+              tags: [],
+              operator_score: null,
+              operator_mistakes: [],
+              recommendations: [],
+              asr_fail_reason: undefined,
+              asr_failed_model: undefined,
+              asr_last_request_id: undefined,
+              asr_endpoint_path: undefined,
+              asr_catalog_verdict: undefined,
+              asr_catalog_summary: undefined,
+              asr_404_consecutive_failures: undefined,
+              pending_asr_alert_sent_at: undefined,
+              pending_asr_s3_key: undefined,
+              pending_asr_local_path: undefined,
+              pending_asr_wav_ready: undefined,
+              pending_asr_mime_type: undefined,
+              pending_asr_retry_after: undefined,
+              pending_asr_last_error: undefined,
+              fallback_reason: undefined,
+              error_message: undefined,
+            }
+          : {}),
         is_demo: false,
         model_used: selectedModel,
         gigachat_model: selectedModel.startsWith('GigaChat') ? (selectedModel as GigaChatModel) : 'GigaChat:Ultra'
@@ -6868,7 +7035,7 @@ async function performCallReanalysis(
       const savedCall = finalDb.calls[finalCallIdx];
       writeDb(finalDb);
 
-      if (nextStatus === 'completed' && (previousPendingMeta.s3Key || previousPendingMeta.localPath)) {
+      if ((nextStatus === 'completed' || nextStatus === 'no_speech') && (previousPendingMeta.s3Key || previousPendingMeta.localPath)) {
         deletePendingTranscriptionAudio(previousPendingMeta).catch(() => {});
       }
 
@@ -7973,7 +8140,8 @@ app.get('/api/stats', (req, res) => {
 
   const total = calls.length;
   const disputes = calls.filter(c => c.key_facts.is_dispute).length;
-  const totalScore = calls.reduce((acc, c) => acc + (c.operator_score || 0), 0);
+  const scoredCalls = calls.filter(c => typeof c.operator_score === 'number' && !isNaN(c.operator_score));
+  const totalScore = scoredCalls.reduce((acc, c) => acc + (c.operator_score as number), 0);
   const success = calls.filter(c => c.key_facts.call_outcome === 'успешно').length;
 
   const tone_client = { neutral: 0, discontent: 0, aggressive: 0 };
@@ -7997,8 +8165,9 @@ app.get('/api/stats', (req, res) => {
     hourlyMap[h] = { total: 0, booked: 0, declined: 0, consultation: 0, disputes: 0, totalScore: 0, scoreCount: 0, missed: 0 };
   }
 
-  // Include all calls (both completed and missed for peak load estimation) scoped to the user's salon
-  const allCallsForHourly: any[] = salonCalls;
+  // Include all calls (both completed and missed for peak load estimation) scoped to the user's salon,
+  // excluding hall no_speech recordings from consultation/sentiment/score metrics
+  const allCallsForHourly: any[] = salonCalls.filter((c: any) => c.status !== 'no_speech');
   allCallsForHourly.forEach((c: any) => {
     try {
       const d = new Date(c.timestamp);
@@ -8154,7 +8323,7 @@ app.get('/api/stats', (req, res) => {
   const stats: DashboardStats = {
     totalCalls: total,
     disputeRate: Math.round((disputes / total) * 100),
-    averageScore: Number((totalScore / total).toFixed(1)),
+    averageScore: scoredCalls.length > 0 ? Number((totalScore / scoredCalls.length).toFixed(1)) : 0,
     successRate: Math.round((success / total) * 100),
     toneStats: {
       client: tone_client,

@@ -809,7 +809,16 @@ export function aggregateDailyCallsReport(
     { name: string; totalCalls: number; answeredCalls: number; bookings: number; scoreSum: number; scoreCount: number }
   >();
 
+  let noSpeechSkippedCount = 0;
+
   for (const call of dayCalls) {
+    const statusLower = String(call.status || '').toLowerCase();
+    // Записи без разборчивой речи (no_speech) не участвуют в статистике оценок, консультаций и менеджеров
+    if (statusLower === 'no_speech') {
+      noSpeechSkippedCount++;
+      continue;
+    }
+
     if (call.type === 'outgoing') {
       outgoingCalls++;
     } else {
@@ -818,7 +827,6 @@ export function aggregateDailyCallsReport(
 
     const missed = isMissedCall(call);
     const booked = isBookedCall(call);
-    const statusLower = String(call.status || '').toLowerCase();
 
     if (statusLower === 'needs_transcription' || statusLower === 'transcription_failed') {
       needsTranscriptionCount++;
@@ -893,7 +901,7 @@ export function aggregateDailyCallsReport(
     }
   }
 
-  const totalCalls = dayCalls.length;
+  const totalCalls = Math.max(0, dayCalls.length - noSpeechSkippedCount);
   const missedRatePct = totalCalls > 0 ? Math.round((missedCalls / totalCalls) * 100) : 0;
   const conversionFromTotalPct = totalCalls > 0 ? Math.round((bookingsCount / totalCalls) * 100) : 0;
   const conversionFromAnsweredPct = answeredCalls > 0 ? Math.round((bookingsCount / answeredCalls) * 100) : 0;
@@ -920,7 +928,7 @@ export function aggregateDailyCallsReport(
     }));
 
   // Агрегация показателей зального контура (классы H-A..H-D, средний балл строго по H-C + H-D, замечания, покрытие, сбои)
-  const hallDayCalls = dayCalls.filter((c) => c.source === 'hall');
+  const hallDayCalls = dayCalls.filter((c) => c.source === 'hall' && c.status !== 'no_speech');
   let hallStats: HallDailyReportStats | undefined;
   if (hallDayCalls.length > 0) {
     let classHDCount = 0;

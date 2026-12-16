@@ -13,7 +13,9 @@ import {
   getHallRuntimeLimits,
   HALL_DEFAULT_SEGMENT_OVERLAP,
   HALL_DEFAULT_SEGMENT_SECONDS,
+  HALL_NO_SPEECH_TRANSCRIPT,
   HALL_SEGMENTATION_THRESHOLD_SECONDS,
+  isAsrNoSpeechMessage,
 } from './hallAudioIngestion.js';
 import type { TimedUtterance } from './speechkit.js';
 import {
@@ -105,6 +107,7 @@ export interface HallPipelineResult {
   lastEndpointPath?: string;
   lastCatalogVerdict?: string;
   lastCatalogSummary?: string;
+  noSpeechDetected?: boolean;
   tempDirCleaned: boolean;
 }
 
@@ -869,6 +872,8 @@ export async function transcribeHallAudioWithPipeline(params: {
     ): Promise<{
       outputs: HallSegmentTranscriptInput[];
       succeeded: number;
+      noSpeechCount: number;
+      hardFailureCount: number;
       failed: HallFailedSegmentInfo[];
       engine: string;
       attemptedProvider: SttProvider;
@@ -884,6 +889,8 @@ export async function transcribeHallAudioWithPipeline(params: {
       const outputs: HallSegmentTranscriptInput[] = [];
       const failed: HallFailedSegmentInfo[] = [];
       let succeeded = 0;
+      let noSpeechCount = 0;
+      let hardFailureCount = 0;
       let engine = 'none';
       let attemptedProvider: SttProvider = 'yandex_speechkit';
       let lastError: string | undefined;
@@ -898,6 +905,7 @@ export async function transcribeHallAudioWithPipeline(params: {
       for (const chunk of chunks) {
         let segResult: TranscriptionResult | null = null;
         let segError: string | undefined;
+        let segNoSpeech = false;
 
         for (let attempt = 0; attempt <= segmentMaxRetries; attempt++) {
           try {
@@ -918,6 +926,17 @@ export async function transcribeHallAudioWithPipeline(params: {
             }
             if (res.text && res.text.trim()) {
               segResult = res;
+              break;
+            }
+            const isNoSpeechSeg =
+              !res.httpStatus &&
+              (!res.asrFailReason || res.asrFailReason === 'empty_audio') &&
+              (!res.error || isAsrNoSpeechMessage(res.error));
+            if (isNoSpeechSeg) {
+              segNoSpeech = true;
+              segError = res.error || HALL_NO_SPEECH_TRANSCRIPT;
+              lastError = segError;
+              lastAsrFailReason = res.asrFailReason || 'empty_audio';
               break;
             }
             const errText = res.error || 'Пустой результат распознавания сегмента';
@@ -960,7 +979,18 @@ export async function transcribeHallAudioWithPipeline(params: {
             utterances: segResult.timedUtterances,
             failed: false,
           });
+        } else if (segNoSpeech) {
+          noSpeechCount += 1;
+          outputs.push({
+            segmentIndex: chunk.segmentIndex,
+            startOffsetSec: chunk.startOffsetSec,
+            durationSec: chunk.durationSec,
+            channel,
+            text: '',
+            failed: false,
+          });
         } else {
+          hardFailureCount += 1;
           const reason = segError || 'Ошибка распознавания сегмента';
           failed.push({
             segmentIndex: chunk.segmentIndex,
@@ -988,6 +1018,8 @@ export async function transcribeHallAudioWithPipeline(params: {
       return {
         outputs,
         succeeded,
+        noSpeechCount,
+        hardFailureCount,
         failed,
         engine,
         attemptedProvider,
@@ -1034,10 +1066,24 @@ export async function transcribeHallAudioWithPipeline(params: {
       const billedHours = Number((billedSeconds / 3600).toFixed(4));
 
       if (totalSucceeded === 0) {
+        const isPureNoSpeech =
+          leftRun.noSpeechCount + rightRun.noSpeechCount > 0 &&
+          leftRun.hardFailureCount + rightRun.hardFailureCount === 0;
+        const resolvedEngine =
+          isPureNoSpeech
+            ? (leftRun.engine !== 'none' ? leftRun.engine : rightRun.engine)
+            : 'none';
+        if (isPureNoSpeech) {
+          appendLog?.(
+            'info',
+            'hall',
+            `[Hall Pipeline] ${params.callId || 'hall'}: разборчивая речь не обнаружена (тишина/фоновый звук), статус no_speech.`
+          );
+        }
         resultObj = {
           transcript: '',
           roleSource: 'channels',
-          engine: 'none',
+          engine: resolvedEngine,
           attemptedProvider: rightRun.attemptedProvider || leftRun.attemptedProvider,
           channelsDetected: converted.channels,
           sttChannelsCount: 2,
@@ -1046,11 +1092,14 @@ export async function transcribeHallAudioWithPipeline(params: {
           sttBilledHours: billedHours,
           segmentCount: leftChunks.length,
           succeededSegmentsCount: 0,
-          transcriptIncomplete: true,
-          failedSegments: allFailed,
-          lastError: rightRun.lastError || leftRun.lastError || 'Не удалось расшифровать ни один сегмент записи.',
-          lastErrorStatus: rightRun.lastErrorStatus ?? leftRun.lastErrorStatus,
-          lastAsrFailReason: rightRun.lastAsrFailReason || leftRun.lastAsrFailReason,
+          transcriptIncomplete: !isPureNoSpeech,
+          failedSegments: isPureNoSpeech ? [] : allFailed,
+          noSpeechDetected: isPureNoSpeech,
+          lastError: isPureNoSpeech
+            ? HALL_NO_SPEECH_TRANSCRIPT
+            : rightRun.lastError || leftRun.lastError || 'Не удалось расшифровать ни один сегмент записи.',
+          lastErrorStatus: isPureNoSpeech ? undefined : (rightRun.lastErrorStatus ?? leftRun.lastErrorStatus),
+          lastAsrFailReason: isPureNoSpeech ? 'empty_audio' : (rightRun.lastAsrFailReason || leftRun.lastAsrFailReason),
           lastFailedModel: rightRun.lastFailedModel || leftRun.lastFailedModel,
           lastRequestId: rightRun.lastRequestId || leftRun.lastRequestId,
           lastEndpointPath: rightRun.lastEndpointPath || leftRun.lastEndpointPath,
@@ -1119,10 +1168,18 @@ export async function transcribeHallAudioWithPipeline(params: {
     const billedHours = Number((billedSeconds / 3600).toFixed(4));
 
     if (monoRun.succeeded === 0) {
+      const isPureNoSpeech = monoRun.noSpeechCount > 0 && monoRun.hardFailureCount === 0;
+      if (isPureNoSpeech) {
+        appendLog?.(
+          'info',
+          'hall',
+          `[Hall Pipeline] ${params.callId || 'hall'}: разборчивая речь не обнаружена (тишина/фоновый звук), статус no_speech.`
+        );
+      }
       resultObj = {
         transcript: '',
         roleSource,
-        engine: 'none',
+        engine: isPureNoSpeech ? monoRun.engine : 'none',
         attemptedProvider: monoRun.attemptedProvider,
         channelsDetected: originalChannels,
         sttChannelsCount: 1,
@@ -1131,11 +1188,14 @@ export async function transcribeHallAudioWithPipeline(params: {
         sttBilledHours: billedHours,
         segmentCount: monoChunks.length,
         succeededSegmentsCount: 0,
-        transcriptIncomplete: true,
-        failedSegments: monoRun.failed,
-        lastError: monoRun.lastError || 'Не удалось расшифровать ни один сегмент записи.',
-        lastErrorStatus: monoRun.lastErrorStatus,
-        lastAsrFailReason: monoRun.lastAsrFailReason,
+        transcriptIncomplete: !isPureNoSpeech,
+        failedSegments: isPureNoSpeech ? [] : monoRun.failed,
+        noSpeechDetected: isPureNoSpeech,
+        lastError: isPureNoSpeech
+          ? HALL_NO_SPEECH_TRANSCRIPT
+          : monoRun.lastError || 'Не удалось расшифровать ни один сегмент записи.',
+        lastErrorStatus: isPureNoSpeech ? undefined : monoRun.lastErrorStatus,
+        lastAsrFailReason: isPureNoSpeech ? 'empty_audio' : monoRun.lastAsrFailReason,
         lastFailedModel: monoRun.lastFailedModel,
         lastRequestId: monoRun.lastRequestId,
         lastEndpointPath: monoRun.lastEndpointPath,
@@ -1385,6 +1445,8 @@ export async function transcribeHallPcPairWithPipeline(params: {
       const outputs: HallSegmentTranscriptInput[] = [];
       const failed: HallFailedSegmentInfo[] = [];
       let succeeded = 0;
+      let noSpeechCount = 0;
+      let hardFailureCount = 0;
       let engine = 'none';
       let attemptedProvider: SttProvider = 'yandex_speechkit';
       let lastError: string | undefined;
@@ -1399,6 +1461,7 @@ export async function transcribeHallPcPairWithPipeline(params: {
       for (const chunk of chunks) {
         let segResult: TranscriptionResult | null = null;
         let segError: string | undefined;
+        let segNoSpeech = false;
 
         for (let attempt = 0; attempt <= segmentMaxRetries; attempt++) {
           try {
@@ -1421,6 +1484,17 @@ export async function transcribeHallPcPairWithPipeline(params: {
             );
             if (hasSpeech) {
               segResult = res;
+              break;
+            }
+            const isNoSpeechSeg =
+              !res.httpStatus &&
+              (!res.asrFailReason || res.asrFailReason === 'empty_audio') &&
+              (!res.error || isAsrNoSpeechMessage(res.error));
+            if (isNoSpeechSeg) {
+              segNoSpeech = true;
+              segError = res.error || HALL_NO_SPEECH_TRANSCRIPT;
+              lastError = segError;
+              lastAsrFailReason = res.asrFailReason || 'empty_audio';
               break;
             }
             const errText = res.error || 'Пустой результат распознавания сегмента';
@@ -1471,7 +1545,18 @@ export async function transcribeHallPcPairWithPipeline(params: {
             utterances: segResult.timedUtterances,
             failed: false,
           });
+        } else if (segNoSpeech) {
+          noSpeechCount += 1;
+          outputs.push({
+            segmentIndex: chunk.segmentIndex,
+            startOffsetSec: chunk.startOffsetSec,
+            durationSec: chunk.durationSec,
+            channel,
+            text: '',
+            failed: false,
+          });
         } else {
+          hardFailureCount += 1;
           const reason = segError || 'Ошибка распознавания сегмента';
           failed.push({
             segmentIndex: chunk.segmentIndex,
@@ -1502,6 +1587,8 @@ export async function transcribeHallPcPairWithPipeline(params: {
       return {
         outputs,
         succeeded,
+        noSpeechCount,
+        hardFailureCount,
         failed,
         engine,
         attemptedProvider,
@@ -1521,6 +1608,8 @@ export async function transcribeHallPcPairWithPipeline(params: {
     const rx2Run = rx2Prepared ? await runTrackSegments(rx2Prepared.chunks, 'R') : null;
 
     const totalSucceeded = (rx1Run?.succeeded || 0) + (rx2Run?.succeeded || 0);
+    const totalNoSpeech = (rx1Run?.noSpeechCount || 0) + (rx2Run?.noSpeechCount || 0);
+    const totalHardFailures = (rx1Run?.hardFailureCount || 0) + (rx2Run?.hardFailureCount || 0);
     const allFailed = [...(rx1Run?.failed || []), ...(rx2Run?.failed || [])];
     const hasBothTracks = Boolean(rx1Prepared && rx2Prepared);
     const sttChannelsCount = hasBothTracks ? 2 : 1;
@@ -1537,10 +1626,18 @@ export async function transcribeHallPcPairWithPipeline(params: {
       rx1Run?.attemptedProvider || rx2Run?.attemptedProvider || 'yandex_speechkit';
 
     if (totalSucceeded === 0) {
+      const isPureNoSpeech = totalNoSpeech > 0 && totalHardFailures === 0;
+      if (isPureNoSpeech) {
+        appendLog?.(
+          'info',
+          'hall',
+          `[Hall PC-Recorder] ${params.callId || 'hall'}: разборчивая речь не обнаружена (тишина/фоновый звук), статус no_speech.`
+        );
+      }
       resultObj = {
         transcript: '',
         roleSource: 'device',
-        engine: 'none',
+        engine: isPureNoSpeech ? effectiveEngine : 'none',
         attemptedProvider,
         channelsDetected: sttChannelsCount,
         sttChannelsCount,
@@ -1549,17 +1646,19 @@ export async function transcribeHallPcPairWithPipeline(params: {
         sttBilledHours: billedHours,
         segmentCount: totalSegments,
         succeededSegmentsCount: 0,
-        transcriptIncomplete: true,
-        failedSegments: allFailed,
+        transcriptIncomplete: !isPureNoSpeech,
+        failedSegments: isPureNoSpeech ? [] : allFailed,
+        noSpeechDetected: isPureNoSpeech,
         syncOffsetSec: 0,
         syncMethod: hasBothTracks ? 'start_minute' : 'single_track',
         missingPairTrack: !hasBothTracks,
-        lastError:
-          rx2Run?.lastError ||
-          rx1Run?.lastError ||
-          'Не удалось расшифровать ни один сегмент записи ПК-рекордера.',
-        lastErrorStatus: rx2Run?.lastErrorStatus ?? rx1Run?.lastErrorStatus,
-        lastAsrFailReason: rx2Run?.lastAsrFailReason || rx1Run?.lastAsrFailReason,
+        lastError: isPureNoSpeech
+          ? HALL_NO_SPEECH_TRANSCRIPT
+          : rx2Run?.lastError ||
+            rx1Run?.lastError ||
+            'Не удалось расшифровать ни один сегмент записи ПК-рекордера.',
+        lastErrorStatus: isPureNoSpeech ? undefined : (rx2Run?.lastErrorStatus ?? rx1Run?.lastErrorStatus),
+        lastAsrFailReason: isPureNoSpeech ? 'empty_audio' : (rx2Run?.lastAsrFailReason || rx1Run?.lastAsrFailReason),
         lastFailedModel: rx2Run?.lastFailedModel || rx1Run?.lastFailedModel,
         lastRequestId: rx2Run?.lastRequestId || rx1Run?.lastRequestId,
         lastEndpointPath: rx2Run?.lastEndpointPath || rx1Run?.lastEndpointPath,

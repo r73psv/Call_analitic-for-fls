@@ -393,7 +393,7 @@ export interface CallRecord {
   operator_name?: string;
   spoken_operator_name?: string | null;
   audio_url?: string;
-  status: 'processing' | 'completed' | 'failed' | 'needs_transcription' | 'Success' | 'missed' | 'Cancel' | 'Busy' | 'NotAvailable' | 'NotAllowed' | 'NotFound' | 'transcription_failed' | 'analysis_failed';
+  status: 'processing' | 'completed' | 'failed' | 'needs_transcription' | 'no_speech' | 'Success' | 'missed' | 'Cancel' | 'Busy' | 'NotAvailable' | 'NotAllowed' | 'NotFound' | 'transcription_failed' | 'analysis_failed';
   transcription_status?: string;
   error_message?: string;
 

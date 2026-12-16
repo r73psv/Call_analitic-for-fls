@@ -212,19 +212,20 @@ export function StatsGrid({ stats, calls = [], authToken, userRole, salonName }:
 
   function computeStats(list: CallRecord[]) {
     const totalCalls = list.length;
-    const incomingCalls = list.filter(c => c.type === 'incoming').length;
-    const outgoingCalls = list.filter(c => c.type === 'outgoing').length;
-    const completedCalls = list.filter(c => c.status === 'completed' || (c.is_answered && c.duration_seconds > 0)).length;
-    const missedCalls = list.filter(c => c.status === 'missed' || !c.is_answered || c.duration_seconds === 0).length;
-    const bookedCount = list.filter(c => c.booking_status === 'согласие' || c.key_facts?.call_outcome === 'запись' || c.key_facts?.call_outcome === 'успешно').length;
-    const declinedCount = list.filter(c => c.booking_status === 'отказ' || c.key_facts?.call_outcome === 'отказ').length;
-    const consultationCount = list.filter(c => c.booking_status === 'консультация' || c.key_facts?.call_outcome === 'консультация').length;
-    const conversionRate = totalCalls > 0 ? Math.round((bookedCount / totalCalls) * 100) : 0;
-    const scored = list.filter(c => typeof c.operator_score === 'number' && c.operator_score !== null && !isNaN(c.operator_score));
+    const evaluableList = list.filter(c => c.status !== 'no_speech');
+    const incomingCalls = evaluableList.filter(c => c.type === 'incoming').length;
+    const outgoingCalls = evaluableList.filter(c => c.type === 'outgoing').length;
+    const completedCalls = evaluableList.filter(c => c.status === 'completed' || (c.is_answered && c.duration_seconds > 0)).length;
+    const missedCalls = evaluableList.filter(c => c.status === 'missed' || !c.is_answered || c.duration_seconds === 0).length;
+    const bookedCount = evaluableList.filter(c => c.booking_status === 'согласие' || c.key_facts?.call_outcome === 'запись' || c.key_facts?.call_outcome === 'успешно').length;
+    const declinedCount = evaluableList.filter(c => c.booking_status === 'отказ' || c.key_facts?.call_outcome === 'отказ').length;
+    const consultationCount = evaluableList.filter(c => c.booking_status === 'консультация' || c.key_facts?.call_outcome === 'консультация').length;
+    const conversionRate = evaluableList.length > 0 ? Math.round((bookedCount / evaluableList.length) * 100) : 0;
+    const scored = evaluableList.filter(c => typeof c.operator_score === 'number' && c.operator_score !== null && !isNaN(c.operator_score));
     const averageScore = scored.length > 0 ? parseFloat((scored.reduce((acc, c) => acc + (c.operator_score || 0), 0) / scored.length).toFixed(1)) : 0;
-    const disputeCount = list.filter(c => !!c.key_facts?.is_dispute).length;
-    const disputeRate = totalCalls > 0 ? Math.round((disputeCount / totalCalls) * 100) : 0;
-    const avgDurationSec = totalCalls > 0 ? Math.round(list.reduce((acc, c) => acc + (c.duration_seconds || 0), 0) / totalCalls) : 0;
+    const disputeCount = evaluableList.filter(c => !!c.key_facts?.is_dispute).length;
+    const disputeRate = evaluableList.length > 0 ? Math.round((disputeCount / evaluableList.length) * 100) : 0;
+    const avgDurationSec = evaluableList.length > 0 ? Math.round(evaluableList.reduce((acc, c) => acc + (c.duration_seconds || 0), 0) / evaluableList.length) : 0;
 
     return {
       totalCalls,
@@ -294,6 +295,7 @@ export function StatsGrid({ stats, calls = [], authToken, userRole, salonName }:
     }> = {};
 
     currentCalls.forEach((c) => {
+      if (c.status === 'no_speech') return;
       const resolved = resolveCallAdministratorName(c);
       const name = resolved.name;
       if (!map[name]) {
@@ -323,6 +325,7 @@ export function StatsGrid({ stats, calls = [], authToken, userRole, salonName }:
 
     if (isComparative) {
       previousCalls.forEach((c) => {
+        if (c.status === 'no_speech') return;
         const resolved = resolveCallAdministratorName(c);
         const name = resolved.name;
         if (!map[name]) {
@@ -462,7 +465,7 @@ export function StatsGrid({ stats, calls = [], authToken, userRole, salonName }:
       }> = {};
 
       calls.forEach((c) => {
-        if (!c.timestamp) return;
+        if (c.status === 'no_speech' || !c.timestamp) return;
         const d = new Date(c.timestamp);
         if (isNaN(d.getTime())) return;
         // Europe/Samara is UTC+4
@@ -674,7 +677,7 @@ export function StatsGrid({ stats, calls = [], authToken, userRole, salonName }:
     const dayTotals = [0, 0, 0, 0, 0, 0, 0];
 
     calls.forEach((c) => {
-      if (!c.timestamp) return;
+      if (c.status === 'no_speech' || !c.timestamp) return;
       const date = new Date(c.timestamp);
       if (isNaN(date.getTime())) return;
       const samaraDate = new Date(date.getTime() + 4 * 60 * 60 * 1000);

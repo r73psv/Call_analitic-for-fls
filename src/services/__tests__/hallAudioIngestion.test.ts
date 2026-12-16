@@ -15,6 +15,7 @@ import { CallRecord, LogEntry } from '../../types.js';
 import {
   buildHallArchiveS3Key,
   buildHallInboxRecorderS3Key,
+  buildHallNoSpeechCallUpdate,
   buildTimewebHallInboxIamPolicy,
   computeAudioSha256,
   detectHallAudioFormat,
@@ -25,6 +26,11 @@ import {
   HALL_LONG_RECORDING_ERROR,
   HALL_MAX_DURATION_SECONDS,
   HALL_MAX_FILE_SIZE_BYTES,
+  HALL_NO_SPEECH_MESSAGE,
+  HALL_NO_SPEECH_STATUS_LABEL,
+  HALL_NO_SPEECH_TRANSCRIPT,
+  isAsrNoSpeechMessage,
+  isHallTranscriptNoSpeech,
   normalizeHallSource,
   parseStartedAtFromFilename,
   sanitizeHallDeviceId,
@@ -49,10 +55,12 @@ import { createHallSequentialPipelineQueue } from '../hallPipelineQueue.js';
 import { runCleanup } from '../../store/cleanup.js';
 import type { AppDatabase } from '../../store/store.js';
 import {
+  aggregateDailyCallsReport,
   formatNaiveDateTimeInputWithSalonOffset,
   parseHallStartedAtInput,
   resolveReportTimeZone,
 } from '../vkDailyReport.js';
+import { sortCallsPreservingHallClassRules } from '../hallUiUtils.js';
 import { convertToWav16kMono, detectAudioFormat, getAudioDuration } from '../speechkit.js';
 import { convertHallAudioToWavPcm16k } from '../hallAudioPipeline.js';
 import { resolveGigaAmFileMeta } from '../gigaam-asr.js';
@@ -1769,6 +1777,240 @@ test('M4A: real ffmpeg duration, WAV 16kHz mono conversion, hall pipeline conver
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Task A: parseStartedAtFromFilename parses dictaphone YYMMDD_HHMMSS with Cyrillic/Latin prefixes and preserves regressions', () => {
+  // Реальный кейс из инцидента: Голос 261216_143512.m4a -> 16.12.2026 14:35:12 Europe/Samara (UTC+4)
+  const dictaphoneRu = parseStartedAtFromFilename('Голос 261216_143512.m4a', 'Europe/Samara');
+  assert.equal(dictaphoneRu.parsed, true);
+  assert.equal(dictaphoneRu.startedAt, '2026-12-16T10:35:12.000Z');
+  assert.equal(dictaphoneRu.startedAtLocal, '2026-12-16T14:35:12+04:00');
+  assert.equal(dictaphoneRu.startedAtTimezone, 'Europe/Samara');
+  assert.equal(dictaphoneRu.startedAtOffset, '+04:00');
+  assert.equal(dictaphoneRu.matchedPattern, '2026-12-16 14:35:12');
+
+  // Произвольные префиксы кириллицей и латиницей + 4-значный год и разделители
+  for (const name of [
+    'Voice 261216_143512.m4a',
+    'Запись 261216_143512.wav',
+    'REC-OK_261216_143512.m4a',
+    'Голос 20261216_143512.m4a',
+    'Запись_26-12-16_14-35-12.m4a',
+  ]) {
+    const parsed = parseStartedAtFromFilename(name, 'Europe/Samara');
+    assert.equal(parsed.parsed, true, `Expected ${name} to parse`);
+    assert.equal(parsed.startedAt, '2026-12-16T10:35:12.000Z', `Wrong UTC for ${name}`);
+    assert.equal(parsed.startedAtLocal, '2026-12-16T14:35:12+04:00', `Wrong local ISO for ${name}`);
+  }
+
+  // Регрессии: существующие форматы REC_YYYYMMDD_HHMMSS, PC-рекордер seg_YYYYMMDD_HHMM_rx1, явная метка UTC (Z)
+  const rec = parseStartedAtFromFilename('REC_20261207_091530.wav', 'Europe/Samara');
+  assert.equal(rec.parsed, true);
+  assert.equal(rec.startedAt, '2026-12-07T05:15:30.000Z');
+
+  const pcSeg = parseStartedAtFromFilename('seg_20261207_0915_rx1.wav', 'Europe/Samara');
+  assert.equal(pcSeg.parsed, true);
+  assert.equal(pcSeg.startedAt, '2026-12-07T05:15:00.000Z');
+
+  const utcLabeled = parseStartedAtFromFilename('REC_20261216_103512Z.wav', 'Europe/Samara');
+  assert.equal(utcLabeled.parsed, true);
+  assert.equal(utcLabeled.startedAt, '2026-12-16T10:35:12.000Z');
+
+  // Несуществующие календарные даты и файлы без даты отклоняются
+  assert.equal(parseStartedAtFromFilename('Голос 260230_143512.m4a', 'Europe/Samara').parsed, false);
+  assert.equal(parseStartedAtFromFilename('Голос 261301_143512.m4a', 'Europe/Samara').parsed, false);
+  assert.equal(parseStartedAtFromFilename('voice_note.m4a', 'Europe/Samara').parsed, false);
+  assert.equal(parseStartedAtFromFilename('Голос без даты.m4a', 'Europe/Samara').parsed, false);
+});
+
+test('Task A: S3 inbox poller ingests "Голос 261216_143512.m4a" without manual started_at confirmation', async () => {
+  const m4aBuf = createMockM4aBuffer('dictaphone-cyrillic-yymmdd');
+  const objects = new Map<string, S3InboxDownloadedObject>([
+    [
+      'hall-inbox/dictaphone-01/Голос 261216_143512.m4a',
+      {
+        buffer: m4aBuf,
+        contentType: 'audio/mp4',
+        metadata: { 'hall-source': 'dictaphone', 'hall-id': 'hall-1' },
+      },
+    ],
+  ]);
+
+  const adapter: HallS3InboxAdapter = {
+    bucket: 'test-bucket',
+    keyPrefix: 'salon/',
+    async listObjects(prefix) {
+      return Array.from(objects.entries())
+        .filter(([k]) => k.startsWith(prefix))
+        .map(([k, v]) => ({ key: k, size: v.buffer.length }));
+    },
+    async getObject(key) {
+      const hit = objects.get(key);
+      if (!hit) throw new Error(`Not found: ${key}`);
+      return hit;
+    },
+    async copyObject(src, dest) {
+      const hit = objects.get(src);
+      if (!hit) throw new Error(`Not found: ${src}`);
+      objects.set(dest, { ...hit });
+    },
+    async deleteObject(key) {
+      objects.delete(key);
+    },
+  };
+
+  let capturedStartedAt: string | undefined;
+  let capturedRequiresConfirmation: boolean | undefined;
+
+  const pollRes = await runHallInboxPollCycle({
+    createS3Adapter: () => adapter,
+    getExistingCalls: () => [],
+    getDurationSeconds: () => 42,
+    appendLog: () => {},
+    ingestValidatedFile: async (params) => {
+      capturedStartedAt = params.startedAt;
+      capturedRequiresConfirmation = !params.startedAtParsed;
+      return {
+        callId: 'hall-dictaphone-cyrillic-1',
+        startedAt: params.startedAt,
+        requiresConfirmation: !params.startedAtParsed,
+      };
+    },
+  });
+
+  assert.equal(pollRes.processedCount, 1);
+  assert.equal(pollRes.awaitingConfirmationCount, 0);
+  assert.equal(capturedRequiresConfirmation, false);
+  assert.equal(capturedStartedAt, '2026-12-16T10:35:12.000Z');
+});
+
+test('Task B: no_speech detection, CallRecord builder, daily report stats exclusion, and list sorting', () => {
+  // 1. Вердикты ASR об отсутствии речи распознаются, а технические ошибки STT — нет
+  assert.equal(isAsrNoSpeechMessage(HALL_NO_SPEECH_TRANSCRIPT), true);
+  assert.equal(isHallTranscriptNoSpeech('', HALL_NO_SPEECH_TRANSCRIPT), true);
+  assert.equal(isHallTranscriptNoSpeech(HALL_NO_SPEECH_TRANSCRIPT), true);
+  assert.equal(isHallTranscriptNoSpeech('[00:00:02] [музыка] [тишина]'), true);
+  assert.equal(isHallTranscriptNoSpeech('', 'HTTP 503 Service Unavailable'), false);
+  assert.equal(isHallTranscriptNoSpeech('[00:00:03] Менеджер: Добрый день! Подсказать по маникюру?'), false);
+
+  // 2. buildHallNoSpeechCallUpdate не выставляет оценку, резюме, Next Steps, теги и класс консультации
+  const noSpeechPatch = buildHallNoSpeechCallUpdate({
+    transcript: HALL_NO_SPEECH_TRANSCRIPT,
+    engine: 'gigaam_v3',
+  });
+  assert.equal(noSpeechPatch.status, 'no_speech');
+  assert.equal(noSpeechPatch.hall_status_label, HALL_NO_SPEECH_STATUS_LABEL);
+  assert.equal(noSpeechPatch.operator_score, null);
+  assert.equal(noSpeechPatch.summary, '');
+  assert.deepEqual(noSpeechPatch.tags, []);
+  assert.deepEqual(noSpeechPatch.next_steps, []);
+  assert.deepEqual(noSpeechPatch.recommendations, []);
+  assert.equal(noSpeechPatch.hall_class, undefined);
+  assert.equal(noSpeechPatch.hall_consultation, undefined);
+  assert.equal(noSpeechPatch.evaluation, undefined);
+  assert.equal(noSpeechPatch.key_facts?.client_issue, HALL_NO_SPEECH_MESSAGE);
+
+  // 3. Ежедневный отчёт и средний балл менеджеров полностью исключают no_speech
+  const normalHallCall: CallRecord = {
+    call_id: 'hall-normal-1',
+    timestamp: '2026-12-16T08:00:00.000Z',
+    duration_seconds: 180,
+    model_used: 'GigaChat:Ultra',
+    transcript: '[00:00:01] Менеджер: Здравствуйте, я Анна! Чем могу помочь?\n[00:00:05] Гость: Хочу записаться на маникюр.',
+    summary: 'Консультация и запись на маникюр',
+    booking_status: 'согласие',
+    key_facts: {
+      is_dispute: false,
+      dispute_reason: null,
+      promises: [],
+      tone_client: 'нейтральный',
+      tone_manager: 'спокойный',
+      call_outcome: 'запись',
+      booking_status: 'согласие',
+    },
+    trigger_phrases: [],
+    recommendations: [],
+    operator_score: 9,
+    operator_comment: 'Отлично',
+    operator_name: 'Анна',
+    status: 'completed',
+    source: 'hall',
+    hall_source: 'dictaphone',
+    hall_class: 'H-D',
+    hall_consultation: {
+      hall_class: 'H-D',
+      manager_name: 'Анна',
+      overall_score: 9,
+      role_confidence: 'high',
+      summary: {
+        service_interest: 'маникюр',
+        objections: 'нет',
+        manager_promises: 'нет',
+        mentioned_services_prices: 'маникюр 2000',
+        offered_upsells: 'уход',
+        guest_mood: 'позитивное',
+        consultation_outcome: 'запись',
+        personal_details: 'не озвучено',
+      },
+      criteria: [],
+      mistakes: [],
+      next_steps: [],
+      short_summary: 'Консультация и запись на маникюр',
+      auditor_verdict: 'Отличная работа менеджера',
+    },
+  };
+
+  const silentHallCall: CallRecord = {
+    call_id: 'hall-no-speech-1',
+    timestamp: '2026-12-16T10:35:12.000Z',
+    duration_seconds: 55,
+    model_used: 'GigaChat:Ultra',
+    transcript: HALL_NO_SPEECH_TRANSCRIPT,
+    summary: '',
+    booking_status: 'не применимо',
+    key_facts: {
+      is_dispute: false,
+      dispute_reason: null,
+      promises: [],
+      tone_client: 'нейтральный',
+      tone_manager: 'нейтральный',
+      call_outcome: 'речь не обнаружена',
+      booking_status: 'не применимо',
+      client_issue: HALL_NO_SPEECH_MESSAGE,
+    },
+    trigger_phrases: [],
+    recommendations: [],
+    tags: [],
+    next_steps: [],
+    operator_score: null,
+    operator_comment: '',
+    operator_name: 'Анна',
+    status: 'no_speech',
+    source: 'hall',
+    hall_source: 'dictaphone',
+    hall_status_label: HALL_NO_SPEECH_STATUS_LABEL,
+  };
+
+  const report = aggregateDailyCallsReport(
+    [normalHallCall, silentHallCall],
+    '2026-12-16',
+    { timeZone: 'Europe/Samara' }
+  );
+  assert.equal(report.totalCalls, 1);
+  assert.equal(report.consultationsCount, 0);
+  assert.equal(report.bookingsCount, 1);
+  assert.equal(report.avgOperatorScore, 9);
+  assert.equal(report.hallStats?.totalHallRecords, 1);
+  assert.equal(report.hallStats?.avgEvaluatedScore, 9);
+
+  // 4. В сортировке «проблемные / низкий балл» no_speech не поднимается наверх перед оценёнными записями
+  const sortedProblematic = sortCallsPreservingHallClassRules(
+    [silentHallCall, normalHallCall],
+    'problematic'
+  );
+  assert.equal(sortedProblematic[0].call_id, 'hall-normal-1');
+  assert.equal(sortedProblematic[1].call_id, 'hall-no-speech-1');
+});
+
 
 
 

@@ -131,8 +131,9 @@ export function CallDetails({
   const isHallCoverageViewer = userRole === 'admin' || userRole === 'manager';
   const isHallPcPair =
     call.source === 'hall' && (call.hall_source === 'pc_recorder' || call.role_source === 'device');
+  const isHallNoSpeech = call.source === 'hall' && call.status === 'no_speech';
   const effectiveHallClass = call.hall_class || call.hall_consultation?.hall_class;
-  const hallClassMeta = call.source === 'hall' ? getHallClassMeta(effectiveHallClass) : null;
+  const hallClassMeta = call.source === 'hall' && !isHallNoSpeech ? getHallClassMeta(effectiveHallClass) : null;
   const ttlReglamentText = formatTtlReglamentNotice(ttlSettings);
   const [sendingVk, setSendingVk] = useState(false);
   const [sentVk, setSentVk] = useState(false);
@@ -159,6 +160,8 @@ export function CallDetails({
   const [audioReloadKey, setAudioReloadKey] = useState(0);
   const [reanalyzeError, setReanalyzeError] = useState<string | null>(null);
   const [retryingFromBanner, setRetryingFromBanner] = useState(false);
+  const [confirmingForceNoSpeech, setConfirmingForceNoSpeech] = useState(false);
+  const [forcingNoSpeechReanalyze, setForcingNoSpeechReanalyze] = useState(false);
   const [openVerifierKey, setOpenVerifierKey] = useState<string | null>(null);
   const [hallConfirmStartedAt, setHallConfirmStartedAt] = useState('');
   const [hallConfirmHallId, setHallConfirmHallId] = useState(call.hall_id || '');
@@ -173,6 +176,8 @@ export function CallDetails({
     setAudioReloadKey(0);
     setReanalyzeError(null);
     setRetryingFromBanner(false);
+    setConfirmingForceNoSpeech(false);
+    setForcingNoSpeechReanalyze(false);
     setOpenVerifierKey(null);
     setHallConfirmStartedAt('');
     setHallConfirmHallId(call.hall_id || '');
@@ -359,6 +364,47 @@ export function CallDetails({
       setReanalyzeError(err?.message || 'Ошибка повторного анализа');
     } finally {
       setRetryingFromBanner(false);
+    }
+  };
+
+  const handleForceNoSpeechReanalyze = async () => {
+    if (forcingNoSpeechReanalyze || userRole !== 'admin') return;
+    setForcingNoSpeechReanalyze(true);
+    setReanalyzeError(null);
+    try {
+      const token = typeof window !== 'undefined' ? localStorage.getItem('callqa_auth_token') : null;
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'x-user-role': userRole,
+      };
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+      const modelToUse =
+        call.model_used && call.model_used.startsWith('GigaChat:')
+          ? call.model_used
+          : 'GigaChat:Ultra';
+      const res = await fetch(`/api/calls/${call.call_id}/reanalyze`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: modelToUse,
+          ...(activeSttModel ? { sttProvider: activeSttModel } : {}),
+          forceRetranscribe: true,
+          forceAnalyzeNoSpeech: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setReanalyzeError(data?.fallback_reason || data?.error || `Ошибка сервера: HTTP ${res.status}`);
+        return;
+      }
+      setConfirmingForceNoSpeech(false);
+      if (onCallUpdated) onCallUpdated(data as CallRecord);
+    } catch (err: any) {
+      setReanalyzeError(err?.message || 'Ошибка принудительного пересчёта');
+    } finally {
+      setForcingNoSpeechReanalyze(false);
     }
   };
 
@@ -2028,6 +2074,19 @@ export function CallDetails({
                       </span>
                     </>
                   )}
+                {isHallNoSpeech && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span
+                      id={`hall-no-speech-badge-${call.call_id}`}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold bg-slate-100 text-slate-700 border-slate-300"
+                      title="Аудиозапись не содержит разборчивой речи — оценка качества менеджера не проводилась"
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
+                      <span>Речь не обнаружена</span>
+                    </span>
+                  </>
+                )}
                 {hallClassMeta && (
                   <>
                     <span className="text-slate-300">·</span>
@@ -2158,7 +2217,7 @@ export function CallDetails({
               )}
             </div>
           )}
-          {call.source === 'hall' && call.hall_consultation && (
+          {call.source === 'hall' && !isHallNoSpeech && call.hall_consultation && (
             <div
               id={`hall-consultation-card-${call.call_id}`}
               className="mt-3 rounded-xl border border-slate-200 bg-white p-3.5 text-xs text-slate-700 space-y-3"
@@ -2365,6 +2424,7 @@ export function CallDetails({
             currentSttEngine={call.transcription_engine}
             activeSttModel={activeSttModel}
             hasAudio={Boolean(call.audio_url && !call.audio_deleted)}
+            isNoSpeechRecord={isHallNoSpeech}
             onReanalyzed={(updated) => {
               if (updated.summary_source === 'model') {
                 setReanalyzeError(null);
@@ -2378,16 +2438,20 @@ export function CallDetails({
           {/* AI Next Steps Toolbar Button */}
           <button
             onClick={handleGenerateNextSteps}
-            disabled={generatingNextSteps || !call.transcript}
+            disabled={generatingNextSteps || !call.transcript || isHallNoSpeech}
             id="btn-generate-next-steps"
-            className={`text-xs font-semibold px-3.5 py-1.5 rounded-lg border flex items-center gap-1.5 transition-all cursor-pointer ${
+            className={`text-xs font-semibold px-3.5 py-1.5 rounded-lg border flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
               generatingNextSteps
                 ? 'bg-purple-100 text-purple-800 border-purple-300 animate-pulse'
                 : currentNextStepsItems.length > 0
                 ? 'bg-purple-50 hover:bg-purple-100 text-purple-800 border-purple-200'
                 : 'bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white border-transparent shadow-xs'
             }`}
-            title="Использовать ИИ для формирования отдельного списка 'Next Steps' (следующих шагов) для администратора"
+            title={
+              isHallNoSpeech
+                ? 'Недоступно для записи без разборчивой речи'
+                : "Использовать ИИ для формирования отдельного списка 'Next Steps' (следующих шагов) для администратора"
+            }
           >
             <Sparkles className={`w-3.5 h-3.5 ${generatingNextSteps ? 'animate-spin text-purple-600' : currentNextStepsItems.length > 0 ? 'text-purple-600' : 'text-purple-200'}`} />
             <span>
@@ -2402,16 +2466,20 @@ export function CallDetails({
           {/* Clarify Context with GigaChat Button */}
           <button
             onClick={scrollToClarify}
-            disabled={!call.transcript}
+            disabled={!call.transcript || isHallNoSpeech}
             id="btn-clarify-context-gigachat"
-            className={`text-xs font-semibold px-3.5 py-1.5 rounded-lg border flex items-center gap-1.5 transition-all cursor-pointer shadow-3xs ${
+            className={`text-xs font-semibold px-3.5 py-1.5 rounded-lg border flex items-center gap-1.5 transition-all cursor-pointer shadow-3xs disabled:opacity-45 disabled:cursor-not-allowed ${
               isClarifying
                 ? 'bg-rose-100 text-rose-800 border-rose-300 animate-pulse'
                 : call.context_clarifications && call.context_clarifications.length > 0
                 ? 'bg-rose-50 hover:bg-rose-100 text-rose-900 border-rose-200'
                 : 'bg-gradient-to-r from-rose-50 via-white to-amber-50 hover:bg-rose-100 text-rose-900 border-rose-200'
             }`}
-            title="Отправить дополнительный вопрос по конкретному звонку в GigaChat для получения уточненной выжимки или проверки фактов"
+            title={
+              isHallNoSpeech
+                ? 'Недоступно для записи без разборчивой речи'
+                : 'Отправить дополнительный вопрос по конкретному звонку в GigaChat для получения уточненной выжимки или проверки фактов'
+            }
           >
             <MessageSquareQuote className="w-3.5 h-3.5 text-rose-600" />
             <span>Уточнить контекст у ИИ</span>
@@ -2424,8 +2492,8 @@ export function CallDetails({
 
           <button
             onClick={handleVk}
-            disabled={sendingVk || call.status !== 'completed'}
-            className={`text-xs font-medium px-3.5 py-1.5 rounded-lg border flex items-center gap-1.5 transition-all ${
+            disabled={sendingVk || call.status !== 'completed' || isHallNoSpeech}
+            className={`text-xs font-medium px-3.5 py-1.5 rounded-lg border flex items-center gap-1.5 transition-all disabled:opacity-45 disabled:cursor-not-allowed ${
               sentVk 
                 ? 'bg-emerald-50 text-emerald-700 border-emerald-200' 
                 : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-200'
@@ -2618,6 +2686,92 @@ export function CallDetails({
 
         {/* Left column (Analysis & Recommendations) */}
         <div className="lg:col-span-7 space-y-5">
+          {isHallNoSpeech ? (
+            <div
+              id={`hall-no-speech-card-${call.call_id}`}
+              className="rounded-2xl border border-slate-200 bg-slate-50/80 p-6 space-y-4"
+            >
+              <div className="flex items-start gap-3">
+                <div className="p-2.5 rounded-xl bg-white border border-slate-200 text-slate-500 shrink-0">
+                  <Volume2 className="w-5 h-5" />
+                </div>
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-bold text-slate-900">Речь не обнаружена</h3>
+                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-200/80 text-slate-700">
+                      Без оценки
+                    </span>
+                  </div>
+                  <p className="text-sm text-slate-700 leading-relaxed">
+                    Аудиозапись не содержит разборчивой речи — оценка качества менеджера не проводилась.
+                  </p>
+                  <p className="text-xs text-slate-500 leading-relaxed">
+                    Запись исключена из расчёта среднего балла менеджеров, резюме, Next Steps, тегов и алертов VK. Вы можете прослушать аудиозапись в плеере справа.
+                  </p>
+                </div>
+              </div>
+
+              {userRole === 'admin' && (
+                <div className="border-t border-slate-200 pt-4 space-y-2.5">
+                  {!confirmingForceNoSpeech ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs text-slate-500">
+                        Слышите речь при прослушивании? Администратор может запустить анализ принудительно.
+                      </span>
+                      <button
+                        type="button"
+                        id={`btn-force-no-speech-reanalyze-${call.call_id}`}
+                        onClick={() => setConfirmingForceNoSpeech(true)}
+                        disabled={forcingNoSpeechReanalyze}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${forcingNoSpeechReanalyze ? 'animate-spin' : ''}`} />
+                        <span>Пересчитать</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div
+                      id={`confirm-force-no-speech-panel-${call.call_id}`}
+                      className="rounded-xl border border-amber-200 bg-amber-50/80 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="text-xs text-amber-950">
+                        <div className="font-semibold">Подтвердите принудительный пересчёт</div>
+                        <div className="text-[11px] text-amber-800 mt-0.5">
+                          Запись будет повторно отправлена на транскрибацию и анализ качества GigaChat.
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmingForceNoSpeech(false)}
+                          disabled={forcingNoSpeechReanalyze}
+                          className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white hover:bg-amber-50 text-amber-900 text-xs font-medium cursor-pointer"
+                        >
+                          Отмена
+                        </button>
+                        <button
+                          type="button"
+                          id={`confirm-force-no-speech-submit-${call.call_id}`}
+                          onClick={handleForceNoSpeechReanalyze}
+                          disabled={forcingNoSpeechReanalyze}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${forcingNoSpeechReanalyze ? 'animate-spin' : ''}`} />
+                          <span>{forcingNoSpeechReanalyze ? 'Пересчёт...' : 'Подтвердить'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="border-t border-slate-200 pt-3 text-[11px] text-slate-500 flex items-center gap-1.5">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span>152-ФЗ: {ttlReglamentText}.</span>
+              </div>
+            </div>
+          ) : (
+            <>
           {/* Categorical Manager Tags Card */}
           <div className="border border-slate-200/90 rounded-2xl p-4 bg-linear-to-r from-slate-50/70 via-white to-indigo-50/20 shadow-xs space-y-3.5" id="call-tags-management-card">
             <div className="flex items-center justify-between">
@@ -4067,11 +4221,14 @@ export function CallDetails({
               )}
             </ul>
           </div>
+            </>
+          )}
         </div>
 
         {/* Right column */}
         <div className="lg:col-span-5 space-y-5">
           {/* Operator Score */}
+          {!isHallNoSpeech && (
           <div className={`border rounded-xl p-4 space-y-3 ${getScoreColor(effectiveScore)}`}>
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">Оценка качества</h3>
@@ -4124,6 +4281,7 @@ export function CallDetails({
               </div>
             )}
           </div>
+          )}
 
           {/* Audio recording & TTL */}
           <div className="border border-slate-100 rounded-xl p-4 bg-slate-50/50 space-y-3">
