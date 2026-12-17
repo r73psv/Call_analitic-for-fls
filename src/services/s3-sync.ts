@@ -282,14 +282,14 @@ export async function syncToS3(data: any): Promise<void> {
   }
 
   const { s3, bucket, storeKey } = clientInfo;
-  const json = JSON.stringify(data, null, 2);
+  const json = JSON.stringify(data);
   const payload = encrypt(json);
 
   await s3.send(
     new PutObjectCommand({
       Bucket: bucket,
       Key: storeKey,
-      Body: JSON.stringify(payload, null, 2),
+      Body: JSON.stringify(payload),
       ContentType: 'application/octet-stream',
     })
   );
@@ -552,9 +552,9 @@ export async function manualSync(getData: () => any): Promise<{
   pendingChanges = 0;
 
   const data = getData();
-  const json = JSON.stringify(data, null, 2);
+  const json = JSON.stringify(data);
   const payload = encrypt(json);
-  const payloadStr = JSON.stringify(payload, null, 2);
+  const payloadStr = JSON.stringify(payload);
 
   try {
     await clientInfo.s3.send(

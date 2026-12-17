@@ -543,9 +543,9 @@ export async function writeStore(data: AppDatabase): Promise<void> {
       });
     }
 
-    const jsonStr = JSON.stringify(data, null, 2);
+    const jsonStr = JSON.stringify(data);
     const payload = encrypt(jsonStr);
-    const encStr = JSON.stringify(payload, null, 2);
+    const encStr = JSON.stringify(payload);
 
     // Atomic write for DATA_PATH_ENC
     const tmpEnc = `${DATA_PATH_ENC}.tmp-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -585,9 +585,9 @@ export function writeStoreSyncAtomic(data: AppDatabase): void {
     if (!existsSync(dir)) {
       mkdirSync(dir, { recursive: true });
     }
-    const jsonStr = JSON.stringify(data, null, 2);
+    const jsonStr = JSON.stringify(data);
     const payload = encrypt(jsonStr);
-    const encStr = JSON.stringify(payload, null, 2);
+    const encStr = JSON.stringify(payload);
     writeFileSync(DATA_PATH_ENC, encStr, 'utf-8');
   } catch (err: any) {
     console.error('[Store] Ошибка синхронной записи перед завершением:', err?.message || err);

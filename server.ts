@@ -3931,6 +3931,12 @@ async function performS3Hydration(): Promise<boolean> {
   }
 }
 
+function getFallbackS3StoreKey(): string {
+  const rawPrefix = (process.env.S3_KEY_PREFIX || '').trim().replace(/^\/+/, '');
+  const normalizedPrefix = rawPrefix ? (rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`) : '';
+  return `${normalizedPrefix}data-store.enc`;
+}
+
 // S3 Storage Status & Sync endpoints
 app.get('/api/s3/status', async (req, res) => {
   try {
@@ -3950,7 +3956,7 @@ app.get('/api/s3/status', async (req, res) => {
       connected: false,
       bucket: '—',
       endpoint: '',
-      key: 'app/data/data-store.enc',
+      key: getFallbackS3StoreKey(),
       synced_at: null,
       error: err?.message || 'Ошибка получения статуса S3',
     });
@@ -3964,7 +3970,7 @@ app.get('/api/sync/status', async (req, res) => {
   } catch (err: any) {
     res.status(500).json({
       bucket: '—',
-      key: 'app/data/data-store.enc',
+      key: getFallbackS3StoreKey(),
       endpoint: '',
       connected: false,
       synced_at: null,
