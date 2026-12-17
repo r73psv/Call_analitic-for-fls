@@ -2212,6 +2212,14 @@ export function CallList({
                           <AlertTriangle className="w-2.5 h-2.5 text-amber-600" /> {call.hall_missing_pair_note || 'второй трек не получен'}
                         </span>
                       )}
+                      {call.hall_format_conflict && (
+                        <span
+                          className="text-[9px] font-semibold text-amber-800 bg-amber-50 border border-amber-300 px-1.5 py-0.2 rounded inline-flex items-center gap-0.5"
+                          title="В одну минуту поступили файлы _mix и _rx1/_rx2 — проверьте настройку ноутбука ресепшена"
+                        >
+                          <AlertTriangle className="w-2.5 h-2.5 text-amber-600" /> {call.hall_format_conflict_warning || 'конфликт форматов в одной минуте'}
+                        </span>
+                      )}
                       {canSeeHallCoverage &&
                         (call.hall_coverage_incomplete || call.hall_coverage?.incompleteShiftCoverage) && (
                           <span

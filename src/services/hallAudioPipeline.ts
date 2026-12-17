@@ -853,9 +853,10 @@ export async function transcribeHallAudioWithPipeline(params: {
     const originalChannels = converted.sourceChannels ?? converted.channels;
     const isStereoChannels = allowStereoChannelSplit && converted.channels >= 2;
     const wasStereoDownmixed = !allowStereoChannelSplit && originalChannels >= 2;
+    const isPcRecorderMonoMix = effectiveHallSource === 'pc_recorder';
     const roleSource: 'channels' | 'diarization' | 'mixed' = isStereoChannels
       ? 'channels'
-      : wasStereoDownmixed
+      : wasStereoDownmixed || isPcRecorderMonoMix
       ? 'mixed'
       : 'diarization';
 

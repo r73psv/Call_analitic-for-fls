@@ -123,11 +123,16 @@ interface HallUploadViewProps {
 
 function previewParsedFilenameTimestamp(filename: string): string | null {
   const pcRec = filename.match(
-    /^seg_(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])_([01]\d|2[0-3])([0-5]\d)_(rx[12])\.(wav|mp3|m4a)$/i
+    /^seg_(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])_([01]\d|2[0-3])([0-5]\d)_(rx[12]|mix)\.(wav|mp3|m4a)$/i
   );
   if (pcRec) {
-    const rx = pcRec[6].toLowerCase();
-    const roleHint = rx === 'rx1' ? 'pc-rx1 · Менеджер' : 'pc-rx2 · Гость';
+    const suffix = pcRec[6].toLowerCase();
+    const roleHint =
+      suffix === 'mix'
+        ? 'pc-mix · моно-микс (диаризация)'
+        : suffix === 'rx1'
+        ? 'pc-rx1 · Менеджер'
+        : 'pc-rx2 · Гость';
     return `${pcRec[1]}-${pcRec[2]}-${pcRec[3]} ${pcRec[4]}:${pcRec[5]} (${roleHint})`;
   }
   const compact = filename.match(

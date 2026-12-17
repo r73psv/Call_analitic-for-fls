@@ -725,7 +725,8 @@ export function extractStructuredCallSummary(
   existingKeyFacts?: Partial<KeyFacts>,
   customSalonName?: string,
   existingBookingStatus?: string,
-  allowedMasters?: readonly string[]
+  allowedMasters?: readonly string[],
+  options?: { isHall?: boolean }
 ): StructuredCallSummary {
   const salon = (customSalonName || process.env.SALON_NAME || 'Fashion Look Studio').trim();
   const ctx = classifyCallContext(transcript, rawSummary, existingKeyFacts, existingBookingStatus);
@@ -734,6 +735,18 @@ export function extractStructuredCallSummary(
 
   // 1. Проверка: состоялся ли диалог вообще
   if (ctx.category === 'not_happened') {
+    if (options?.isHall) {
+      return {
+        call_purpose: 'Запись в зале (диалог отсутствует)',
+        requested_service: 'не озвучено',
+        offered_master: 'не озвучено',
+        offered_price: 'не озвучено',
+        offered_date_time: 'не озвучено',
+        booking_status_text: 'Разговор не состоялся',
+        unbooked_reason: 'Недостаточно распознанной речи для выделения диалога с менеджером',
+        manager_next_steps: []
+      };
+    }
     return {
       call_purpose: 'Попытка вызова (диалог отсутствует)',
       requested_service: 'Не указана',

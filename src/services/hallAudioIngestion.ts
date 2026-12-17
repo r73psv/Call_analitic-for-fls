@@ -199,12 +199,15 @@ export function isMp4FtypBuffer(buffer?: Buffer | null): boolean {
   );
 }
 
+export const HALL_FORMAT_CONFLICT_WARNING = 'конфликт форматов в одной минуте';
+
 export interface ParsedPcRecorderFilename {
   matched: boolean;
+  isMonoMix?: boolean;
   rxChannel?: PcRecorderRxChannel;
-  deviceId?: 'pc-rx1' | 'pc-rx2';
+  deviceId?: 'pc-rx1' | 'pc-rx2' | 'pc-mix';
   role?: 'Менеджер' | 'Гость';
-  roleSource?: 'device';
+  roleSource?: 'device' | 'mixed';
   hallSource?: 'pc_recorder';
   pairKey?: string;
   startedAt?: string;
@@ -472,9 +475,13 @@ export function detectHallAudioFormat(
 }
 
 /**
- * Парсер формата ПК-рекордера (ноутбук ресепшена с двумя USB-приёмниками 2.4 ГГц, ffmpeg dshow -> rclone):
- *   - `seg_YYYYMMDD_HHMM_rx1.wav` -> трек менеджера (`device_id: "pc-rx1"`, `role: "Менеджер"`, `role_source: "device"`)
- *   - `seg_YYYYMMDD_HHMM_rx2.wav` -> трек стойки/гостя (`device_id: "pc-rx2"`, `role: "Гость"`, `role_source: "device"`)
+ * Парсер формата ПК-рекордера (ноутбук ресепшена + USB-приёмник петличек 2.4 ГГц, ffmpeg dshow -> rclone):
+ *   - Стерео-комплект (раздельные каналы):
+ *     * `seg_YYYYMMDD_HHMM_rx1.wav` -> трек менеджера (`device_id: "pc-rx1"`, `role: "Менеджер"`, `role_source: "device"`)
+ *     * `seg_YYYYMMDD_HHMM_rx2.wav` -> трек стойки/гостя (`device_id: "pc-rx2"`, `role: "Гость"`, `role_source: "device"`)
+ *   - Моно-комплект (суммарный моно-микс без аппаратного разделения):
+ *     * `seg_YYYYMMDD_HHMM_mix.wav` -> одиночный моно-микс (`device_id: "pc-mix"`, `role_source: "mixed"`,
+ *       роли определяются диаризацией как на диктофоне; не участвует в склейке пар `_rx1`/`_rx2`)
  *
  * Правило часового пояса:
  *   Время `YYYYMMDD_HHMM` в имени файла трактуется строго как локальное время салона (`SALON_TIMEZONE`,
@@ -490,7 +497,7 @@ export function parsePcRecorderFilename(
   if (!baseName) return { matched: false };
 
   const match = baseName.match(
-    /(?:^|[^a-zA-Z0-9])seg_(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])_([01]\d|2[0-3])([0-5]\d)_(rx1|rx2)\.(wav|mp3|m4a)$/i
+    /(?:^|[^a-zA-Z0-9])seg_(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])_([01]\d|2[0-3])([0-5]\d)_(rx1|rx2|mix)\.(wav|mp3|m4a)$/i
   );
   if (!match) {
     return { matched: false };
@@ -501,7 +508,7 @@ export function parsePcRecorderFilename(
   const day = Number(match[3]);
   const hour = Number(match[4]);
   const minute = Number(match[5]);
-  const rxChannel = match[6].toLowerCase() as PcRecorderRxChannel;
+  const suffix = match[6].toLowerCase() as PcRecorderRxChannel | 'mix';
 
   const timeZone =
     typeof timeZoneOrOffset === 'string'
@@ -519,8 +526,28 @@ export function parsePcRecorderFilename(
   }
 
   const pairKey = `${match[1]}${match[2]}${match[3]}_${match[4]}${match[5]}`;
+  if (suffix === 'mix') {
+    return {
+      matched: true,
+      isMonoMix: true,
+      rxChannel: undefined,
+      deviceId: 'pc-mix',
+      role: undefined,
+      roleSource: 'mixed',
+      hallSource: 'pc_recorder',
+      pairKey,
+      startedAt: converted.utcIso,
+      startedAtLocal: converted.localIsoWithOffset,
+      startedAtTimezone: converted.timeZone,
+      startedAtOffset: converted.offset,
+      matchedPattern: `${match[1]}-${match[2]}-${match[3]} ${match[4]}:${match[5]}:00 (mix)`,
+    };
+  }
+
+  const rxChannel: PcRecorderRxChannel = suffix;
   return {
     matched: true,
+    isMonoMix: false,
     rxChannel,
     deviceId: rxChannel === 'rx1' ? 'pc-rx1' : 'pc-rx2',
     role: rxChannel === 'rx1' ? 'Менеджер' : 'Гость',

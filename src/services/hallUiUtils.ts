@@ -84,8 +84,9 @@ export function getHallRoleSourceLabel(roleSource?: string): string {
     case 'device':
       return 'устройства rx1/rx2 (device)';
     case 'mixed':
+    case 'diarization':
     default:
-      return 'моно-микс (mixed)';
+      return 'моно-микс (диаризация)';
   }
 }
 

@@ -99,10 +99,12 @@ export const HALL_CONSULTATION_SYSTEM_PROMPT_BASE = `Ты — аудитор с�
 - H-A («Пустая запись / разговор не состоялся»):
   Менее 20 распознанных слов, шум, музыка, неразборчивые обрывки или
   только посторонние голоса зала без диалога с менеджером.
-  Правила: статус «Не состоялся», резюме 1–2 предложения, все параметры
-  «не озвучено», overall_score: null, все критерии K1–K8 с applicable: false
-  и score: null (0 применимых критериев), вердикт «оценка не производится:
-  разговор не состоялся», mistakes: [], next_steps: [].
+  Правила: статус «Не состоялся», резюме 1–2 предложения (БЕЗ телефонных
+  действий и без советов «повторить дозвон / перезвонить / проверить номер
+  в CRM / отправить SMS или WhatsApp»), все параметры «не озвучено»,
+  overall_score: null, все критерии K1–K8 с applicable: false и score: null
+  (0 применимых критериев), вердикт «оценка не производится: разговор не
+  состоялся», mistakes: [], next_steps: [].
 
 - H-B («Фрагмент / частичный контакт»):
   1–2 фразы или проходной вопрос без развития (уточнение времени визита,
@@ -181,8 +183,15 @@ export const HALL_CONSULTATION_SYSTEM_PROMPT_BASE = `Ты — аудитор с�
 ВЕРДИКТ АУДИТОРА (auditor_verdict): 2–4 содержательных предложения без воды.
 ОШИБКИ МЕНЕДЖЕРА (mistakes): максимум 3 конкретные ошибки формата
 { "title": "...", "quote": "...", "fix": "..." }. Если ошибок нет — [].
-NEXT STEPS (next_steps): конкретные действия менеджера (H-A: [], H-B: макс 1,
-H-C и H-D: 1–3 пункта).
+NEXT STEPS (next_steps): конкретные действия менеджера в зале (H-A: [],
+H-B: макс 1, H-C и H-D: 1–3 пункта).
+ВАЖНО ДЛЯ ЗАЛЬНОЙ ЗАПИСИ: это живая очная консультация в зале, а НЕ телефонный
+звонок. ЗАПРЕЩЕНО предлагать телефонные рекомендации («повторить дозвон»,
+«перезвонить», «проверить номер/контакты в CRM», «отправить SMS/WhatsApp»)
+в резюме, вердикте и next_steps (исключение — только если сам менеджер в
+стенограмме H-C/H-D прямо пообещал перезвонить гостю). Используй применимые
+очные действия: «зафиксировать договорённость в CRM», «назначить следующую
+встречу», «передать материалы на месте», «подготовить рабочее место мастера».
 
 ФОРМАТ ОТВЕТА — строго валидный JSON без markdown и пояснений до/после:
 {
@@ -571,6 +580,122 @@ const HALL_SLOT_DATE_TIME_RE =
 const HALL_MASTER_FIX_RE =
   /(?:мастер[ау]?\s+[А-ЯЁ][а-яё]{2,}|(?:к|у)\s+[А-ЯЁ][а-яё]{2,})/u;
 
+const HALL_PHONE_ONLY_ACTION_PATTERNS: RegExp[] = [
+  /повтор(?:ить|ный|ную)\s+(?:попытку\s+)?дозвон/iu,
+  /\bдозвон(?:иться|а|у|ом)?\b/iu,
+  /проверить\s+(?:актуальность\s+)?(?:контактн(?:ый|ого|ые)\s+)?(?:номер(?:а)?|телефон(?:а)?|контакт(?:ы|ов)?)\s*(?:клиента\s*)?(?:в\s+(?:базе\s+)?)?(?:crm|срм)/iu,
+  /проверить\s+(?:контактный\s+)?номер(?:\s+телефона)?/iu,
+  /\bперезвон(?:ить|ите|им|ит)\b/iu,
+  /\bпозвонить\s+(?:клиент|гост)/iu,
+  /\bнабрать\s+(?:клиент|гост)/iu,
+  /отправить\s+(?:смс|sms|whatsapp|ватсап|вотсап|сообщение\s+в\s+(?:whatsapp|ватсап|мессенджер))/iu,
+  /\b(?:sms|смс|whatsapp|ватсап)\s*[/-]\s*(?:whatsapp|ватсап|sms|смс)\b/iu,
+];
+
+const HALL_EXPLICIT_CALLBACK_PROMISE_RE =
+  /(?:перезвон[юяи]|наберу\s+вам|позвоню\s+вам|созвонимся)/iu;
+
+const HALL_HA_CLEAN_SHORT_SUMMARY =
+  'На записи недостаточно распознанной речи для выделения диалога с менеджером. Консультация в зале не состоялась.';
+
+/**
+ * Проверяет, содержит ли строка телефонную рекомендацию, неприменимую к очной зальной записи
+ * («повторить дозвон», «перезвонить», «проверить номер в CRM», «отправить SMS/WhatsApp»).
+ */
+export function isPhoneOnlyHallRecommendation(text: string): boolean {
+  const s = String(text || '').trim();
+  if (!s) return false;
+  return HALL_PHONE_ONLY_ACTION_PATTERNS.some((re) => re.test(s));
+}
+
+/**
+ * Очищает список рекомендаций / next_steps зальной записи от телефонных формулировок.
+ * - Для H-A всегда возвращает [] (разговор не состоялся).
+ * - Для H-B / H-C / H-D удаляет телефонные действия («дозвон», «проверить номер в CRM»,
+ *   «отправить SMS/WhatsApp», а также «перезвонить» без явного обещания менеджера в стенограмме),
+ *   при необходимости заменяя на применимое очное действие.
+ */
+export function sanitizeHallRecommendations(
+  steps: string[],
+  hallClass: HallConsultationClass,
+  transcript?: string
+): string[] {
+  if (hallClass === 'H-A') {
+    return [];
+  }
+
+  const hasExplicitCallbackPromise =
+    (hallClass === 'H-C' || hallClass === 'H-D') &&
+    Boolean(transcript && HALL_EXPLICIT_CALLBACK_PROMISE_RE.test(transcript));
+
+  const cleaned: string[] = [];
+  let strippedAny = false;
+
+  for (const raw of steps || []) {
+    const item = String(raw || '').trim();
+    if (!item) continue;
+
+    // Разрешаем «перезвонить» ТОЛЬКО если это H-C/H-D и менеджер прямо пообещал перезвонить в стенограмме
+    const isCallbackOnly =
+      /\bперезвон(?:ить|ите)\b/iu.test(item) &&
+      !/дозвон|проверить\s+(?:контактн|актуальность\s+)?номер|sms|смс|whatsapp|ватсап/iu.test(item);
+
+    if (isCallbackOnly && hasExplicitCallbackPromise) {
+      cleaned.push(item);
+      continue;
+    }
+
+    if (isPhoneOnlyHallRecommendation(item)) {
+      strippedAny = true;
+      continue;
+    }
+
+    cleaned.push(item);
+  }
+
+  if (hallClass === 'H-B') {
+    return cleaned.slice(0, 1);
+  }
+
+  if (cleaned.length === 0 && strippedAny) {
+    return [
+      hallClass === 'H-D'
+        ? 'Зафиксировать договорённость о визите в CRM и подготовить рабочее место мастера.'
+        : 'Зафиксировать договорённость с гостем в CRM и при обращении назначить следующую встречу.',
+    ];
+  }
+
+  return cleaned.slice(0, 3);
+}
+
+/**
+ * Удаляет случайные телефонные рекомендации из текста резюме зальной записи (особенно для H-A).
+ */
+export function sanitizeHallSummaryText(
+  text: string,
+  hallClass: HallConsultationClass
+): string {
+  const raw = String(text || '').trim();
+  if (!raw) {
+    return hallClass === 'H-A' ? HALL_HA_CLEAN_SHORT_SUMMARY : '';
+  }
+
+  if (!isPhoneOnlyHallRecommendation(raw)) {
+    return raw;
+  }
+
+  const keptSentences = raw
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s && !isPhoneOnlyHallRecommendation(s));
+
+  if (keptSentences.length > 0) {
+    return keptSentences.join(' ');
+  }
+
+  return hallClass === 'H-A' ? HALL_HA_CLEAN_SHORT_SUMMARY : '';
+}
+
 function isHallHBBoilerplate(text: string): boolean {
   const s = String(text || '').trim();
   if (!s) return false;
@@ -920,6 +1045,7 @@ export function repairHallConsultationResult(
       offered_upsells: 'не озвучено',
       guest_mood: 'не озвучено',
     };
+    hall.short_summary = sanitizeHallSummaryText(hall.short_summary || '', 'H-A');
     hall.criteria = buildEmptyHallCriteria('Разговор не состоялся.');
     hall.overall_score = null;
     hall.mistakes = [];
@@ -933,20 +1059,23 @@ export function repairHallConsultationResult(
     hall.mistakes = hall.mistakes.filter(
       (m) => !isHallHBBoilerplate(`${m.title} ${m.fix} ${m.quote}`)
     );
+    hall.short_summary = sanitizeHallSummaryText(hall.short_summary || '', 'H-B') || hall.short_summary;
     hall.criteria = buildEmptyHallCriteria('Короткий фрагмент общения.');
     hall.overall_score = null;
-    hall.next_steps = hall.next_steps
-      .filter((step) => !isHallHBBoilerplate(step))
-      .slice(0, 1);
+    hall.next_steps = sanitizeHallRecommendations(
+      hall.next_steps.filter((step) => !isHallHBBoilerplate(step)),
+      'H-B',
+      cleanTranscript
+    );
     hall.auditor_verdict = 'Оценка не производится: состоялся короткий фрагмент общения.';
     hall.status_label = mapHallClassToStatusLabel('H-B', hall.role_confidence);
   }
 
   // ПРАВИЛА 4 и 5 применяются к оцениваемым классам H-C и H-D
   if (hall.hall_class === 'H-C' || hall.hall_class === 'H-D') {
-    // Гарантируем максимум 3 ошибки и 1–3 next_steps
+    // Гарантируем максимум 3 ошибки и 1–3 очных next_steps без телефонных шаблонов
     hall.mistakes = hall.mistakes.slice(0, 3);
-    hall.next_steps = hall.next_steps.slice(0, 3);
+    hall.next_steps = sanitizeHallRecommendations(hall.next_steps, hall.hall_class, cleanTranscript);
 
     // ПРАВИЛО 4: Проверка цитат критериев менеджера (K1–K8) через quoteRoleGuard (пара Менеджер/Гость)
     const guardRes = verifyHallManagerCriteriaQuotes(hall.criteria, transcript || cleanTranscript);
@@ -1415,8 +1544,8 @@ export function generateLocalHallFallbackAnalysis(
         : 'Проведена базовая консультация в зале без фиксации записи. Локальный резервный разбор выполнен по стенограмме.';
     nextSteps =
       hallClass === 'H-D'
-        ? ['Проверить фиксацию записи в CRM и отправить гостю напоминание.']
-        : ['Связаться с гостем для согласования удобного времени визита.'];
+        ? ['Зафиксировать договорённость о визите в CRM и подготовить рабочее место мастера.']
+        : ['Зафиксировать интерес гостя в CRM и при следующем обращении назначить встречу.'];
   }
 
   const hallData: HallConsultationData = {

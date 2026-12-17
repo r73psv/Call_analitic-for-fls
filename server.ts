@@ -6698,7 +6698,7 @@ async function performCallReanalysis(
         }
       | undefined;
 
-    if (call.source === 'hall' && (call.hall_source === 'pc_recorder' || call.role_source === 'device' || call.hall_pair_tracks)) {
+    if (call.source === 'hall' && (call.role_source === 'device' || Boolean(call.hall_pair_tracks?.rx1 || call.hall_pair_tracks?.rx2))) {
       const loadPairTrackBuffer = async (trackKey: 'rx1' | 'rx2'): Promise<Buffer | undefined> => {
         const trackMeta = call.hall_pair_tracks?.[trackKey];
         if (!trackMeta) return undefined;
@@ -8491,6 +8491,8 @@ function executeHallInboxPoll() {
         waitingForPair: ingested.waitingForPair,
         paired: ingested.paired,
         rxChannel: ingested.rxChannel,
+        formatConflict: ingested.formatConflict,
+        formatConflictWarning: ingested.formatConflictWarning,
       };
     },
     setArchiveKey: (callId, archiveS3Key, encrypted, rxChannel) => {

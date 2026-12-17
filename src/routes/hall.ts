@@ -27,6 +27,7 @@ import {
   getHallRuntimeLimits,
   getHallSourceLabel,
   HALL_CONFIRMATION_STATUS_LABEL,
+  HALL_FORMAT_CONFLICT_WARNING,
   HALL_MAX_FILE_SIZE_BYTES,
   HALL_MISSING_PAIR_NOTE,
   HallValidationResult,
@@ -166,6 +167,9 @@ export function buildAndStoreHallCallRecord(params: {
   sourceS3Key?: string;
   archiveS3Key?: string;
   roleSource?: 'channels' | 'diarization' | 'device' | 'mixed';
+  hallMinuteKey?: string;
+  hallFormatConflict?: boolean;
+  hallFormatConflictWarning?: string;
 }): CallRecord {
   const callId = generateHallCallId();
   const audioUrl = `/api/megafon-ats/record-proxy?callId=${encodeURIComponent(callId)}`;
@@ -228,6 +232,14 @@ export function buildAndStoreHallCallRecord(params: {
     hall_inbox_s3_key: params.sourceS3Key,
     hall_archive_s3_key: params.archiveS3Key,
     hall_ingestion_channel: params.ingestionChannel,
+    ...(params.hallMinuteKey ? { hall_minute_key: params.hallMinuteKey } : {}),
+    ...(params.hallFormatConflict
+      ? {
+          hall_format_conflict: true,
+          hall_format_conflict_warning:
+            params.hallFormatConflictWarning || HALL_FORMAT_CONFLICT_WARNING,
+        }
+      : {}),
     type: 'incoming',
     is_answered: true,
     salon_id: params.salonId,
@@ -253,11 +265,67 @@ export interface HallPairIngestResult {
   paired: boolean;
   readyForPipeline: boolean;
   rxChannel?: 'rx1' | 'rx2';
+  isMonoMix?: boolean;
+  formatConflict?: boolean;
+  formatConflictWarning?: string;
 }
 
 /**
- * Принимает валидированный файл зальной записи с поддержкой парной группировки ПК-рекордера:
- * - если имя файла соответствует `seg_YYYYMMDD_HHMM_rx1.wav` / `seg_YYYYMMDD_HHMM_rx2.wav`:
+ * Обнаруживает одновременное поступление файлов `_mix` и `_rx1`/`_rx2` в одной минуте (`YYYYMMDD_HHMM`,
+ * один и тот же `salon_id` — ошибка настройки ноутбука ресепшена).
+ * Помечает все существующие конфликтующие записи предупреждением «конфликт форматов в одной минуте»
+ * и возвращает `true`, если конфликт обнаружен.
+ */
+function markSameMinutePcFormatConflict(
+  calls: CallRecord[],
+  params: { salonId: string; minuteKey: string; incomingKind: 'mix' | 'rx' }
+): boolean {
+  let conflictFound = false;
+  for (let i = 0; i < calls.length; i++) {
+    const c = calls[i];
+    if (
+      c.source !== 'hall' ||
+      c.hall_source !== 'pc_recorder' ||
+      c.salon_id !== params.salonId
+    ) {
+      continue;
+    }
+    const existingMinuteKey = c.hall_minute_key || c.hall_pair_key;
+    if (existingMinuteKey !== params.minuteKey) {
+      continue;
+    }
+
+    const isExistingMix = c.role_source === 'mixed' || c.device_id === 'pc-mix';
+    const isExistingRx =
+      !isExistingMix &&
+      (c.role_source === 'device' ||
+        Boolean(c.hall_pair_tracks?.rx1 || c.hall_pair_tracks?.rx2) ||
+        c.device_id === 'pc-rx1' ||
+        c.device_id === 'pc-rx2' ||
+        c.device_id === 'pc-rx1+pc-rx2');
+
+    const isOppositeFormat =
+      (params.incomingKind === 'mix' && isExistingRx) ||
+      (params.incomingKind === 'rx' && isExistingMix);
+
+    if (isOppositeFormat) {
+      c.hall_format_conflict = true;
+      c.hall_format_conflict_warning = HALL_FORMAT_CONFLICT_WARNING;
+      calls[i] = c;
+      conflictFound = true;
+    }
+  }
+  return conflictFound;
+}
+
+/**
+ * Принимает валидированный файл зальной записи с поддержкой ПК-рекордера:
+ * - если имя файла соответствует `seg_YYYYMMDD_HHMM_mix.wav` (моно-комплект):
+ *   * `hall_source: 'pc_recorder'`, `device_id: 'pc-mix'`, `role_source: 'mixed'`;
+ *   * НЕ участвует в склейке пар `_rx1`/`_rx2`, обработка запускается сразу без ожидания пары и без синхронизации;
+ *   * при наличии в той же минуте треков `_rx1`/`_rx2` оба формата обрабатываются независимо,
+ *     а записи помечаются предупреждением «конфликт форматов в одной минуте».
+ * - если имя файла соответствует `seg_YYYYMMDD_HHMM_rx1.wav` / `seg_YYYYMMDD_HHMM_rx2.wav` (стерео-комплект):
  *   * `rx1` -> Менеджер (`device_id: pc-rx1`), `rx2` -> Гость (`device_id: pc-rx2`), `role_source: 'device'`;
  *   * треки с одинаковой стартовой минутой (`pairKey = YYYYMMDD_HHMM`) и `salon_id` объединяются в одну логическую запись;
  *   * если пришёл первый трек — запись переходит в ожидание `waiting_pair` на `HALL_PAIR_WAIT_MINUTES`;
@@ -292,6 +360,71 @@ export function ingestHallFileWithPairing(params: {
   const cleanFilename = path.basename(params.filename || 'recording.wav');
   const pcParsed = parsePcRecorderFilename(cleanFilename, params.salonTimeZone);
 
+  // Моно-комплект ПК-рекордера: seg_YYYYMMDD_HHMM_mix.(wav|mp3|m4a)
+  // Обрабатывается сразу как одиночный моно-микс (role_source: 'mixed', device_id: 'pc-mix'),
+  // никогда не попадает в склейку с _rx1/_rx2.
+  if (pcParsed.matched && pcParsed.isMonoMix && pcParsed.pairKey) {
+    const nowMs = params.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const minuteKey = pcParsed.pairKey;
+    const effectiveStartedAt =
+      params.startedAtParseStatus === 'confirmed' && params.startedAt
+        ? params.startedAt
+        : pcParsed.startedAt || params.startedAt || nowIso;
+    const effectiveStartedAtLocal =
+      params.startedAtParseStatus === 'confirmed' && params.startedAtLocal
+        ? params.startedAtLocal
+        : pcParsed.startedAtLocal || params.startedAtLocal;
+    const effectiveStartedAtTimezone =
+      params.startedAtParseStatus === 'confirmed' && params.startedAtTimezone
+        ? params.startedAtTimezone
+        : pcParsed.startedAtTimezone || params.startedAtTimezone;
+    const effectiveStartedAtOffset =
+      params.startedAtParseStatus === 'confirmed' && params.startedAtOffset
+        ? params.startedAtOffset
+        : pcParsed.startedAtOffset || params.startedAtOffset;
+
+    const dbBefore = params.readDb();
+    if (!Array.isArray(dbBefore.calls)) dbBefore.calls = [];
+    const hasFormatConflict = markSameMinutePcFormatConflict(dbBefore.calls, {
+      salonId: params.salonId,
+      minuteKey,
+      incomingKind: 'mix',
+    });
+    if (hasFormatConflict) {
+      params.writeDb(dbBefore);
+    }
+
+    const record = buildAndStoreHallCallRecord({
+      ...params,
+      hallSource: 'pc_recorder',
+      deviceId: 'pc-mix',
+      roleSource: 'mixed',
+      startedAt: effectiveStartedAt,
+      startedAtLocal: effectiveStartedAtLocal,
+      startedAtTimezone: effectiveStartedAtTimezone,
+      startedAtOffset: effectiveStartedAtOffset,
+      startedAtParseStatus: params.startedAtParseStatus === 'confirmed' ? 'confirmed' : 'parsed',
+      hallMinuteKey: minuteKey,
+      hallFormatConflict: hasFormatConflict,
+      hallFormatConflictWarning: hasFormatConflict ? HALL_FORMAT_CONFLICT_WARNING : undefined,
+    });
+
+    if (params.onHallConsent) {
+      Promise.resolve(params.onHallConsent(record)).catch(() => {});
+    }
+
+    return {
+      record,
+      waitingForPair: false,
+      paired: false,
+      readyForPipeline: !record.requires_confirmation,
+      isMonoMix: true,
+      formatConflict: hasFormatConflict,
+      formatConflictWarning: hasFormatConflict ? HALL_FORMAT_CONFLICT_WARNING : undefined,
+    };
+  }
+
   if (!pcParsed.matched || !pcParsed.rxChannel || !pcParsed.pairKey || !pcParsed.deviceId) {
     const record = buildAndStoreHallCallRecord(params);
     if (params.onHallConsent) {
@@ -309,7 +442,7 @@ export function ingestHallFileWithPairing(params: {
   const nowIso = new Date(nowMs).toISOString();
   const rxChannel = pcParsed.rxChannel;
   const pairKey = pcParsed.pairKey;
-  const effectiveDeviceId = pcParsed.deviceId;
+  const effectiveDeviceId: 'pc-rx1' | 'pc-rx2' = rxChannel === 'rx1' ? 'pc-rx1' : 'pc-rx2';
   const effectiveStartedAt =
     params.startedAtParseStatus === 'confirmed' && params.startedAt
       ? params.startedAt
@@ -330,10 +463,17 @@ export function ingestHallFileWithPairing(params: {
   const db = params.readDb();
   if (!Array.isArray(db.calls)) db.calls = [];
 
+  const hasFormatConflict = markSameMinutePcFormatConflict(db.calls, {
+    salonId: params.salonId,
+    minuteKey: pairKey,
+    incomingKind: 'rx',
+  });
+
   const partnerIdx = db.calls.findIndex(
     (c: CallRecord) =>
       c.source === 'hall' &&
       c.hall_source === 'pc_recorder' &&
+      c.role_source === 'device' &&
       c.hall_pair_key === pairKey &&
       c.salon_id === params.salonId &&
       c.hall_pair_status === 'waiting_pair' &&
@@ -410,6 +550,12 @@ export function ingestHallFileWithPairing(params: {
       'Пара треков ПК-рекордера (rx1=Менеджер, rx2=Гость) собрана — запуск последовательной расшифровки и синхронизации по контрольной отметке.';
     existing.consent_status = 'active';
     existing.consent_method = 'hall_signage';
+    existing.hall_minute_key = pairKey;
+    const effectivePairConflict = Boolean(hasFormatConflict || existing.hall_format_conflict);
+    if (effectivePairConflict) {
+      existing.hall_format_conflict = true;
+      existing.hall_format_conflict_warning = HALL_FORMAT_CONFLICT_WARNING;
+    }
 
     db.calls[partnerIdx] = existing;
     params.writeDb(db);
@@ -420,6 +566,8 @@ export function ingestHallFileWithPairing(params: {
       paired: true,
       readyForPipeline: true,
       rxChannel,
+      formatConflict: effectivePairConflict,
+      formatConflictWarning: effectivePairConflict ? HALL_FORMAT_CONFLICT_WARNING : undefined,
     };
   }
 
@@ -485,12 +633,19 @@ export function ingestHallFileWithPairing(params: {
     hall_archive_s3_key: params.archiveS3Key,
     hall_ingestion_channel: params.ingestionChannel,
     hall_pair_key: pairKey,
+    hall_minute_key: pairKey,
     hall_pair_status: 'waiting_pair',
     hall_pair_wait_until: waitUntilIso,
     hall_pair_tracks: {
       [rxChannel]: trackMeta,
     },
     hall_pair_sha256s: [params.validation.sha256],
+    ...(hasFormatConflict
+      ? {
+          hall_format_conflict: true,
+          hall_format_conflict_warning: HALL_FORMAT_CONFLICT_WARNING,
+        }
+      : {}),
     type: 'incoming',
     is_answered: true,
     salon_id: params.salonId,
@@ -514,6 +669,8 @@ export function ingestHallFileWithPairing(params: {
     paired: false,
     readyForPipeline: false,
     rxChannel,
+    formatConflict: hasFormatConflict,
+    formatConflictWarning: hasFormatConflict ? HALL_FORMAT_CONFLICT_WARNING : undefined,
   };
 }
 
@@ -700,6 +857,8 @@ export function createHallRouter(deps: HallRouterDeps): Router {
           paired?: boolean;
           waitingForPair?: boolean;
           rxChannel?: 'rx1' | 'rx2';
+          formatConflict?: boolean;
+          formatConflictWarning?: string;
           archiveS3Key?: string;
           error?: string;
         }> = [];
@@ -882,6 +1041,15 @@ export function createHallRouter(deps: HallRouterDeps): Router {
             }
           }
 
+          if (ingested.formatConflict) {
+            deps.appendLog(
+              'warning',
+              'hall',
+              `[Hall Batch] Предупреждение (${ingested.formatConflictWarning || HALL_FORMAT_CONFLICT_WARNING}): для файла "${safeFilename}" (${effectiveDeviceId || 'pc-mix'}, ID=${record.call_id}) обнаружены треки другого формата ПК-рекордера в той же минуте. Треки обработаны раздельно, проверьте настройку ноутбука ресепшена.`,
+              `user=${user?.username || 'unknown'}, sha256=${validation.sha256}`
+            );
+          }
+
           if (ingested.waitingForPair) {
             waitingPair += 1;
             deps.appendLog(
@@ -901,6 +1069,8 @@ export function createHallRouter(deps: HallRouterDeps): Router {
               requiresConfirmation: false,
               waitingForPair: true,
               rxChannel: ingested.rxChannel,
+              formatConflict: ingested.formatConflict,
+              formatConflictWarning: ingested.formatConflictWarning,
               archiveS3Key,
             });
           } else if (record.requires_confirmation) {
@@ -943,6 +1113,8 @@ export function createHallRouter(deps: HallRouterDeps): Router {
               requiresConfirmation: false,
               paired: ingested.paired,
               rxChannel: ingested.rxChannel,
+              formatConflict: ingested.formatConflict,
+              formatConflictWarning: ingested.formatConflictWarning,
               archiveS3Key,
             });
           }

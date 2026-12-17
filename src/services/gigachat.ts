@@ -65,6 +65,9 @@ import {
   parseHallConsultationJson,
   repairHallConsultationResult,
   generateLocalHallFallbackAnalysis,
+  isPhoneOnlyHallRecommendation,
+  sanitizeHallRecommendations,
+  sanitizeHallSummaryText,
 } from './hallConsultationPrompt.js';
 
 export {
@@ -86,6 +89,9 @@ export {
   parseHallConsultationJson,
   repairHallConsultationResult,
   generateLocalHallFallbackAnalysis,
+  isPhoneOnlyHallRecommendation,
+  sanitizeHallRecommendations,
+  sanitizeHallSummaryText,
   enforceSummaryQuoteRoleControl,
   extractRoleUtterances,
   extractAttributedQuotes,
@@ -5277,12 +5283,22 @@ export function generateLocalFallbackAnalysis(
  */
 export function generateLocalNextSteps(call: CallRecord, customSalonName?: string): string[] {
   const salon = (customSalonName || process.env.SALON_NAME || 'Fashion Look Studio').trim();
+  const isHall = call.source === 'hall';
+  if (isHall) {
+    const hallClass = call.hall_class || call.hall_consultation?.hall_class;
+    if (hallClass === 'H-A' || call.status === 'no_speech' || call.booking_status === 'не применимо') {
+      return [];
+    }
+  }
+
   const struct = extractStructuredCallSummary(
     call.transcript || '',
     call.summary || '',
     call.key_facts,
     salon,
-    call.booking_status
+    call.booking_status,
+    undefined,
+    isHall ? { isHall: true } : undefined
   );
 
   const steps: string[] = [...struct.manager_next_steps];
@@ -5293,6 +5309,10 @@ export function generateLocalNextSteps(call: CallRecord, customSalonName?: strin
         steps.push(`Выполнить зафиксированное обещание: ${p.trim()}`);
       }
     });
+  }
+  if (isHall) {
+    const hallClass = call.hall_class || call.hall_consultation?.hall_class || 'H-C';
+    return sanitizeHallRecommendations(steps, hallClass, call.transcript);
   }
   return steps;
 }
@@ -5305,6 +5325,13 @@ export async function generateNextStepsWithAI(
   customSalonName?: string
 ): Promise<{ steps: string[]; items: NextStepItem[] }> {
   const salon = (customSalonName || process.env.SALON_NAME || 'Fashion Look Studio').trim();
+  const isHall = call.source === 'hall';
+  const hallClass = call.hall_class || call.hall_consultation?.hall_class;
+
+  // Для зальных записей класса H-A или без речи действия не требуются (и телефонные шаблоны запрещены)
+  if (isHall && (hallClass === 'H-A' || call.status === 'no_speech')) {
+    return { steps: [], items: [] };
+  }
 
   // Если GigaChat не настроен или транскрипт слишком короткий — используем локальный генератор
   if (!isGigaChatConfigured() || !call.transcript || call.transcript.length < 15) {
@@ -5322,11 +5349,15 @@ export async function generateNextStepsWithAI(
   }
   const formattedCallDt = formatCallDateTimeInSalonTz(call.timestamp) || 'не указано';
 
-  const prompt = `Ты — старший управляющий и координатор клиентского сервиса салона красоты «${salon}».
-Твоя задача — составить четкий, практичный список задач (Next Steps / Следующие шаги) для дежурного администратора салона по итогам телефонного разговора.
+  const hallExtraRule = isHall
+    ? '\n5. ЭТО ОЧНАЯ ЗАЛЬНАЯ КОНСУЛЬТАЦИЯ В САЛОНЕ (НЕ ТЕЛЕФОННЫЙ ЗВОНОК): ЗАПРЕЩЕНО предлагать «повторить дозвон», «перезвонить», «проверить номер/контакты в CRM», «отправить SMS/WhatsApp». Предлагай только применимые очные действия (зафиксировать договорённость в CRM, назначить следующую встречу, передать материалы на месте).'
+    : '';
 
-ДАННЫЕ ЗВОНКА:
-- Дата и время звонка (метаданные): ${formattedCallDt}
+  const prompt = `Ты — старший управляющий и координатор клиентского сервиса салона красоты «${salon}».
+Твоя задача — составить четкий, практичный список задач (Next Steps / Следующие шаги) для дежурного администратора салона по итогам ${isHall ? 'очной консультации в торговом зале' : 'телефонного разговора'}.
+
+ДАННЫЕ ${isHall ? 'ЗАЛЬНОЙ КОНСУЛЬТАЦИИ' : 'ЗВОНКА'}:
+- Дата и время (метаданные): ${formattedCallDt}
 - Статус записи: ${call.booking_status || call.key_facts?.booking_status || 'консультация'}
 - Суть обращения: ${call.key_facts?.client_issue || 'консультация'}
 - Услуга: ${call.key_facts?.service || 'не указана'}
@@ -5341,11 +5372,11 @@ export async function generateNextStepsWithAI(
 ${call.transcript}
 
 ТРЕБОВАНИЯ К NEXT STEPS:
-1. Составь от 3 до 5 конкретных шагов для администратора салона.
-2. Каждый шаг должен начинаться с глагола в неопределенной форме (Внести, Отправить, Позвонить, Проверить, Подготовить, Согласовать).
-3. Обязательно учитывай соотношение времени звонка и времени визита: если звонок произошёл в день визита или после наступления времени визита (или клиент уже в пути), ЗАПРЕЩЕНО предлагать «напомнить за 24 часа» или «зафиксировать новую бронь» для уже существующей записи.
-4. Обязательно учти договоренности и обещания, зафиксированные в диалоге.
-5. Верни результат СТРОГО в формате JSON-массива строк, без пояснительного текста до и после:
+1. Составь ${isHall ? 'от 1 до 3' : 'от 3 до 5'} конкретных шагов для администратора салона.
+2. Каждый шаг должен начинаться с глагола в неопределенной форме (${isHall ? 'Зафиксировать, Назначить, Передать, Подготовить, Согласовать' : 'Внести, Отправить, Позвонить, Проверить, Подготовить, Согласовать'}).
+3. Обязательно учитывай соотношение времени разговора и времени визита: если разговор произошёл в день визита или после наступления времени визита (или клиент уже в пути), ЗАПРЕЩЕНО предлагать «напомнить за 24 часа» или «зафиксировать новую бронь» для уже существующей записи.
+4. Обязательно учти договоренности и обещания, зафиксированные в диалоге.${hallExtraRule}
+${isHall ? '6' : '5'}. Верни результат СТРОГО в формате JSON-массива строк, без пояснительного текста до и после:
 ["действие 1", "действие 2", "действие 3"]`;
 
   try {
@@ -5380,9 +5411,12 @@ ${call.transcript}
     const parsed = JSON.parse(cleanJson);
 
     if (Array.isArray(parsed) && parsed.length > 0) {
-      const steps: string[] = parsed
+      const rawSteps: string[] = parsed
         .map((s: any) => String(s).trim())
         .filter((s: string) => s.length > 0);
+      const steps = isHall
+        ? sanitizeHallRecommendations(rawSteps, hallClass || 'H-C', call.transcript)
+        : rawSteps;
 
       const items: NextStepItem[] = steps.map((text, idx) => ({
         id: `step-${Date.now()}-${idx + 1}`,

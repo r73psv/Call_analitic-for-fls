@@ -130,7 +130,8 @@ export function CallDetails({
   const effectiveCallIso = call.started_at || call.timestamp;
   const isHallCoverageViewer = userRole === 'admin' || userRole === 'manager';
   const isHallPcPair =
-    call.source === 'hall' && (call.hall_source === 'pc_recorder' || call.role_source === 'device');
+    call.source === 'hall' &&
+    (call.role_source === 'device' || Boolean(call.hall_pair_tracks?.rx1 || call.hall_pair_tracks?.rx2));
   const isHallNoSpeech = call.source === 'hall' && call.status === 'no_speech';
   const effectiveHallClass = call.hall_class || call.hall_consultation?.hall_class;
   const hallClassMeta = call.source === 'hall' && !isHallNoSpeech ? getHallClassMeta(effectiveHallClass) : null;
@@ -894,7 +895,26 @@ export function CallDetails({
     );
 
     let structured: StructuredCallSummary;
-    if (isModelStructured && savedStructured) {
+    const isHallRecord = call.source === 'hall';
+    if (isHallRecord && savedStructured) {
+      // Для зальных записей (включая H-A со статусом «не применимо») никогда не подставляем
+      // телефонный шаблон с «повторить дозвон / проверить номер в CRM».
+      const hallClass = call.hall_class || call.hall_consultation?.hall_class;
+      structured =
+        hallClass === 'H-A' || call.status === 'no_speech'
+          ? { ...savedStructured, manager_next_steps: [] }
+          : savedStructured;
+    } else if (isHallRecord) {
+      structured = extractStructuredCallSummary(
+        call.transcript || '',
+        summary,
+        call.key_facts,
+        undefined,
+        call.booking_status,
+        undefined,
+        { isHall: true }
+      );
+    } else if (isModelStructured && savedStructured) {
       // Модельный путь: показываем summary.booking_done, reason_if_not и manager_next_steps как есть
       structured = savedStructured;
     } else if (savedStructured && call.booking_status !== 'не применимо') {
@@ -2001,6 +2021,19 @@ export function CallDetails({
                     </span>
                   </>
                 )}
+                {call.hall_format_conflict && (
+                  <>
+                    <span className="text-slate-300">·</span>
+                    <span
+                      id={`format-conflict-indicator-${call.call_id}`}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] font-semibold bg-amber-50 text-amber-800 border-amber-300"
+                      title="В одну и ту же минуту поступили треки обоих форматов ПК-рекордера (_mix и _rx1/_rx2). Проверьте настройку ноутбука ресепшена."
+                    >
+                      <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                      <span>{call.hall_format_conflict_warning || 'конфликт форматов в одной минуте'}</span>
+                    </span>
+                  </>
+                )}
                 {call.hall_pair_status === 'waiting_pair' && (
                   <>
                     <span className="text-slate-300">·</span>
@@ -2111,6 +2144,20 @@ export function CallDetails({
               </>
             )}
           </div>
+          {call.source === 'hall' && call.hall_format_conflict && (
+            <div
+              id={`hall-format-conflict-banner-${call.call_id}`}
+              className="mt-2 px-3 py-2 rounded-lg border border-amber-300 bg-amber-50/90 text-[12px] text-amber-900 flex items-start gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-semibold">
+                  Предупреждение: {call.hall_format_conflict_warning || 'конфликт форматов в одной минуте'}.
+                </span>{' '}
+                В одной минуте поступили файлы моно-микса (<span className="font-mono">_mix</span>) и раздельных каналов (<span className="font-mono">_rx1/_rx2</span>). Каждый трек обработан независимо по своему правилу — проверьте конфигурацию ноутбука ресепшена.
+              </div>
+            </div>
+          )}
           {call.source === 'hall' && call.status === 'processing' && (
             <div
               id={`hall-live-progress-${call.call_id}`}

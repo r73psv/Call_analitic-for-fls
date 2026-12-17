@@ -121,6 +121,8 @@ export interface HallInboxPollerDeps {
     waitingForPair?: boolean;
     paired?: boolean;
     rxChannel?: 'rx1' | 'rx2';
+    formatConflict?: boolean;
+    formatConflictWarning?: string;
   }>;
   setArchiveKey?: (
     callId: string,
@@ -584,6 +586,14 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
 
         if (deps.setArchiveKey) {
           await deps.setArchiveKey(ingested.callId, archiveKey, storedEncrypted, ingested.rxChannel);
+        }
+
+        if (ingested.formatConflict) {
+          deps.appendLog(
+            'warning',
+            'hall',
+            `[S3 Inbox] Предупреждение (${ingested.formatConflictWarning || 'конфликт форматов в одной минуте'}): для файла "${filename}" (${effectiveDeviceId || 'pc-mix'}, ID=${ingested.callId}) в той же минуте обнаружены треки другого формата ПК-рекордера. Записи обработаны раздельно, проверьте настройку ноутбука ресепшена.`
+          );
         }
 
         if (ingested.waitingForPair) {

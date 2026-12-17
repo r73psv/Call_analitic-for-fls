@@ -420,6 +420,7 @@ export interface CallRecord {
   hall_ingestion_channel?: 'manual_batch' | 's3_inbox' | 'recorder_api';
   role_source?: 'channels' | 'diarization' | 'device' | 'mixed';
   hall_pair_key?: string;
+  hall_minute_key?: string;
   hall_pair_status?: 'waiting_pair' | 'paired' | 'single_track_timeout';
   hall_pair_wait_until?: string;
   hall_pair_tracks?: {
@@ -431,6 +432,8 @@ export interface CallRecord {
   hall_pair_sync_method?: 'control_marker' | 'start_minute' | 'single_track';
   hall_missing_pair_track?: boolean;
   hall_missing_pair_note?: string;
+  hall_format_conflict?: boolean;
+  hall_format_conflict_warning?: string;
   hall_record_class?: string;
   hall_class?: HallConsultationClass;
   role_confidence?: HallRoleConfidence;
