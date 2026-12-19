@@ -78,6 +78,7 @@ import { consentsRouter } from './src/routes/consents.js';
 import { settingsRouter } from './src/routes/settings.js';
 import { authRouter, adminUsersRouter, getCurrentUserRole, getCurrentUser, logAccess, requireRole } from './src/routes/auth.js';
 import { adminRouter } from './src/routes/admin.js';
+import { registerAdminHallPollTrigger } from './src/routes/adminHall.js';
 import {
   createHallRouter,
   buildAndStoreHallCallRecord,
@@ -186,6 +187,11 @@ function getFullDataForSync() {
     consents: consentStore.consents || [],
     access_log: db.access_log || [],
     batchQueue: db.batchQueue || undefined,
+    halls: db.halls,
+    hallSources: db.hallSources,
+    hallSegments: db.hallSegments,
+    hallUnsorted: db.hallUnsorted,
+    hallDailyStats: db.hallDailyStats,
   };
 }
 
@@ -3910,6 +3916,11 @@ async function performS3Hydration(): Promise<boolean> {
       if (data.config) db.config = { ...db.config, ...data.config };
       if (Array.isArray(data.users) && data.users.length > 0) db.users = data.users;
       if (Array.isArray(data.access_log)) db.access_log = data.access_log;
+      if (Array.isArray(data.halls)) db.halls = data.halls;
+      if (Array.isArray(data.hallSources)) db.hallSources = data.hallSources;
+      if (Array.isArray(data.hallSegments)) db.hallSegments = data.hallSegments;
+      if (Array.isArray(data.hallUnsorted)) db.hallUnsorted = data.hallUnsorted;
+      if (Array.isArray(data.hallDailyStats)) db.hallDailyStats = data.hallDailyStats;
       if (data.batchQueue && (!db.batchQueue || db.batchQueue.status === 'idle' || db.batchQueue.status === 'completed')) {
         db.batchQueue = data.batchQueue;
       }
@@ -8436,6 +8447,8 @@ function releaseExpiredHallPairsNow(): number {
 
 function executeHallInboxPoll() {
   return runHallInboxPollCycle({
+    getDb: readDb,
+    persistDb: writeDb,
     getExistingCalls: () => {
       const db = readDb();
       return Array.isArray(db.calls) ? db.calls : [];
@@ -8537,6 +8550,7 @@ function initHallInboxPollingScheduler(): void {
 
 // Serve Frontend Vite bundle in production / fallback routing
 async function startServer() {
+  registerAdminHallPollTrigger(executeHallInboxPoll);
   app.use(
     '/api/hall',
     createHallRouter({
@@ -8607,24 +8621,7 @@ async function startServer() {
   // 2. Start HTTP server immediately on 0.0.0.0:3000 so health checks respond right away
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on port ${PORT} (0.0.0.0:${PORT})`);
-    // Диагностика конфигурации GigaChat при старте сервера
-    try {
-      const bootDb = readDb();
-      const gigaStatus = getGigaChatConfigStatus();
-      const defaultModel = bootDb.config?.default_gigachat_model || process.env.GIGACHAT_MODEL || 'GigaChat:Ultra';
-      if (gigaStatus.configured) {
-        console.log(
-          `[GigaChat INIT] конфигурация: ок (источник ключа: ${gigaStatus.source}, scope: ${gigaStatus.scope}, модель: ${defaultModel})`
-        );
-      } else {
-        console.warn(
-          `[GigaChat INIT] конфигурация: не настроен (отсутствует: ${gigaStatus.missing.join(', ')})`
-        );
-      }
-    } catch (initErr: any) {
-      console.warn(`[GigaChat INIT] конфигурация: не настроен (ошибка чтения хранилища: ${initErr?.message || initErr})`);
-    }
-    // Defer heavy DB migration / consent sync / S3 hydration so event loop is never blocked during boot
+    // Defer heavy DB decryption / lifecycle logging / consent sync / S3 hydration so port 3000 responds immediately
     setTimeout(() => {
       runPostStartupMaintenance();
     }, 300);
@@ -8632,6 +8629,30 @@ async function startServer() {
 }
 
 function runPostStartupMaintenance() {
+  try {
+    inspectPreviousRestartAndArmLifecycle();
+  } catch (lifeErr: any) {
+    console.warn('[Lifecycle] Ошибка инициализации диагностики рестартов:', lifeErr?.message || lifeErr);
+  }
+
+  // Диагностика конфигурации GigaChat при старте сервера
+  try {
+    const bootDb = readDb();
+    const gigaStatus = getGigaChatConfigStatus();
+    const defaultModel = bootDb.config?.default_gigachat_model || process.env.GIGACHAT_MODEL || 'GigaChat:Ultra';
+    if (gigaStatus.configured) {
+      console.log(
+        `[GigaChat INIT] конфигурация: ок (источник ключа: ${gigaStatus.source}, scope: ${gigaStatus.scope}, модель: ${defaultModel})`
+      );
+    } else {
+      console.warn(
+        `[GigaChat INIT] конфигурация: не настроен (отсутствует: ${gigaStatus.missing.join(', ')})`
+      );
+    }
+  } catch (initErr: any) {
+    console.warn(`[GigaChat INIT] конфигурация: не настроен (ошибка чтения хранилища: ${initErr?.message || initErr})`);
+  }
+
   // Initialize 152-ФЗ automatic data retention cleanup scheduler
   try {
     initCleanupScheduler();
@@ -9128,5 +9149,4 @@ process.on('unhandledRejection', (reason: unknown) => {
   }
 });
 
-inspectPreviousRestartAndArmLifecycle();
 startServer();

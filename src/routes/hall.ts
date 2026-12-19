@@ -7,7 +7,13 @@ import path from 'path';
 import crypto from 'crypto';
 import { NextFunction, Request, Response, Router } from 'express';
 import multer from 'multer';
-import { PutObjectCommand } from '@aws-sdk/client-s3';
+import {
+  CopyObjectCommand,
+  DeleteObjectCommand,
+  HeadObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+} from '@aws-sdk/client-s3';
 import { CallRecord, HallAudioSource, HallPairTrackMeta, LogEntry } from '../types.js';
 import { readStore, writeStore } from '../store/store.js';
 import { computeHallSttBillingStats } from '../services/callUtils.js';
@@ -50,6 +56,14 @@ import {
   type HallPipelineQueueStatus,
   type HallSequentialPipelineQueue,
 } from '../services/hallPipelineQueue.js';
+import {
+  getHallIngestMaxSegmentBytes,
+  HallIngestRateLimiter,
+  HallIngestS3Adapter,
+  normalizeContentTypeBase,
+  processHallIngestRequest,
+} from '../services/hallIngestService.js';
+import type { HallRegistryPersistFn } from '../services/hallRegistry.js';
 
 export interface HallRouterDeps {
   readDb: () => any;
@@ -81,6 +95,9 @@ export interface HallRouterDeps {
   pipelineQueue?: HallSequentialPipelineQueue;
   auditAccess?: typeof logAccess;
   onHallConsent?: (call: CallRecord) => Promise<void> | void;
+  hallIngestRateLimiter?: HallIngestRateLimiter;
+  hallIngestStorage?: HallIngestS3Adapter | null;
+  persistHallRegistryDebounced?: HallRegistryPersistFn<any>;
 }
 
 const hallUpload = multer({
@@ -140,6 +157,97 @@ export function extractRecorderCredentials(req: Request): { keyId?: string; secr
   return {
     keyId: keyId?.trim(),
     secret: secret?.trim(),
+  };
+}
+
+function extractHallIngestToken(req: Request): string {
+  const authHeader = req.headers['authorization'];
+  if (typeof authHeader === 'string') {
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (match && match[1]) return match[1].trim();
+  }
+  const hdrToken =
+    (typeof req.headers['x-hall-token'] === 'string' ? req.headers['x-hall-token'] : undefined) ||
+    (typeof req.headers['x-hall-ingest-token'] === 'string'
+      ? req.headers['x-hall-ingest-token']
+      : undefined);
+  if (hdrToken && hdrToken.trim()) return hdrToken.trim();
+  if (typeof req.body?.token === 'string' && req.body.token.trim()) {
+    return req.body.token.trim();
+  }
+  return '';
+}
+
+function createHallIngestS3AdapterFromClient(s3ClientInfo: {
+  s3: { send: (cmd: any) => Promise<any> };
+  bucket: string;
+}): HallIngestS3Adapter {
+  const { s3, bucket } = s3ClientInfo;
+  return {
+    putObject: async (key, body, options) => {
+      await s3.send(
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: key,
+          Body: body,
+          ContentType: options?.contentType || 'application/octet-stream',
+          Metadata: options?.metadata,
+        })
+      );
+    },
+    copyObject: async (sourceKey, destKey) => {
+      const encodedCopySource = `${bucket}/${sourceKey
+        .split('/')
+        .map((seg) => encodeURIComponent(seg))
+        .join('/')}`;
+      await s3.send(
+        new CopyObjectCommand({
+          Bucket: bucket,
+          CopySource: encodedCopySource,
+          Key: destKey,
+        })
+      );
+    },
+    deleteObject: async (key) => {
+      await s3.send(
+        new DeleteObjectCommand({
+          Bucket: bucket,
+          Key: key,
+        })
+      );
+    },
+    objectExists: async (key) => {
+      try {
+        await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+        return true;
+      } catch (err: any) {
+        const status = err?.$metadata?.httpStatusCode;
+        const name = String(err?.name || err?.Code || '');
+        if (status === 404 || name === 'NotFound' || name === 'NoSuchKey') {
+          return false;
+        }
+        throw err;
+      }
+    },
+    listObjects: async (prefix) => {
+      const keys: Array<{ key: string }> = [];
+      let continuationToken: string | undefined;
+      do {
+        const res = await s3.send(
+          new ListObjectsV2Command({
+            Bucket: bucket,
+            Prefix: prefix,
+            ContinuationToken: continuationToken,
+          })
+        );
+        const contents = Array.isArray(res?.Contents) ? res.Contents : [];
+        for (const item of contents) {
+          if (item?.Key) keys.push({ key: item.Key });
+        }
+        continuationToken = res?.IsTruncated ? res?.NextContinuationToken : undefined;
+      } while (continuationToken);
+      return keys;
+    },
   };
 }
 
@@ -776,6 +884,7 @@ export function releaseExpiredWaitingHallPairs(params: {
 export function createHallRouter(deps: HallRouterDeps): Router {
   const router = Router();
   const auditAccess = deps.auditAccess ?? logAccess;
+  const hallIngestRateLimiter = deps.hallIngestRateLimiter || new HallIngestRateLimiter();
   const pipelineQueue: HallSequentialPipelineQueue =
     deps.pipelineQueue ||
     createHallSequentialPipelineQueue(async (callId) => {
@@ -1790,6 +1899,252 @@ export function createHallRouter(deps: HallRouterDeps): Router {
       }
     }
   );
+
+  /**
+   * POST /api/hall/ingest
+   * Единая точка приёма сегментов (multipart/form-data, application/json heartbeat/S3-manifest, raw audio/*)
+   * с constant-time авторизацией по токену зала, rate-limit и политикой auto_register_sources.
+   */
+  const parseHallIngestRequest = (req: Request, res: Response, next: NextFunction) => {
+    const dbSnapshot = deps.readDb();
+    const maxSegmentBytes = getHallIngestMaxSegmentBytes(dbSnapshot?.config);
+    const reqContentType = normalizeContentTypeBase(
+      typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : ''
+    );
+
+    const declaredLength = Number(req.headers['content-length']);
+    if (
+      Number.isFinite(declaredLength) &&
+      declaredLength > maxSegmentBytes + 1024 * 1024
+    ) {
+      return res.status(413).json({
+        ok: false,
+        error: `Размер запроса превышает допустимый лимит сегмента ${Math.round(maxSegmentBytes / (1024 * 1024))} МБ.`,
+      });
+    }
+
+    if (reqContentType === 'multipart/form-data') {
+      const uploadMiddleware = multer({
+        storage: multer.memoryStorage(),
+        limits: {
+          fileSize: maxSegmentBytes,
+          files: 1,
+        },
+      }).fields([
+        { name: 'file', maxCount: 1 },
+        { name: 'audio', maxCount: 1 },
+      ]);
+
+      return uploadMiddleware(req, res, (err: any) => {
+        if (!err) return next();
+        if (err instanceof multer.MulterError) {
+          if (err.code === 'LIMIT_FILE_SIZE') {
+            return res.status(413).json({
+              ok: false,
+              error: `Размер загружаемого сегмента превышает лимит ${Math.round(maxSegmentBytes / (1024 * 1024))} МБ.`,
+            });
+          }
+          if (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE') {
+            return res.status(400).json({
+              ok: false,
+              error: 'Ожидается один аудиофайл в поле file или audio.',
+            });
+          }
+          return res.status(400).json({ ok: false, error: `Ошибка загрузки файла: ${err.message}` });
+        }
+        return res.status(400).json({
+          ok: false,
+          error: err?.message || 'Ошибка разбора multipart-запроса.',
+        });
+      });
+    }
+
+    if (reqContentType === 'application/json') {
+      return next();
+    }
+
+    if (reqContentType.startsWith('audio/')) {
+      if (Buffer.isBuffer(req.body)) {
+        (req as any).rawIngestAudioBuffer = req.body;
+        (req as any).rawIngestAudioContentType = reqContentType;
+        return next();
+      }
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let aborted = false;
+
+      req.on('data', (chunk: Buffer) => {
+        if (aborted) return;
+        totalBytes += chunk.length;
+        if (totalBytes > maxSegmentBytes) {
+          aborted = true;
+          res.status(413).json({
+            ok: false,
+            error: `Размер сегмента превышает лимит ${Math.round(maxSegmentBytes / (1024 * 1024))} МБ.`,
+          });
+          req.destroy();
+          return;
+        }
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      });
+      req.on('end', () => {
+        if (aborted) return;
+        (req as any).rawIngestAudioBuffer = Buffer.concat(chunks);
+        (req as any).rawIngestAudioContentType = reqContentType;
+        next();
+      });
+      req.on('error', (err) => {
+        if (aborted) return;
+        res.status(400).json({ ok: false, error: `Ошибка чтения тела запроса: ${err.message}` });
+      });
+      return;
+    }
+
+    return res.status(415).json({
+      ok: false,
+      error: `Неподдерживаемый Content-Type "${reqContentType || 'missing'}". Используйте multipart/form-data, application/json или audio/*.`,
+    });
+  };
+
+  router.post('/ingest', parseHallIngestRequest, async (req: Request, res: Response) => {
+    try {
+      const db = deps.readDb();
+      const filesMap = (req.files || {}) as Record<string, Express.Multer.File[]>;
+      const multipartFile =
+        (Array.isArray(filesMap.file) ? filesMap.file[0] : undefined) ||
+        (Array.isArray(filesMap.audio) ? filesMap.audio[0] : undefined);
+
+      const rawBuffer: Buffer | undefined = multipartFile?.buffer
+        ? multipartFile.buffer
+        : Buffer.isBuffer((req as any).rawIngestAudioBuffer)
+        ? (req as any).rawIngestAudioBuffer
+        : undefined;
+
+      const fileContentType = multipartFile
+        ? multipartFile.mimetype
+        : ((req as any).rawIngestAudioContentType as string | undefined) ||
+          (typeof req.body?.content_type === 'string' ? req.body.content_type : undefined);
+
+      const headerStr = (name: string): string | undefined => {
+        const v = req.headers[name];
+        return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+      };
+      const bodyStr = (key: string): string | undefined => {
+        const v = req.body?.[key];
+        return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+      };
+
+      const hallId = bodyStr('hall_id') || headerStr('x-hall-id') || '';
+      const sourceId = bodyStr('source_id') || headerStr('x-source-id') || '';
+      const token = extractHallIngestToken(req);
+
+      let deviceMeta: Record<string, string> | undefined;
+      if (req.body?.device_meta && typeof req.body.device_meta === 'object' && !Array.isArray(req.body.device_meta)) {
+        deviceMeta = Object.fromEntries(
+          Object.entries(req.body.device_meta).map(([k, v]) => [String(k), String(v ?? '')])
+        );
+      } else if (typeof req.body?.device_meta === 'string' && req.body.device_meta.trim()) {
+        try {
+          const parsedMeta = JSON.parse(req.body.device_meta);
+          if (parsedMeta && typeof parsedMeta === 'object' && !Array.isArray(parsedMeta)) {
+            deviceMeta = Object.fromEntries(
+              Object.entries(parsedMeta).map(([k, v]) => [String(k), String(v ?? '')])
+            );
+          }
+        } catch {
+          // ignore invalid optional device_meta string
+        }
+      }
+
+      const rawHeartbeat = req.body?.heartbeat_only ?? headerStr('x-heartbeat-only');
+      const heartbeatOnly =
+        rawHeartbeat === true || rawHeartbeat === 'true' || rawHeartbeat === '1';
+
+      const durationRaw = req.body?.duration_sec ?? headerStr('x-duration-sec');
+      const durationSec =
+        durationRaw !== undefined && durationRaw !== null && durationRaw !== ''
+          ? Number(durationRaw)
+          : undefined;
+
+      const declaredSizeRaw = req.body?.size_bytes ?? headerStr('x-size-bytes');
+      const declaredSizeBytes =
+        declaredSizeRaw !== undefined && declaredSizeRaw !== null && declaredSizeRaw !== ''
+          ? Number(declaredSizeRaw)
+          : undefined;
+
+      const rawClientIp =
+        (typeof req.headers['x-forwarded-for'] === 'string'
+          ? req.headers['x-forwarded-for'].split(',')[0].trim()
+          : '') ||
+        req.ip ||
+        req.socket?.remoteAddress ||
+        'unknown';
+      const clientIp = rawClientIp.replace(/^::ffff:/, '');
+
+      let s3Adapter: HallIngestS3Adapter | null | undefined;
+      if (deps.hallIngestStorage !== undefined) {
+        s3Adapter = deps.hallIngestStorage;
+      } else {
+        const clientInfo = deps.getRecorderS3Client
+          ? deps.getRecorderS3Client()
+          : getArchiveS3Client();
+        s3Adapter = clientInfo ? createHallIngestS3AdapterFromClient(clientInfo) : null;
+      }
+
+      const persistFn: HallRegistryPersistFn<any> =
+        deps.persistHallRegistryDebounced ||
+        ((snapshot) => {
+          deps.writeDb(snapshot);
+        });
+
+      const result = await processHallIngestRequest({
+        db,
+        ip: clientIp,
+        hallId,
+        sourceId,
+        token,
+        sourceName: bodyStr('source_name') || headerStr('x-source-name'),
+        sourceKind: bodyStr('source_kind') || headerStr('x-source-kind'),
+        deviceMeta,
+        heartbeatOnly,
+        startedAt: bodyStr('started_at') || headerStr('x-started-at'),
+        durationSec: Number.isFinite(durationSec) ? durationSec : undefined,
+        fileBuffer: rawBuffer,
+        fileContentType,
+        originalFilename:
+          multipartFile?.originalname ||
+          bodyStr('filename') ||
+          headerStr('x-filename'),
+        declaredSizeBytes: Number.isFinite(declaredSizeBytes) ? declaredSizeBytes : undefined,
+        declaredSha256: bodyStr('sha256') || headerStr('x-sha256'),
+        s3AudioKey: bodyStr('s3_audio_key') || headerStr('x-s3-audio-key'),
+        timeZone: resolveReportTimeZone(),
+        inboxPrefix: getHallInboxPrefix(db?.config?.credentials?.hallInboxPrefix),
+        rateLimiter: hallIngestRateLimiter,
+        s3Adapter,
+        persistFn,
+        appendLog: (type, module, message, details) =>
+          deps.appendLog(type, module as LogEntry['module'], message, details),
+      });
+
+      if (result.headers) {
+        for (const [hdrName, hdrVal] of Object.entries(result.headers)) {
+          res.setHeader(hdrName, hdrVal);
+        }
+      }
+      return res.status(result.httpStatus).json(result.body);
+    } catch (err: any) {
+      deps.appendLog(
+        'error',
+        'hall',
+        `[Hall Ingest] Необработанная ошибка приёма сегмента: ${err?.message || err}`
+      );
+      return res.status(500).json({
+        ok: false,
+        error: 'Внутренняя ошибка сервера при обработке ingest-запроса.',
+      });
+    }
+  });
 
   return router;
 }

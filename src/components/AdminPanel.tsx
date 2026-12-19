@@ -6,7 +6,7 @@
 import React, { useState } from 'react';
 import { 
   Key, Users, Lock, ShieldCheck, ShieldAlert, 
-  Terminal, Sparkles, AlertCircle, RefreshCw, Trash2, Headphones, UserCheck, Radio
+  Terminal, Sparkles, AlertCircle, RefreshCw, Trash2, Headphones, UserCheck, Radio, Building2
 } from 'lucide-react';
 import { CredentialsSettings } from './admin/CredentialsSettings.js';
 import { UsersManagement } from './admin/UsersManagement.js';
@@ -15,6 +15,7 @@ import { AdminPasswordChange } from './admin/AdminPasswordChange.js';
 import { AutoCleanupSettingsCard } from './admin/AutoCleanupSettingsCard.js';
 import { ActionAuditTab } from './admin/ActionAuditTab.js';
 import { HallRecorderKeyTab } from './admin/HallRecorderKeyTab.js';
+import { HallManagementTab } from './admin/HallManagementTab.js';
 import { LogsViewer } from './LogsViewer.js';
 import { LogEntry } from '../types.js';
 
@@ -37,7 +38,7 @@ export function AdminPanel({
   onSelectCall,
   onConfigUpdated,
 }: AdminPanelProps) {
-  const [adminTab, setAdminTab] = useState<'credentials' | 'cleanup' | 'hall' | 'staff' | 'users' | 'audit' | 'password' | 'logs'>('credentials');
+  const [adminTab, setAdminTab] = useState<'credentials' | 'cleanup' | 'hall-management' | 'hall' | 'staff' | 'users' | 'audit' | 'password' | 'logs'>('credentials');
 
   return (
     <div className="space-y-6" id="admin-panel-root">
@@ -92,6 +93,19 @@ export function AdminPanel({
             id="admin-tab-cleanup"
           >
             <Trash2 className="w-4 h-4 text-amber-400" /> Автоочистка & S3-Архивация (152-ФЗ)
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setAdminTab('hall-management')}
+            className={`px-4 py-2 rounded-xl font-bold transition-all flex items-center gap-2 whitespace-nowrap ${
+              adminTab === 'hall-management'
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'bg-white/10 text-slate-200 hover:bg-white/20'
+            }`}
+            id="admin-tab-hall-management"
+          >
+            <Building2 className="w-4 h-4 text-emerald-300" /> Залы и источники
           </button>
 
           <button
@@ -184,6 +198,10 @@ export function AdminPanel({
 
         {adminTab === 'cleanup' && (
           <AutoCleanupSettingsCard authToken={authToken} />
+        )}
+
+        {adminTab === 'hall-management' && (
+          <HallManagementTab authToken={authToken} onConfigUpdated={onConfigUpdated} />
         )}
 
         {adminTab === 'hall' && (

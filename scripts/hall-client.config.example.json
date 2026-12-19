@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0",
+  "ingest_url": "https://your-server.example.com/api/hall/ingest",
+  "ffmpeg_path": "ffmpeg",
+  "queue_dir": "C:\\HallRecorder\\queue",
+  "log_dir": "C:\\HallRecorder\\logs",
+  "segment_seconds": 60,
+  "sample_rate": 16000,
+  "channels": 1,
+  "heartbeat_interval_sec": 120,
+  "retry_base_delay_sec": 10,
+  "retry_max_delay_sec": 300,
+  "max_segment_mb": 50,
+  "sources": [
+    {
+      "enabled": true,
+      "hall_id": "hall1",
+      "source_id": "pc_reception_01",
+      "source_name": "ПК-рекордер ресепшн (Зал 1)",
+      "source_kind": "pc_ffmpeg",
+      "capture_backend": "dshow",
+      "audio_device": "Микрофон (USB Audio Dongle - hall1)",
+      "token_env_var": "HALL_TOKEN_HALL1",
+      "fallback_token_env_var": "HALL_TOKEN",
+      "pause_flag_file": "C:\\HallRecorder\\pause_pc_reception_01.flag"
+    },
+    {
+      "enabled": true,
+      "hall_id": "hall1",
+      "source_id": "radio_rx_master_01",
+      "source_name": "Радио-приёмник петлички 1 (Зал 1)",
+      "source_kind": "radio_rx",
+      "capture_backend": "dshow",
+      "audio_device": "Микрофон (USB Radio RX Dongle - rx1)",
+      "token_env_var": "HALL_TOKEN_HALL1",
+      "fallback_token_env_var": "HALL_TOKEN",
+      "pause_flag_file": "C:\\HallRecorder\\pause_radio_rx_master_01.flag"
+    },
+    {
+      "enabled": true,
+      "hall_id": "hall2",
+      "source_id": "radio_rx_master_02",
+      "source_name": "Радио-приёмник петлички 2 (Зал 2)",
+      "source_kind": "radio_rx",
+      "capture_backend": "dshow",
+      "audio_device": "Микрофон (USB Radio RX Dongle - rx2)",
+      "token_env_var": "HALL_TOKEN_HALL2",
+      "fallback_token_env_var": "HALL_TOKEN",
+      "pause_flag_file": "C:\\HallRecorder\\pause_radio_rx_master_02.flag"
+    }
+  ]
+}

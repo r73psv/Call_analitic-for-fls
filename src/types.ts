@@ -168,6 +168,138 @@ export interface HallRecorderKeyConfig {
   uploadCount?: number;
 }
 
+export type HallSourceKind =
+  | 'pc_ffmpeg'
+  | 'android'
+  | 'ios'
+  | 'radio_rx'
+  | 'dictaphone'
+  | 'legacy'
+  | 'other';
+
+export type HallSegmentStatus =
+  | 'received'
+  | 'normalizing'
+  | 'normalized'
+  | 'queued'
+  | 'processed'
+  | 'duplicate'
+  | 'unsorted'
+  | 'failed';
+
+export type HallUnsortedStatus = 'pending' | 'reassigned' | 'ignored' | 'deleted';
+
+export interface HallRecord {
+  id: string;
+  name: string;
+  description?: string;
+  enabled: boolean;
+  /** Порог предупреждения «источник молчит дольше N минут» для heartbeat-мониторинга */
+  heartbeat_timeout_minutes: number;
+  /** Разрешать саморегистрацию новых источников по токену подключения этого зала */
+  auto_register_sources: boolean;
+  /** Криптохэш токена подключения зала (plain-токен в базе не хранится) */
+  ingest_token_hash: string;
+  ingest_token_salt: string;
+  ingest_token_hint?: string;
+  ingest_token_updated_at?: string;
+  is_seeded?: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface HallSourceRecord {
+  id: string;
+  hall_id: string;
+  name: string;
+  kind: HallSourceKind;
+  hall_source?: HallAudioSource;
+  enabled: boolean;
+  self_registered?: boolean;
+  /** Heartbeat: время последнего обращения или сегмента от источника (ISO) */
+  last_seen_at?: string | null;
+  last_segment_at?: string | null;
+  last_segment_key?: string | null;
+  total_segments?: number;
+  device_meta?: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+}
+
+/**
+ * Лёгкая сводка последнего сегмента в сторе (источник истины по сегментам — сам S3 ключ и manifest.json).
+ */
+export interface HallSegmentSummary {
+  id: string;
+  hall_id: string;
+  source_id: string;
+  date_ymd: string;
+  s3_audio_key: string;
+  s3_manifest_key?: string;
+  processing_s3_key?: string;
+  started_at: string;
+  duration_sec?: number | null;
+  size_bytes?: number | null;
+  sha256?: string | null;
+  status: HallSegmentStatus;
+  normalized?: boolean;
+  call_id?: string | null;
+  error?: string | null;
+  received_at: string;
+}
+
+export interface HallUnsortedRecord {
+  id: string;
+  s3_key: string;
+  original_s3_key?: string;
+  reason: string;
+  reason_details?: string;
+  detected_hall_id?: string | null;
+  detected_source_id?: string | null;
+  size_bytes?: number | null;
+  sha256?: string | null;
+  status: HallUnsortedStatus;
+  resolved_hall_id?: string | null;
+  resolved_source_id?: string | null;
+  reassigned_s3_key?: string | null;
+  resolved_at?: string | null;
+  resolved_by?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface HallSegmentManifest {
+  schema_version: string;
+  hall_id: string;
+  source_id: string;
+  started_at: string;
+  duration_sec: number;
+  sample_rate?: number;
+  channels?: number;
+  format?: 'wav' | string;
+  sha256?: string;
+  size_bytes?: number;
+  source_kind?: HallSourceKind;
+  normalized?: boolean;
+  client_meta?: Record<string, string>;
+  created_at?: string;
+}
+
+export interface HallDailyStatsRecord {
+  hall_id: string;
+  date_ymd: string; // YYYYMMDD
+  segments_count: number;
+  processed_count: number;
+  duplicate_count: number;
+  failed_count: number;
+  unsorted_count: number;
+  total_duration_sec: number;
+  total_size_bytes: number;
+  first_segment_at?: string | null;
+  last_segment_at?: string | null;
+  updated_at: string;
+}
+
 export type UserRole = 'admin' | 'manager' | 'operator' | 'viewer';
 
 export interface User {
@@ -716,6 +848,12 @@ export interface SystemConfig {
   salonTimeZone?: string;
   autoCleanup?: AutoCleanupSettings;
   hallRecorderAuth?: HallRecorderKeyConfig;
+  /** Включает строгий режим контракта (старый формат hall-inbox/ уходит в _unsorted только когда все источники переведены) */
+  hallStrictContractEnabled?: boolean;
+  /** Буфер ожидания парного файла (.wav/.json) до отправки сироты в _unsorted/ (мс, по умолчанию 120000) */
+  hallOrphanGraceMs?: number;
+  /** Максимальный размер одного сегмента для POST /api/hall/ingest (МБ, по умолчанию 50) */
+  hallIngestMaxSegmentMb?: number;
 }
 
 export interface LogEntry {

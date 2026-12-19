@@ -263,6 +263,20 @@ export function getHallInboxPollIntervalMs(): number {
   return mins * 60 * 1000;
 }
 
+export const HALL_DEFAULT_ORPHAN_GRACE_MS = 120_000;
+
+export function getHallOrphanGraceMs(configOverride?: { hallOrphanGraceMs?: number } | null): number {
+  const fromConfig = Number(configOverride?.hallOrphanGraceMs);
+  if (Number.isFinite(fromConfig) && fromConfig >= 0) {
+    return Math.floor(fromConfig);
+  }
+  const fromEnv = Number(process.env.HALL_ORPHAN_GRACE_MS);
+  if (Number.isFinite(fromEnv) && fromEnv >= 0) {
+    return Math.floor(fromEnv);
+  }
+  return HALL_DEFAULT_ORPHAN_GRACE_MS;
+}
+
 export function getTtlPolicyDays() {
   const audioRaw = parseInt(process.env.TTL_AUDIO_DAYS || '', 10);
   const transcriptRaw = parseInt(process.env.TTL_TRANSCRIPT_DAYS || '', 10);

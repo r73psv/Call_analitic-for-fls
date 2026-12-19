@@ -40,12 +40,16 @@ import { normalizeDailyReportTime, resolveReportTimeZone, getLocalDateParts } fr
 import { resolveSalonName } from '../services/salonBranding.js';
 import { resolveSalonS3KeyPrefix } from '../services/salonIsolation.js';
 import { buildStaffPerformanceReport } from '../services/administratorIdentity.js';
+import { createAdminHallRouter } from './adminHall.js';
 import { SystemCredentials, GigaChatModel, AutoCleanupSettings, LogEntry } from '../types.js';
 
 export const adminRouter = Router();
 
 // Protect all admin routes: only 'admin' role allowed
 adminRouter.use(requireRole(['admin']));
+
+// Unified hall recording admin endpoints (halls, sources, contract settings, _unsorted)
+adminRouter.use(createAdminHallRouter());
 
 /**
  * GET /api/admin/credentials

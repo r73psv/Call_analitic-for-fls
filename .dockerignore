@@ -10,4 +10,12 @@ temp/
 uploads/
 *.log
 *.enc
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
 data-store*.json
+temp_call_*.mp3
+.aistudio/
+

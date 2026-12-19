@@ -8,6 +8,7 @@ import { NodeHttpHandler } from '@smithy/node-http-handler';
 import { encrypt, decrypt } from '../store/crypto-store.js';
 import { readStoreSync } from '../store/store.js';
 import { resolveSalonS3KeyPrefix } from './salonIsolation.js';
+import { ensureHallRegistryInitialized } from './hallRegistry.js';
 
 export const DEFAULT_S3_SYNC_DEBOUNCE_MS = 45_000; // 45s (окно 30–60 сек)
 export const DEFAULT_S3_SYNC_MAX_WAIT_MS = 60_000; // гарантированный верхний предел ожидания
@@ -222,6 +223,7 @@ export async function hydrateFromS3(): Promise<any> {
     // Проверка наличия новых секций (для миграции)
     if (!data.consents) data.consents = [];
     if (!data.access_log) data.access_log = [];
+    ensureHallRegistryInitialized(data);
 
     lastSyncedAt = new Date().toISOString();
     lastSyncError = null;
@@ -251,6 +253,7 @@ export async function hydrateFromS3(): Promise<any> {
         // Миграция: добавляем недостающие секции
         if (!legacyData.consents) legacyData.consents = [];
         if (!legacyData.access_log) legacyData.access_log = [];
+        ensureHallRegistryInitialized(legacyData);
 
         lastSyncedAt = new Date().toISOString();
         lastSyncError = null;

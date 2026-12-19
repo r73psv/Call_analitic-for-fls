@@ -45,6 +45,8 @@ WORKDIR /app
 # - ttf-liberation: Cyrillic typography for 152-ФЗ PDF generation and reports
 # - ca-certificates: TLS verification with Russian Trusted CA (Минцифры) for Sber GigaChat
 RUN apk add --no-cache tzdata dumb-init wget curl ffmpeg ttf-liberation ca-certificates && \
+    ffmpeg -version >/dev/null && \
+    ffprobe -version >/dev/null && \
     mkdir -p /usr/local/share/ca-certificates/ && \
     (wget --timeout=5 -t 2 --no-check-certificate -qO /usr/local/share/ca-certificates/russian_trusted_root_ca.crt https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt 2>/dev/null || true) && \
     (wget --timeout=5 -t 2 --no-check-certificate -qO /usr/local/share/ca-certificates/russian_trusted_sub_ca.crt https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt 2>/dev/null || true) && \
@@ -121,6 +123,9 @@ ENV HALL_COVERAGE_GAP_MINUTES=20
 ENV HALL_COVERAGE_MAX_GAP_RATIO=30
 ENV HALL_CLASS_MIN_WORDS=20
 ENV HALL_CONCURRENCY=1
+ENV HALL_STRICT_CONTRACT_ENABLED=false
+ENV HALL_ORPHAN_GRACE_MS=120000
+ENV HALL_INGEST_MAX_SEGMENT_MB=50
 ENV HALL_S3_UPLOAD_KEY_ID=
 ENV HALL_S3_UPLOAD_SECRET_KEY=
 ENV VK_TOKEN=

@@ -8,13 +8,15 @@ import {
   CopyObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
 } from '@aws-sdk/client-s3';
-import { CallRecord, HallAudioSource, LogEntry } from '../types.js';
+import { CallRecord, HallAudioSource, HallSourceKind, HallSourceRecord, LogEntry } from '../types.js';
 import { encryptAudioBufferPayload, ensureEncryptedS3Key, getArchiveS3Client } from './s3-archive.js';
 import {
   buildHallArchiveS3Key,
+  computeAudioSha256,
   formatHallLongRecordingVkAlert,
   getHallAudioMimeType,
   getHallInboxPrefix,
@@ -27,6 +29,29 @@ import {
 } from './hallAudioIngestion.js';
 import { parseHallStartedAtInput, resolveReportTimeZone } from './vkDailyReport.js';
 import type { HallSequentialPipelineQueue } from './hallPipelineQueue.js';
+import {
+  normalizeHallContractSegmentInS3,
+  type HallNormalizedAudioResult,
+} from './hallAudioNormalizer.js';
+import {
+  validateHallContractAgainstRegistry,
+  validateHallSegmentManifest,
+} from './hallInboxContract.js';
+import {
+  ensureHallRegistryInitialized,
+  type HallRegistryPersistFn,
+  recordHallSegmentAndScheduleSave,
+  scheduleHallSegmentStoreSave,
+  touchHallSourceHeartbeat,
+} from './hallRegistry.js';
+import {
+  checkHallSegmentDuplicateOrConflict,
+  classifyHallInboxObject,
+  type HallUnsortedDbSlice,
+  moveObjectToHallUnsorted,
+  reconcileHallContractPairsAndOrphans,
+} from './hallUnsortedManager.js';
+import { mapSourceKindToLegacyHallSource } from './hallIngestService.js';
 
 export interface S3InboxObjectSummary {
   key: string;
@@ -47,6 +72,12 @@ export interface HallS3InboxAdapter {
   listObjects: (prefix: string) => Promise<S3InboxObjectSummary[]>;
   getObject: (key: string) => Promise<S3InboxDownloadedObject>;
   copyObject: (sourceKey: string, destKey: string) => Promise<void>;
+  putObject?: (
+    destKey: string,
+    body: Buffer,
+    options?: { contentType?: string; metadata?: Record<string, string> }
+  ) => Promise<void>;
+  objectExists?: (key: string) => Promise<boolean>;
   putEncryptedObject?: (
     destKey: string,
     buffer: Buffer,
@@ -63,10 +94,20 @@ export interface HallS3InboxAdapter {
 export interface HallInboxPollFileOutcome {
   key: string;
   filename: string;
-  status: 'ingested' | 'waiting_pair' | 'awaiting_confirmation' | 'duplicate' | 'failed';
+  status:
+    | 'ingested'
+    | 'waiting_pair'
+    | 'awaiting_confirmation'
+    | 'duplicate'
+    | 'failed'
+    | 'contract_normalized'
+    | 'waiting_manifest_pair'
+    | 'unsorted';
   callId?: string;
   archiveKey?: string;
+  processingKey?: string;
   failedKey?: string;
+  unsortedKey?: string;
   error?: string;
 }
 
@@ -76,6 +117,10 @@ export interface HallInboxPollResult {
   inboxPrefix: string;
   scannedCount: number;
   processedCount: number;
+  contractProcessedCount?: number;
+  contractWaitingPairsCount?: number;
+  unsortedMovedCount?: number;
+  orphansMovedCount?: number;
   waitingPairCount?: number;
   releasedTimedOutPairsCount?: number;
   awaitingConfirmationCount: number;
@@ -87,11 +132,16 @@ export interface HallInboxPollResult {
 
 export interface HallInboxPollerDeps {
   createS3Adapter?: () => HallS3InboxAdapter | null;
+  getDb?: () => HallUnsortedDbSlice | null;
+  persistDb?: HallRegistryPersistFn<any>;
   getExistingCalls: () => CallRecord[];
   getSalonName?: () => string;
   getSalonTimeZone?: () => string;
   getInboxPrefix?: () => string;
   getDurationSeconds?: (buffer: Buffer, filename: string) => number | undefined;
+  normalizeContractAudio?: (buffer: Buffer) => HallNormalizedAudioResult;
+  orphanGraceMs?: number;
+  now?: () => Date;
   appendLog: (
     type: LogEntry['type'],
     module: LogEntry['module'],
@@ -238,6 +288,39 @@ export function createS3InboxAdapterFromArchiveClient(): HallS3InboxAdapter | nu
         })
       );
     },
+    async putObject(
+      destKey: string,
+      body: Buffer,
+      options?: { contentType?: string; metadata?: Record<string, string> }
+    ): Promise<void> {
+      await info.s3.send(
+        new PutObjectCommand({
+          Bucket: info.bucket,
+          Key: destKey,
+          Body: body,
+          ContentType: options?.contentType || 'application/octet-stream',
+          Metadata: options?.metadata,
+        })
+      );
+    },
+    async objectExists(key: string): Promise<boolean> {
+      try {
+        await info.s3.send(
+          new HeadObjectCommand({
+            Bucket: info.bucket,
+            Key: key,
+          })
+        );
+        return true;
+      } catch (err: any) {
+        const status = err?.$metadata?.httpStatusCode;
+        const name = String(err?.name || err?.Code || '');
+        if (status === 404 || name === 'NotFound' || name === 'NoSuchKey') {
+          return false;
+        }
+        throw err;
+      }
+    },
     async putEncryptedObject(
       destKey: string,
       buffer: Buffer,
@@ -291,12 +374,13 @@ function buildProcessingDestinationKey(inboxPrefix: string, originalKey: string)
   return `${inboxPrefix}processing/${stamp}_${baseName}`;
 }
 
-function isManagedInboxSubfolder(inboxPrefix: string, key: string): boolean {
+export function isManagedInboxSubfolder(inboxPrefix: string, key: string): boolean {
   return (
     key.startsWith(`${inboxPrefix}processing/`) ||
     key.startsWith(`${inboxPrefix}failed/`) ||
     key.startsWith(`${inboxPrefix}archive/`) ||
-    key.startsWith(`${inboxPrefix}_probe/`)
+    key.startsWith(`${inboxPrefix}_probe/`) ||
+    key.startsWith(`${inboxPrefix}_unsorted/`)
   );
 }
 
@@ -311,7 +395,8 @@ function extractDeviceIdFromInboxKey(inboxPrefix: string, key: string): string |
       candidate !== 'processing' &&
       candidate !== 'failed' &&
       candidate !== 'archive' &&
-      candidate !== '_probe'
+      candidate !== '_probe' &&
+      candidate !== '_unsorted'
     ) {
       return candidate;
     }
@@ -339,7 +424,8 @@ function readMetadataField(metadata: Record<string, string> | undefined, ...keys
  *   ошибки -> hall-inbox/failed/ + запись в SystemLogs (+ VK-алерт при записи > 13 ч)
  */
 export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<HallInboxPollResult> {
-  const polledAt = new Date().toISOString();
+  const currentNow = deps.now ? deps.now() : new Date();
+  const polledAt = currentNow.toISOString();
   const inboxPrefix = getHallInboxPrefix(deps.getInboxPrefix?.());
 
   if (pollerState.isPolling) {
@@ -349,6 +435,10 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
       inboxPrefix,
       scannedCount: 0,
       processedCount: 0,
+      contractProcessedCount: 0,
+      contractWaitingPairsCount: 0,
+      unsortedMovedCount: 0,
+      orphansMovedCount: 0,
       awaitingConfirmationCount: 0,
       duplicateCount: 0,
       failedCount: 0,
@@ -364,6 +454,10 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
     inboxPrefix,
     scannedCount: 0,
     processedCount: 0,
+    contractProcessedCount: 0,
+    contractWaitingPairsCount: 0,
+    unsortedMovedCount: 0,
+    orphansMovedCount: 0,
     waitingPairCount: 0,
     releasedTimedOutPairsCount: 0,
     awaitingConfirmationCount: 0,
@@ -387,6 +481,7 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
 
     result.configured = true;
     const allObjects = await adapter.listObjects(inboxPrefix);
+    // Управляемые подпапки (processing/, failed/, archive/, _probe/, _unsorted/) никогда не сканируются
     const pendingObjects = allObjects.filter(
       (obj) => obj.key && !obj.key.endsWith('/') && !isManagedInboxSubfolder(inboxPrefix, obj.key)
     );
@@ -398,7 +493,575 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
       await adapter.deleteObject(fromKey);
     };
 
+    const dbSlice = deps.getDb ? deps.getDb() : null;
+    if (dbSlice) {
+      ensureHallRegistryInitialized(dbSlice);
+    }
+
+    const unsortedS3Ops = {
+      copyObject: (src: string, dst: string) => adapter.copyObject(src, dst),
+      deleteObject: (k: string) => adapter.deleteObject(k),
+      objectExists: adapter.objectExists
+        ? (k: string) => adapter.objectExists!(k)
+        : undefined,
+      listObjects: (pref: string) => adapter.listObjects(pref),
+    };
+
+    // Разделение объектов на: (1) новый контракт, (2) совместимый старый формат, (3) чужеродные -> _unsorted/
+    const contractObjects: S3InboxObjectSummary[] = [];
+    const legacyObjects: S3InboxObjectSummary[] = [];
+
     for (const item of pendingObjects) {
+      const decision = classifyHallInboxObject(item.key, dbSlice, { inboxPrefix });
+      if (decision.route === 'ignore_managed') {
+        continue;
+      }
+      if (decision.route === 'new_contract') {
+        contractObjects.push(item);
+        continue;
+      }
+      if (decision.route === 'legacy_compatible') {
+        legacyObjects.push(item);
+        continue;
+      }
+      // route === 'unsorted': если реестр залов подключён (getDb), переносим чужеродные/невалидные в _unsorted/
+      if (dbSlice) {
+        try {
+          const moved = await moveObjectToHallUnsorted({
+            db: dbSlice,
+            ops: unsortedS3Ops,
+            sourceKey: item.key,
+            reason: decision.reason,
+            reasonDetails: decision.details,
+            detectedHallId: decision.detectedHallId,
+            detectedSourceId: decision.detectedSourceId,
+            detectedDateYmd: decision.detectedDateYmd,
+            sizeBytes: item.size,
+            inboxPrefix,
+            now: currentNow,
+            persistFn: deps.persistDb,
+          });
+          if (moved.moved && moved.unsortedKey) {
+            result.unsortedMovedCount = (result.unsortedMovedCount || 0) + 1;
+            deps.appendLog(
+              'warning',
+              'hall',
+              `[S3 Inbox] Объект "${item.key}" перенесён в _unsorted/ (${decision.reason}).`,
+              `unsortedKey=${moved.unsortedKey}`
+            );
+            result.outcomes.push({
+              key: item.key,
+              filename: path.basename(item.key),
+              status: 'unsorted',
+              unsortedKey: moved.unsortedKey,
+              error: decision.details,
+            });
+            continue;
+          }
+          if (moved.skippedLegacy) {
+            legacyObjects.push(item);
+            continue;
+          }
+        } catch (unsortedErr: any) {
+          deps.appendLog(
+            'error',
+            'hall',
+            `[S3 Inbox] Ошибка переноса "${item.key}" в _unsorted/: ${unsortedErr?.message || unsortedErr}`
+          );
+          result.failedCount += 1;
+          result.outcomes.push({
+            key: item.key,
+            filename: path.basename(item.key),
+            status: 'failed',
+            error: unsortedErr?.message || String(unsortedErr),
+          });
+          continue;
+        }
+      } else {
+        // Автономный режим без реестра db (обратная совместимость для старых вызовов)
+        legacyObjects.push(item);
+      }
+    }
+
+    // ─── Ветка А: обработка сегментов нового контракта hall-inbox/{hall_id}/{YYYYMMDD}/{source_id}/seg_*.wav + .json ───
+    if (contractObjects.length > 0) {
+      const effectiveContractDb: HallUnsortedDbSlice = dbSlice || {
+        calls: deps.getExistingCalls(),
+      };
+      ensureHallRegistryInitialized(effectiveContractDb);
+
+      const reconciled = await reconcileHallContractPairsAndOrphans({
+        db: effectiveContractDb,
+        ops: unsortedS3Ops,
+        objects: contractObjects,
+        inboxPrefix,
+        orphanGraceMs: deps.orphanGraceMs,
+        now: currentNow,
+        persistFn: deps.persistDb,
+      });
+
+      for (const waiting of reconciled.waitingPairs) {
+        result.contractWaitingPairsCount = (result.contractWaitingPairsCount || 0) + 1;
+        result.outcomes.push({
+          key: waiting.object.key,
+          filename: path.basename(waiting.object.key),
+          status: 'waiting_manifest_pair',
+        });
+      }
+
+      for (const movedOrphan of reconciled.orphansMoved) {
+        result.orphansMovedCount = (result.orphansMovedCount || 0) + 1;
+        result.unsortedMovedCount = (result.unsortedMovedCount || 0) + 1;
+        deps.appendLog(
+          'warning',
+          'hall',
+          `[S3 Inbox] Сирота "${movedOrphan.object.key}" перемещена в _unsorted/ (${movedOrphan.reason}).`,
+          `unsortedKey=${movedOrphan.unsortedKey}`
+        );
+        result.outcomes.push({
+          key: movedOrphan.object.key,
+          filename: path.basename(movedOrphan.object.key),
+          status: 'unsorted',
+          unsortedKey: movedOrphan.unsortedKey,
+          error: movedOrphan.reason,
+        });
+      }
+
+      const salonTimeZone = resolveReportTimeZone(deps.getSalonTimeZone?.());
+      const runtimeLimits = getHallRuntimeLimits();
+
+      const moveContractPairToUnsorted = async (
+        audioKey: string,
+        manifestKey: string,
+        reason: string,
+        reasonDetails: string,
+        meta: { hallId: string; sourceId: string; dateYmd: string; audioSize?: number; sha256?: string | null }
+      ): Promise<string | undefined> => {
+        const movedAudio = await moveObjectToHallUnsorted({
+          db: effectiveContractDb,
+          ops: unsortedS3Ops,
+          sourceKey: audioKey,
+          reason,
+          reasonDetails,
+          detectedHallId: meta.hallId,
+          detectedSourceId: meta.sourceId,
+          detectedDateYmd: meta.dateYmd,
+          sizeBytes: meta.audioSize ?? null,
+          sha256: meta.sha256 ?? null,
+          inboxPrefix,
+          now: currentNow,
+          force: true,
+          persistFn: deps.persistDb,
+        });
+        await moveObjectToHallUnsorted({
+          db: effectiveContractDb,
+          ops: unsortedS3Ops,
+          sourceKey: manifestKey,
+          reason,
+          reasonDetails,
+          detectedHallId: meta.hallId,
+          detectedSourceId: meta.sourceId,
+          detectedDateYmd: meta.dateYmd,
+          inboxPrefix,
+          now: currentNow,
+          force: true,
+          persistFn: deps.persistDb,
+        }).catch(() => {});
+        return movedAudio.unsortedKey;
+      };
+
+      for (const pair of reconciled.readyPairs) {
+        const audioFilename = path.basename(pair.audio.key);
+        try {
+          if ((pair.audio.size || 0) > runtimeLimits.maxFileSizeBytes) {
+            const sizeMb = ((pair.audio.size || 0) / (1024 * 1024)).toFixed(1);
+            const errorMsg = `Контрактный сегмент "${audioFilename}" (${sizeMb} МБ) превышает лимит ${runtimeLimits.maxFileSizeMb} МБ.`;
+            const unsortedKey = await moveContractPairToUnsorted(
+              pair.audio.key,
+              pair.manifest.key,
+              'size_limit_exceeded',
+              errorMsg,
+              { hallId: pair.hallId, sourceId: pair.sourceId, dateYmd: pair.dateYmd, audioSize: pair.audio.size }
+            );
+            result.unsortedMovedCount = (result.unsortedMovedCount || 0) + 1;
+            result.failedCount += 1;
+            deps.appendLog('error', 'hall', `[S3 Inbox] ${errorMsg}`, `unsortedKey=${unsortedKey || 'n/a'}`);
+            result.outcomes.push({
+              key: pair.audio.key,
+              filename: audioFilename,
+              status: 'unsorted',
+              unsortedKey,
+              error: errorMsg,
+            });
+            continue;
+          }
+
+          const [manifestDownloaded, audioDownloaded] = await Promise.all([
+            adapter.getObject(pair.manifest.key),
+            adapter.getObject(pair.audio.key),
+          ]);
+          const originalSha256 = computeAudioSha256(audioDownloaded.buffer);
+
+          const manifestValidation = validateHallSegmentManifest(manifestDownloaded.buffer, {
+            hallId: pair.hallId,
+            sourceId: pair.sourceId,
+            actualSha256: originalSha256,
+            actualSizeBytes: audioDownloaded.buffer.length,
+          });
+
+          if (manifestValidation.valid === false) {
+            const details = manifestValidation.errors.join('; ');
+            const unsortedKey = await moveContractPairToUnsorted(
+              pair.audio.key,
+              pair.manifest.key,
+              manifestValidation.reason,
+              details,
+              {
+                hallId: pair.hallId,
+                sourceId: pair.sourceId,
+                dateYmd: pair.dateYmd,
+                audioSize: audioDownloaded.buffer.length,
+                sha256: originalSha256,
+              }
+            );
+            result.unsortedMovedCount = (result.unsortedMovedCount || 0) + 1;
+            deps.appendLog(
+              'warning',
+              'hall',
+              `[S3 Inbox] Невалидный манифест для "${pair.audio.key}" (${manifestValidation.reason}): ${details}`,
+              `unsortedKey=${unsortedKey || 'n/a'}`
+            );
+            result.outcomes.push({
+              key: pair.audio.key,
+              filename: audioFilename,
+              status: 'unsorted',
+              unsortedKey,
+              error: details,
+            });
+            continue;
+          }
+
+          const manifest = manifestValidation.manifest;
+          let resolvedSourceKind: HallSourceKind = manifest.source_kind || 'other';
+
+          if (dbSlice) {
+            const regCheck = validateHallContractAgainstRegistry(
+              { hallId: pair.hallId, sourceId: pair.sourceId },
+              effectiveContractDb,
+              { allowUnregisteredSource: true }
+            );
+            if (!regCheck.valid) {
+              const unsortedKey = await moveContractPairToUnsorted(
+                pair.audio.key,
+                pair.manifest.key,
+                regCheck.reason || 'unknown_source',
+                regCheck.details || 'Нарушение реестра залов/источников.',
+                {
+                  hallId: pair.hallId,
+                  sourceId: pair.sourceId,
+                  dateYmd: pair.dateYmd,
+                  audioSize: audioDownloaded.buffer.length,
+                  sha256: originalSha256,
+                }
+              );
+              result.unsortedMovedCount = (result.unsortedMovedCount || 0) + 1;
+              deps.appendLog(
+                'warning',
+                'hall',
+                `[S3 Inbox] Контрактный сегмент "${pair.audio.key}" отклонён реестром (${regCheck.reason}): ${regCheck.details}`,
+                `unsortedKey=${unsortedKey || 'n/a'}`
+              );
+              result.outcomes.push({
+                key: pair.audio.key,
+                filename: audioFilename,
+                status: 'unsorted',
+                unsortedKey,
+                error: regCheck.details,
+              });
+              continue;
+            }
+
+            if (regCheck.source) {
+              resolvedSourceKind = regCheck.source.kind;
+            } else if (regCheck.hall?.auto_register_sources) {
+              const newSrc: HallSourceRecord = {
+                id: pair.sourceId,
+                hall_id: pair.hallId,
+                name: pair.sourceId,
+                kind: resolvedSourceKind,
+                hall_source: mapSourceKindToLegacyHallSource(resolvedSourceKind),
+                enabled: true,
+                self_registered: true,
+                last_seen_at: polledAt,
+                last_segment_at: manifest.started_at,
+                last_segment_key: pair.audio.key,
+                total_segments: 0,
+                ...(manifest.client_meta ? { device_meta: manifest.client_meta } : {}),
+                created_at: polledAt,
+                updated_at: polledAt,
+              };
+              effectiveContractDb.hallSources!.push(newSrc);
+              scheduleHallSegmentStoreSave(effectiveContractDb, deps.persistDb);
+              deps.appendLog(
+                'info',
+                'hall',
+                `[S3 Inbox] Саморегистрация источника "${pair.sourceId}" в зале "${pair.hallId}" по контрактному манифесту.`
+              );
+            }
+          }
+
+          // Проверка дублей и конфликтов перезаписи (с учётом того, что статус 'received' от /api/hall/ingest ожидает обработки поллером)
+          const dupCheck = checkHallSegmentDuplicateOrConflict(effectiveContractDb, {
+            hallId: pair.hallId,
+            sourceId: pair.sourceId,
+            startedAt: manifest.started_at,
+            s3AudioKey: pair.audio.key,
+            sha256: originalSha256,
+          });
+
+          if (dupCheck.verdict === 'overwrite_conflict') {
+            const unsortedKey = await moveContractPairToUnsorted(
+              pair.audio.key,
+              pair.manifest.key,
+              'duplicate_conflict',
+              `Конфликт перезаписи сегмента "${pair.audio.key}" (разный sha256).`,
+              {
+                hallId: pair.hallId,
+                sourceId: pair.sourceId,
+                dateYmd: pair.dateYmd,
+                audioSize: audioDownloaded.buffer.length,
+                sha256: originalSha256,
+              }
+            );
+            result.unsortedMovedCount = (result.unsortedMovedCount || 0) + 1;
+            result.duplicateCount += 1;
+            touchHallSourceHeartbeat(effectiveContractDb, pair.sourceId, pair.hallId, polledAt, deps.persistDb);
+            result.outcomes.push({
+              key: pair.audio.key,
+              filename: audioFilename,
+              status: 'unsorted',
+              unsortedKey,
+              error: 'duplicate_conflict',
+            });
+            continue;
+          }
+
+          const isOwnPendingIngestRecord =
+            (dupCheck.verdict === 'idempotent_duplicate' || dupCheck.verdict === 'duplicate_sha256') &&
+            dupCheck.existingSegment?.s3_audio_key === pair.audio.key &&
+            dupCheck.existingSegment?.status === 'received' &&
+            !('existingCallId' in dupCheck && dupCheck.existingCallId);
+
+          if (
+            !isOwnPendingIngestRecord &&
+            (dupCheck.verdict === 'idempotent_duplicate' || dupCheck.verdict === 'duplicate_sha256')
+          ) {
+            const unsortedKey = await moveContractPairToUnsorted(
+              pair.audio.key,
+              pair.manifest.key,
+              'duplicate_segment',
+              `Дубликат уже обработанного сегмента (${dupCheck.verdict}).`,
+              {
+                hallId: pair.hallId,
+                sourceId: pair.sourceId,
+                dateYmd: pair.dateYmd,
+                audioSize: audioDownloaded.buffer.length,
+                sha256: originalSha256,
+              }
+            );
+            result.duplicateCount += 1;
+            result.unsortedMovedCount = (result.unsortedMovedCount || 0) + 1;
+            touchHallSourceHeartbeat(effectiveContractDb, pair.sourceId, pair.hallId, polledAt, deps.persistDb);
+            result.outcomes.push({
+              key: pair.audio.key,
+              filename: audioFilename,
+              status: 'duplicate',
+              unsortedKey,
+            });
+            continue;
+          }
+
+          if (!adapter.putObject) {
+            throw new Error(
+              'S3-адаптер не поддерживает putObject для записи нормализованного сегмента в processing/.'
+            );
+          }
+
+          // Шаг 4: серверная нормализация (16 kHz mono WAV + loudnorm без обрезки тишины) в отдельный ключ processing/
+          // Оригинальный объект pair.audio.key при этом НЕ перезаписывается и остаётся целым до успешного архивирования.
+          const norm = await normalizeHallContractSegmentInS3({
+            db: effectiveContractDb,
+            ops: {
+              getObject: async (k) => (k === pair.audio.key ? audioDownloaded : adapter.getObject(k)),
+              putObject: (k, body, opts) => adapter.putObject!(k, body, opts),
+              objectExists: adapter.objectExists ? (k) => adapter.objectExists!(k) : undefined,
+              listObjects: (pref) => adapter.listObjects(pref),
+            },
+            audioKey: pair.audio.key,
+            startedAt: manifest.started_at,
+            manifestKey: pair.manifest.key,
+            inboxPrefix,
+            persistFn: deps.persistDb,
+            normalizer: deps.normalizeContractAudio,
+          });
+
+          const existingCalls = deps.getExistingCalls();
+          const validation = validateHallAudioFile({
+            buffer: norm.result.normalizedBuffer,
+            filename: audioFilename,
+            mimeType: 'audio/wav',
+            existingCalls,
+            durationSecondsOverride: norm.result.durationSec || manifest.duration_sec,
+          });
+
+          if (!validation.valid) {
+            const unsortedKey = await moveContractPairToUnsorted(
+              pair.audio.key,
+              pair.manifest.key,
+              validation.errorCode || 'validation_failed',
+              validation.errorMessage || 'Нормализованный сегмент не прошёл валидацию.',
+              {
+                hallId: pair.hallId,
+                sourceId: pair.sourceId,
+                dateYmd: pair.dateYmd,
+                audioSize: audioDownloaded.buffer.length,
+                sha256: originalSha256,
+              }
+            );
+            result.unsortedMovedCount = (result.unsortedMovedCount || 0) + 1;
+            if (validation.errorCode === 'duplicate_sha256') {
+              result.duplicateCount += 1;
+            } else {
+              result.failedCount += 1;
+            }
+            result.outcomes.push({
+              key: pair.audio.key,
+              filename: audioFilename,
+              status: validation.errorCode === 'duplicate_sha256' ? 'duplicate' : 'failed',
+              processingKey: norm.processingKey,
+              unsortedKey,
+              error: validation.errorMessage,
+            });
+            continue;
+          }
+
+          const parsedStarted = parseHallStartedAtInput(manifest.started_at, salonTimeZone);
+          const resolvedStartedAt = parsedStarted.valid ? parsedStarted.utcIso : manifest.started_at;
+          const hallSourceLegacy = mapSourceKindToLegacyHallSource(resolvedSourceKind);
+
+          const ingested = await deps.ingestValidatedFile({
+            buffer: norm.result.normalizedBuffer,
+            filename: audioFilename,
+            mimeType: 'audio/wav',
+            validation,
+            hallSource: hallSourceLegacy,
+            hallId: pair.hallId,
+            deviceId: pair.sourceId,
+            startedAt: resolvedStartedAt,
+            startedAtLocal: parsedStarted.valid ? parsedStarted.localIsoWithOffset : undefined,
+            startedAtTimezone: parsedStarted.valid ? parsedStarted.timeZone : salonTimeZone,
+            startedAtOffset: parsedStarted.valid ? parsedStarted.offset : undefined,
+            startedAtParsed: true,
+            sourceS3Key: pair.audio.key,
+            processingS3Key: norm.processingKey,
+          });
+
+          // Архивируем ОРИГИНАЛ в зашифрованный S3-архив (152-ФЗ) до очистки входной пары в hall-inbox/
+          const archiveKey = ensureEncryptedS3Key(
+            buildHallArchiveS3Key({
+              keyPrefix: adapter.keyPrefix,
+              startedAt: ingested.startedAt || resolvedStartedAt,
+              hallId: pair.hallId,
+              callId: ingested.callId,
+              filename: audioFilename,
+            })
+          );
+
+          let storedEncrypted = false;
+          if (adapter.putEncryptedObject) {
+            await adapter.putEncryptedObject(archiveKey, audioDownloaded.buffer, {
+              mimeType: audioDownloaded.contentType || 'audio/wav',
+              originalFilename: audioFilename,
+              sha256: originalSha256,
+              metadata: {
+                source: 'hall',
+                'hall-source': hallSourceLegacy,
+                'hall-id': pair.hallId,
+                'device-id': pair.sourceId,
+                'call-id': ingested.callId,
+                sha256: originalSha256,
+              },
+            });
+            storedEncrypted = true;
+          } else {
+            await adapter.copyObject(pair.audio.key, archiveKey);
+          }
+
+          if (deps.setArchiveKey) {
+            await deps.setArchiveKey(ingested.callId, archiveKey, storedEncrypted, ingested.rxChannel);
+          }
+
+          // Фиксируем успешную нормализацию и привязку к call_id + обновляем heartbeat источника
+          recordHallSegmentAndScheduleSave(
+            effectiveContractDb,
+            {
+              ...norm.segmentSummary,
+              status: 'processed',
+              normalized: true,
+              processing_s3_key: norm.processingKey,
+              call_id: ingested.callId,
+              error: null,
+            },
+            deps.persistDb
+          );
+          touchHallSourceHeartbeat(effectiveContractDb, pair.sourceId, pair.hallId, polledAt, deps.persistDb);
+
+          if (deps.pipelineQueue) {
+            deps.pipelineQueue.enqueue(ingested.callId, { channel: 's3_inbox' });
+          } else if (deps.triggerPipeline) {
+            await deps.triggerPipeline(ingested.callId);
+          }
+
+          // Только после успешного сохранения оригинала в archiveKey и постановки в конвейер очищаем входную пару из инбокса
+          await adapter.deleteObject(pair.audio.key);
+          await adapter.deleteObject(pair.manifest.key).catch(() => {});
+
+          result.processedCount += 1;
+          result.contractProcessedCount = (result.contractProcessedCount || 0) + 1;
+          deps.appendLog(
+            'success',
+            'hall',
+            `[S3 Inbox] Контрактный сегмент "${pair.audio.key}" нормализован в ${norm.processingKey} и поставлен в очередь ASR (ID=${ingested.callId}).`,
+            `hallId=${pair.hallId}, sourceId=${pair.sourceId}, archiveKey=${archiveKey}`
+          );
+          result.outcomes.push({
+            key: pair.audio.key,
+            filename: audioFilename,
+            status: 'contract_normalized',
+            callId: ingested.callId,
+            processingKey: norm.processingKey,
+            archiveKey,
+          });
+        } catch (contractErr: any) {
+          const errMsg = contractErr?.message || String(contractErr);
+          deps.appendLog(
+            'error',
+            'hall',
+            `[S3 Inbox] Ошибка обработки контрактного сегмента "${pair.audio.key}": ${errMsg}`
+          );
+          result.failedCount += 1;
+          result.outcomes.push({
+            key: pair.audio.key,
+            filename: audioFilename,
+            status: 'failed',
+            error: errMsg,
+          });
+        }
+      }
+    }
+
+    // ─── Ветка Б: старый совместимый формат (legacy _rx1/_rx2/_mix/диктофон) — без изменений поведения ───
+    for (const item of legacyObjects) {
       const filename = path.basename(item.key);
       let currentKey = item.key;
 

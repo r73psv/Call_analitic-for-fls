@@ -7,13 +7,28 @@ import * as fs from 'fs/promises';
 import { existsSync, mkdirSync, readFileSync, copyFileSync, writeFileSync } from 'fs';
 import path from 'path';
 import { encrypt, decrypt } from './crypto-store.js';
-import { CallRecord, LogEntry, SystemConfig, AccessLogEntry, User, SystemNotification, ConsentRecord, BatchAnalysisQueueState } from '../types.js';
+import {
+  CallRecord,
+  LogEntry,
+  SystemConfig,
+  AccessLogEntry,
+  User,
+  SystemNotification,
+  ConsentRecord,
+  BatchAnalysisQueueState,
+  HallRecord,
+  HallSourceRecord,
+  HallSegmentSummary,
+  HallUnsortedRecord,
+  HallDailyStatsRecord,
+} from '../types.js';
 import { getInitialUsers } from './user-store.js';
 import { readConsentStoreSync, setConsentStoreDirect } from './consent-store.js';
 import { deduplicateCalls } from '../services/callUtils.js';
 import { hydrateStoreFromServerEnv, getEnvValue } from '../services/serverEnv.js';
 import { DEFAULT_VK_CALL_TEMPLATE } from '../services/vkMessageFormatter.js';
 import { resolveSalonName } from '../services/salonBranding.js';
+import { ensureHallRegistryInitialized, flushHallSegmentStoreSave } from '../services/hallRegistry.js';
 
 const DATA_PATH_ENC = process.env.DATA_PATH_ENC || path.join(process.cwd(), 'data', 'data-store.enc');
 const DATA_PATH_JSON = process.env.DATA_PATH || path.join(process.cwd(), 'data', 'data-store.json');
@@ -28,6 +43,11 @@ export interface AppDatabase {
   config: SystemConfig;
   consents?: ConsentRecord[];
   batchQueue?: BatchAnalysisQueueState;
+  halls?: HallRecord[];
+  hallSources?: HallSourceRecord[];
+  hallSegments?: HallSegmentSummary[];
+  hallUnsorted?: HallUnsortedRecord[];
+  hallDailyStats?: HallDailyStatsRecord[];
 }
 
 export function getDefaultConfig(): SystemConfig {
@@ -147,6 +167,7 @@ function hydrateAllServerSecrets(db: AppDatabase): void {
     db.config = getDefaultConfig();
   }
   hydrateStoreFromServerEnv(db);
+  ensureHallRegistryInitialized(db);
 }
 
 export const DEFAULT_CONFIG: SystemConfig = getDefaultConfig();
@@ -572,6 +593,7 @@ export async function writeStore(data: AppDatabase): Promise<void> {
  * Waits for all queued async store writes to hit disk (used during graceful shutdown).
  */
 export async function flushStoreWrite(): Promise<void> {
+  await flushHallSegmentStoreSave();
   await writeQueue;
 }
 
