@@ -1,6 +1,6 @@
 # ТЕХНИЧЕСКАЯ АРХИТЕКТУРА И ОПИСАНИЕ СИСТЕМЫ
 ## Интеллектуальная система речевой аналитики и контроля качества звонков («Fashion Look Studio» / «LIQ28»)
-*(Версия 3.0 • GigaASR / Yandex SpeechKit / T-Bank VoiceKit • Сбер GigaChat Ultra + Repair + Verifier • МегаФон ВАТС • 152-ФЗ РФ)*
+*(Версия 3.1 • Телефония + Универсальный зальный модуль • GigaASR / Yandex SpeechKit / T-Bank VoiceKit • Сбер GigaChat Ultra + Repair + Verifier • МегаФон ВАТС • 152-ФЗ РФ)*
 
 ---
 
@@ -29,8 +29,8 @@
 | **Распознавание речи (STT)** | GigaASR / GigaAM v3 (Cloud.ru), Yandex SpeechKit, T-Bank VoiceKit | Выбор STT-провайдера, очередь ASR, экспоненциальные ретраи, восстановление ролей |
 | **Нейросетевой анализ (LLM)** | Сбер GigaChat API (`Ultra` по умолчанию, `Max`, `Pro`, `Lite`) | 8 параметров резюме, 10 критериев аудита, Repair, двухпроходный Verifier, Next Steps |
 | **Доверенные сертификаты** | Russian Trusted Root CA (Минцифры) | Валидация TLS-соединений с серверами Сбера (`ngw.devices.sberbank.ru:9443`) |
-| **Аудиообработка** | FFmpeg / Axios (бинарные потоки) | Нормализация аудиопотоков, декодирование и подготовка буферов для STT |
-| **Хранение данных** | Файловая БД (`data-store.json`) + AES-256-GCM | Локальное хранилище звонков, настроек, согласий и персистентной очереди массового анализа |
+| **Аудиообработка** | FFmpeg / FFprobe / Axios (бинарные потоки) | Серверная нормализация зальных сегментов (16 kHz mono WAV + `loudnorm` без обрезки тишины), декодирование и подготовка буферов для STT |
+| **Хранение данных** | Файловая БД (`data-store.json`) + AES-256-GCM | Локальное хранилище звонков, настроек, согласий, очереди массового анализа и реестра залов/источников/сегментов/карантина |
 | **Облачный бэкап** | AWS SDK v3 (`@aws-sdk/client-s3`) | Пакетная синхронизация с дебаунсом (30–60 сек / N изменений), ретраями (5–15–30 сек) и архивацией в Timeweb S3 |
 | **Генерация отчетов** | RFC 4180 CSV + PDFKit / PDF 1.3 (`reportExport.ts`) | Обезличенный экспорт из StatsGrid, реестра и карточек звонков в CSV (UTF-8 BOM) и PDF А4 |
 | **Оповещения VK** | VK REST API (`vkMessageFormatter.ts`, `vkDailyReport.ts`) | Карточки звонков с обязательным кратким пересказом диалога + ежедневная сводка KPI после 21:00 |
@@ -64,7 +64,14 @@
 │   │   ├── ConsentLog.tsx       # Электронный журнал согласий на обработку ПДн по 152-ФЗ
 │   │   ├── Integrations.tsx     # Панель настройки интеграций (МегаФон, Сбер, Яндекс, VK, Yclients)
 │   │   ├── SystemLogs.tsx       # Журнал системных событий и диагностика в реальном времени
-│   │   └── UserGuide.tsx        # Интерактивное руководство пользователя внутри приложения
+│   │   ├── UserGuide.tsx        # Интерактивное руководство пользователя внутри приложения
+│   │   ├── AdminPanel.tsx       # Панель администратора (пользователи, промпт, аудит, залы и источники)
+│   │   └── admin/
+│   │       ├── HallManagementTab.tsx # Подвкладки: Залы, Источники, Неразобранное, Настройки зального модуля
+│   │       └── hall/            # Модальные окна управления залами, токенами и мастер «Как подключить»
+│   ├── routes/
+│   │   ├── hall.ts              # Маршруты зального модуля (включая POST /api/hall/ingest)
+│   │   └── adminHall.ts         # Админ-CRUD залов, источников, _unsorted и настроек контракта
 │   └── services/
 │       ├── megafonRest.ts         # Клиент к АТС МегаФон: WCGP/REST API, парсинг CSV, поиск записей
 │       ├── gigachat-auth.ts       # Авторизация OAuth 2.0 в Сбер GigaChat, кэширование токена
@@ -87,10 +94,23 @@
 │       ├── csvExport.ts           # Формирование CSV с кодировкой UTF-8 BOM и разделителем «;»
 │       ├── pdfReport.ts           # Генерация официального PDF-отчета формата А4 с подписью
 │       ├── object-storage.ts      # Работа с S3-совместимым хранилищем Timeweb Cloud
-│       └── s3-sync.ts             # Пакетная S3-синхронизация с дебаунсом, бэкоффом и флашем при рестарте
-├── USER_GUIDE.md                  # Пользовательское руководство v3.0
-├── ENV_VARIABLES.md               # Актуальный реестр переменных окружения
-└── TECHNICAL_DOCUMENTATION.md     # Настоящий документ (техническая архитектура системы v3.0)
+│       ├── s3-sync.ts             # Пакетная S3-синхронизация с дебаунсом, бэкоффом и флашем при рестарте
+│       ├── hallRegistry.ts        # Реестр залов/источников, scrypt-токены, 500-окно сегментов, дневные агрегаты
+│       ├── hallInboxContract.ts   # Парсер и валидатор S3-контракта и схемы manifest.json
+│       ├── hallUnsortedManager.ts # Классификация входящих, карантин _unsorted/, сироты, дедупликация
+│       ├── hallAudioNormalizer.ts # Серверная нормализация (16 kHz mono WAV + loudnorm) в processing/
+│       ├── hallIngestService.ts   # Бизнес-логика POST /api/hall/ingest (rate-limit, саморегистрация, heartbeat)
+│       ├── hallMonitoring.ts      # Единая функция статуса getHallSourceMonitorStatus (online/silent/never_seen/disabled)
+│       ├── hallInboxPoller.ts     # Поллер S3 hall-inbox/ (новый контракт + совместимость legacy)
+│       └── hallClientTemplates.ts # Генератор конфигов и PowerShell/Android/iOS шаблонов без S3-ключей
+├── scripts/
+│   ├── hall-thin-client.ps1             # Многозальный PowerShell-клиент (USB-донглы / Радио-RX)
+│   └── hall-client.config.example.json  # Пример конфигурации ПК-клиента (без секретов)
+├── docs/
+│   └── HALL_RECORDING_MODULE.md         # Краткое руководство и справочник контракта зального модуля
+├── USER_GUIDE.md                  # Пользовательское руководство v3.1
+├── ENV_VARIABLES.md               # Актуальный реестр переменных окружения (синхронизирован с .env.example и Dockerfile)
+└── TECHNICAL_DOCUMENTATION.md     # Настоящий документ (техническая архитектура системы v3.1)
 ```
 
 ---
@@ -566,3 +586,69 @@ hall-inbox/${device_id}/YYYYMMDD_HHMMSS_${uuid}<ext>
 - Перед загрузкой в S3 по-прежнему выполняется дедупликация содержимого по криптографическому хэшу `SHA-256` (повторный файл отклоняется с HTTP `409`).
 - **Проверка поддержки Timeweb S3 (`probeAndConfigureHallBucketProtection` / `POST /api/admin/hall-recorder-key/verify-s3-protection`):** выполняет автоматическую проверку условной записи (двойной `PutObjectCommand` с `IfNoneMatch: '*'` на временном `_probe/`-ключе с ожиданием `412 PreconditionFailed`) и проверку/включение бакетного версионирования (`GetBucketVersioningCommand` → `PutBucketVersioningCommand` со статусом `Enabled`). Результаты записываются в `SystemLogs`.
 - **Поведение при неподдерживаемом версионировании или отсутствии 412 на стороне бакета:** если бакет/тариф S3 возвращает ошибку на `PutBucketVersioning` или игнорирует `If-None-Match: *`, защита от перезаписи гарантируется серверным шаблоном ключа `hall-inbox/${device_id}/YYYYMMDD_HHMMSS_${uuid}<ext>` на входе и уникальным `call_id` в `hall-archive/YYYY/MM/DD/${hall_id}/${call_id}_${filename}.enc` в архиве.
+
+---
+
+## 13. Универсальный зальный модуль записи (`hall-inbox`, саморегистрация, мониторинг и админ-управление)
+
+### 13.1. Архитектурная изоляция от телефонного модуля
+Зальный модуль спроектирован строго изолированно от телефонии (подтверждается сквозным автотестом изоляции `hallE2eIsolationAndLoadStep10.test.ts`):
+- **Коллекции БД:** в `AppDatabase` используются отдельные коллекции `halls`, `hallSources`, `hallSegments`, `hallUnsorted`, `hallDailyStats`; записи телефонии в `db.calls` (`source !== 'hall'`) и настройки `config.megafon` не затрагиваются.
+- **Префиксы S3:** зальный модуль работает исключительно в `hall-inbox/` и зальном архиве (`hall/` / `hall-archive/`); телефонный архив (`phone/`) поллером не сканируется и не модифицируется.
+- **HTTP-роуты:** приём зальных сегментов идёт через `/api/hall/ingest`, администрирование — через `/api/admin/halls*`, `/api/admin/hall-sources*`, `/api/admin/hall-unsorted*`, `/api/admin/hall-settings`.
+
+### 13.2. Модель данных и пакетное сохранение (`src/services/hallRegistry.ts`)
+- **`halls` (`HallRecord[]`):** динамический реестр залов (стартовый сидинг `hall1…hall5` выполняется один раз при первом запуске). Каждый зал содержит `enabled`, `heartbeat_timeout_minutes` (по умолчанию 10 мин), `auto_register_sources`, соль и хэш токена (`scrypt`, 32 байта) и маску `ingest_token_hint`. Открытый токен в базе **никогда не хранится**.
+- **`hallSources` (`HallSourceRecord[]`):** источники записи (`pc_ffmpeg`, `radio_rx`, `android`, `ios`, `dictaphone`, `legacy`, `other`) с полями `last_seen_at`, `last_segment_at`, `total_segments` и флагом `self_registered`.
+- **`hallSegments` (`HallSegmentSummary[]`):** лёгкое скользящее окно последних **500** сегментов (источник истины — S3 + `manifest.json`).
+- **`hallDailyStats` (`HallDailyStatsRecord[]`):** постоянные дневные агрегаты по `(hall_id, date_ymd)` — сохраняют точную статистику даже после вытеснения старых записей из 500-элементного окна.
+- **`hallUnsorted` (`HallUnsortedRecord[]`):** журнал карантина `_unsorted/` со статусами `pending`, `reassigned`, `ignored`, `deleted`.
+- **Дебаунс сохранения:** частые обновления сегментов и heartbeat сбрасываются на диск и в S3 пакетно (`scheduleHallSegmentStoreSave`, окно 30–60 сек), не создавая лишней нагрузки на I/O.
+
+### 13.3. Контракт путей S3 и формат `manifest.json` (`src/services/hallInboxContract.ts`)
+Входящие сегменты загружаются парами аудиофайл + JSON-манифест:
+```text
+hall-inbox/{hall_id}/{YYYYMMDD}/{source_id}/seg_{HHMMSS}_{мс}.wav
+hall-inbox/{hall_id}/{YYYYMMDD}/{source_id}/seg_{HHMMSS}_{мс}.json
+```
+- **Управляемые подпапки** (`processing/`, `failed/`, `archive/`, `_probe/`, `_unsorted/`) никогда не сканируются поллером как входящие файлы.
+- **Обязательные поля `manifest.json`:** `schema_version` (`"1.0"`), `hall_id`, `source_id`, `started_at` (ISO-8601), `duration_sec > 0`, `sha256` (64 hex-символа), `size_bytes`, `source_kind`, `normalized`. Сервер сверяет совпадение `hall_id`/`source_id` с путём, фактический `sha256` и размер файла.
+- **Совместимый и строгий режимы:** при `hallStrictContractEnabled = false` (по умолчанию) старые файлы `_mix` / `_rx1` / `_rx2` продолжают обрабатываться прежним пайплайном `hallAudioPipeline.ts`. При включении строгого режима они направляются в `_unsorted/` с причиной `legacy_format_deprecated`.
+
+### 13.4. Карантин `_unsorted/`, сироты и дедупликация (`src/services/hallUnsortedManager.ts`)
+- Нарушения контракта, неизвестные залы/источники и чужеродные файлы переносятся без перезаписи (`ensureNonOverwritingDestinationKey`) в `hall-inbox/_unsorted/{YYYYMMDD}/{reason}/...`.
+- **Сироты:** одиночный `.wav` без `.json` или `.json` без `.wav` ждёт парный файл в течение `hallOrphanGraceMs` (по умолчанию 120 с, настраивается из админки), после чего переносится в `_unsorted/` с причиной `orphaned_audio` или `orphaned_manifest`.
+- **Двухуровневая дедупликация:** уникальность ключа `seg_{HHMMSS}_{мс}.wav` + non-overwrite перенос на уровне S3 и проверка `audio_sha256` по `hallSegments` и обработанным зальным `db.calls` (защита сохраняется даже после вытеснения сегмента из 500-элементного окна).
+
+### 13.5. Серверная нормализация аудио (`src/services/hallAudioNormalizer.ts`)
+- Контрактные сегменты приводятся `ffmpeg` к формату **16 kHz mono WAV (`pcm_s16le`)** с фильтром громкости EBU R128 (`loudnorm=I=-16:TP=-1.5:LRA=11`) **без обрезки тишины** (сохраняется 1:1 временная шкала и таймкоды).
+- Для стандартного PCM WAV реализован быстрый разбор RIFF/WAVE-заголовка в памяти с fallback на `ffprobe` для сжатых форматов.
+- Нормализованный файл записывается в отдельный ключ `hall-inbox/processing/{hall_id}/{YYYYMMDD}/{source_id}/{stem}.norm.wav`; оригинал в `hall-inbox/` сохраняется нетронутым до успешного шифрования (AES-256-GCM) в архив и постановки в очередь ASR.
+
+### 13.6. Эндпоинт тонких клиентов `POST /api/hall/ingest` (`src/services/hallIngestService.ts`, `src/routes/hall.ts`)
+- **Авторизация:** `Authorization: Bearer {HALL_TOKEN}` (или `x-hall-token`). Проверка constant-time (`scrypt` + `timingSafeEqual`), токен никогда не логируется. На неверные попытки действует rate-limiter с экспоненциальной блокировкой и заголовком `Retry-After`.
+- **Валидация входа:** проверка `content-type` (аудио MIME для `multipart/form-data`, `application/json` для `heartbeat_only`) и лимита размера `hallIngestMaxSegmentMb` (по умолчанию 50 МБ, HTTP `413` при превышении).
+- **Саморегистрация:** управляется флагом `auto_register_sources` зала — при `true` неизвестный `source_id` создаётся автоматически, при `false` сегмент уходит в `_unsorted/` (`unknown_source`) до решения администратора.
+- **Heartbeat в паузах:** JSON-запрос с `heartbeat_only: true` обновляет `last_seen_at` без загрузки аудио, сохраняя статус источника `online` в паузах записи.
+
+### 13.7. Единый мониторинг (`src/services/hallMonitoring.ts`) и поллер (`src/services/hallInboxPoller.ts`)
+- Статус каждого источника вычисляется одной общей функцией `getHallSourceMonitorStatus(hall, source, now)` — она переиспользуется в админ-API и UI:
+  - `online` — контакт в пределах `heartbeat_timeout_minutes`;
+  - `silent` — молчит дольше порога (показывается «Молчит N мин»);
+  - `never_seen` — ещё не выходил на связь;
+  - `disabled` — источник или зал отключён.
+- Поллер `runHallInboxPollCycle` маршрутизирует контрактные пары в ветку серверной нормализации (`processing/`), не затрагивая legacy-ветку и управляемые подпапки. Под нагрузкой (10 источников × 60 накопленных оффлайн-сегментов = 600 пар / 1200 объектов S3) очередь разбирается без деградации за один цикл с пакетным сбросом стора.
+
+### 13.8. Админ-API и UI управления (`src/routes/adminHall.ts`, `src/components/admin/HallManagementTab.tsx`)
+Под админ-авторизацией `/api/admin/*` (с записью всех действий в аудит-лог `access_log`):
+- `GET/POST/PATCH/DELETE /api/admin/halls`, `POST /api/admin/halls/:id/rotate-token` — управление залами, одноразовая выдача/перегенерация токена с подтверждением; удаление зала с привязанными источниками отклоняется (HTTP `409`, без каскадного удаления), физические S3-файлы сохраняются.
+- `GET/POST/PATCH/DELETE /api/admin/hall-sources` — реестр источников с живыми статусами из `getHallSourceMonitorStatus`.
+- `GET /api/admin/hall-unsorted`, `POST /api/admin/hall-unsorted/:id/assign`, `DELETE /api/admin/hall-unsorted/:id` — фильтрация по статусу/причине/дате/залу/источнику, переназначение аудио на зал/источник с запуском поллера и удаление мусора.
+- `GET/PATCH /api/admin/hall-settings` — редактирование `hallStrictContractEnabled`, `hallOrphanGraceMs`, `hallIngestMaxSegmentMb` с подсказками о последствиях.
+- В UI (`Админ-панель → Залы и источники`) реализованы 4 подвкладки (**Залы**, **Источники**, **Неразобранное**, **Настройки зального модуля**) и мастер **«Как подключить»** (`ConnectSourceModal.tsx`) с генерацией конфига и скриптов для ПК/USB-донглов (`scripts/hall-thin-client.ps1`), Радио-RX (отдельный `source_id` как вход ПК-скрипта), Android и iOS без прямых S3-ключей и без повторного раскрытия старого токена.
+
+### 13.9. Синхронизация контейнера (`Dockerfile` и `.dockerignore`)
+- В рантайм-стадии `Dockerfile` (`node:22-alpine`) устанавливается `ffmpeg` и при сборке проверяется наличие обеих утилит (`ffmpeg -version` и `ffprobe -version`), собирается `dist/server.cjs`, настроен `HEALTHCHECK`, порт `3000` (`0.0.0.0`) и `VOLUME ["/app/data", ...]`.
+- В `Dockerfile` применяется только явное выборочное копирование исходников, а `.dockerignore` исключает `.env*`, `data/`, `keys/`, `*.enc`, `*.pem`, `*.key`, `data-store*.json` — секреты и рабочая база в образ не попадают.
+- Подробный справочник контракта и таблица расшифровки причин `_unsorted/` также вынесены в `docs/HALL_RECORDING_MODULE.md`.
+

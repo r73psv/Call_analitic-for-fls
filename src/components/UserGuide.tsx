@@ -8,7 +8,7 @@ import {
   BookOpen, ShieldCheck, Sparkles, PhoneCall, BarChart3,
   Download, Database, MessageCircle, SlidersHorizontal, CheckSquare,
   HelpCircle, ChevronRight, FileText, FileSpreadsheet, Lock, UserCheck,
-  Activity, Check, Copy, AlertTriangle, ListTodo, Bell
+  Activity, Check, Copy, AlertTriangle, ListTodo, Bell, Radio
 } from 'lucide-react';
 import { DEFAULT_SALON_NAME } from '../services/salonBranding.js';
 
@@ -28,7 +28,8 @@ export function UserGuide({ salonName = DEFAULT_SALON_NAME }: UserGuideProps) {
     { id: 'next-steps', title: '5. Следующие шаги (Next Steps ИИ)', icon: Sparkles },
     { id: 'export', title: '6. Экспорт отчётов (CSV & PDF)', icon: Download },
     { id: 'integrations', title: '7. МегаФон, STT, VK, YClients, S3', icon: Database },
-    { id: 'architecture', title: '8. Техническая архитектура', icon: FileText },
+    { id: 'hall-module', title: '8. Зальный модуль и источники', icon: Radio },
+    { id: 'architecture', title: '9. Техническая архитектура', icon: FileText },
   ];
 
   const handleCopyText = (text: string, id: string) => {
@@ -80,10 +81,10 @@ export function UserGuide({ salonName = DEFAULT_SALON_NAME }: UserGuideProps) {
         <div className="mt-6 p-3 rounded-xl bg-purple-50/70 border border-purple-200 text-purple-900 text-[11px] space-y-1.5">
           <div className="font-bold flex items-center gap-1.5">
             <Sparkles className="w-3.5 h-3.5 text-purple-600" />
-            <span>AI CallQA v3.0</span>
+            <span>AI CallQA v3.1</span>
           </div>
           <p className="leading-snug text-purple-800">
-            GigaChat:Ultra + Repair + Verifier • GigaASR / Yandex SpeechKit / T-Bank VoiceKit • 152-ФЗ РФ.
+            Телефония + Зальный модуль • GigaChat:Ultra + Verifier • GigaASR / SpeechKit / VoiceKit • 152-ФЗ РФ.
           </p>
         </div>
       </div>
@@ -588,13 +589,63 @@ export function UserGuide({ salonName = DEFAULT_SALON_NAME }: UserGuideProps) {
           </div>
         )}
 
-        {/* Section 8: Technical Architecture */}
+        {/* Section 8: Hall Recording Module */}
+        {activeSection === 'hall-module' && (
+          <div className="space-y-4 animate-in fade-in">
+            <div className="border-b border-slate-200 pb-3">
+              <h1 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+                <Radio className="w-5 h-5 text-indigo-600" />
+                8. Зальный модуль записи (залы, источники и карантин _unsorted/)
+              </h1>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Изолированный контур приёма аудиосегментов из залов через POST /api/hall/ingest без выдачи прямых S3-ключей на устройства.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <div className="p-3.5 rounded-xl border border-slate-200 bg-white space-y-1.5 shadow-3xs">
+                <div className="font-bold text-slate-900">1. Реестр залов и одноразовые токены</div>
+                <p className="text-slate-600 leading-relaxed">
+                  В разделе <strong>Администрирование → Залы и источники</strong> настраиваются залы, порог тишины (<code>heartbeat_timeout_minutes</code>) и флаг саморегистрации источников (<code>auto_register_sources</code>). Токен зала показывается <strong>один раз</strong> при создании или перегенерации.
+                </p>
+              </div>
+
+              <div className="p-3.5 rounded-xl border border-slate-200 bg-white space-y-1.5 shadow-3xs">
+                <div className="font-bold text-slate-900">2. Мониторинг статусов источников</div>
+                <p className="text-slate-600 leading-relaxed">
+                  Для каждого источника отображается статус: <strong>В сети (online)</strong>, <strong>Молчит N мин (silent)</strong>, <strong>Не выходил на связь (never_seen)</strong> или <strong>Отключён (disabled)</strong>. В паузах записи клиент шлёт <code>heartbeat_only: true</code> и остаётся online.
+                </p>
+              </div>
+
+              <div className="p-3.5 rounded-xl border border-slate-200 bg-white space-y-1.5 shadow-3xs">
+                <div className="font-bold text-slate-900">3. Мастер «Как подключить»</div>
+                <p className="text-slate-600 leading-relaxed">
+                  В подвкладке «Источники» кнопка <strong>«Как подключить»</strong> генерирует конфиг и PowerShell-скрипт <code>hall-thin-client.ps1</code> (ПК/USB-донглы и Радио-RX с отдельным <code>source_id</code>), а также профиль и требования для Android/iOS. Токен передаётся через переменную окружения <code>HALL_TOKEN_*</code>.
+                </p>
+              </div>
+
+              <div className="p-3.5 rounded-xl border border-slate-200 bg-white space-y-1.5 shadow-3xs">
+                <div className="font-bold text-slate-900">4. Карантин _unsorted/ и настройки контракта</div>
+                <p className="text-slate-600 leading-relaxed">
+                  Нарушения контракта, сироты (<code>orphaned_audio</code> / <code>orphaned_manifest</code>) и чужеродные файлы попадают в <code>_unsorted/</code> с фильтрами и действиями «Привязать» / «Удалить». Режимы <code>hallStrictContractEnabled</code>, <code>hallOrphanGraceMs</code> и лимит сегмента редактируются в подвкладке настроек.
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl border border-indigo-100 bg-indigo-50/40 text-xs text-indigo-950">
+              Полный справочник контракта путей S3, схемы <code>manifest.json</code> и расшифровка всех причин карантина приведены в файле{' '}
+              <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">docs/HALL_RECORDING_MODULE.md</code>.
+            </div>
+          </div>
+        )}
+
+        {/* Section 9: Technical Architecture */}
         {activeSection === 'architecture' && (
           <div className="space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200">
               <div className="flex items-center gap-2">
                 <FileText className="w-5 h-5 text-indigo-600" />
-                <h3 className="text-base font-bold text-slate-900">8. Техническая архитектура и стек разработки</h3>
+                <h3 className="text-base font-bold text-slate-900">9. Техническая архитектура и стек разработки</h3>
               </div>
               <button
                 onClick={() => handleCopyText('Полная техническая спецификация сохранена в файле TECHNICAL_DOCUMENTATION.md в корне проекта.', 'architecture')}
@@ -607,10 +658,10 @@ export function UserGuide({ salonName = DEFAULT_SALON_NAME }: UserGuideProps) {
 
             <div className="p-4 rounded-xl border border-indigo-100 bg-indigo-50/40 text-xs text-indigo-900 space-y-2">
               <p className="font-semibold text-indigo-950">
-                Полный технический паспорт системы сохранён в файле <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">TECHNICAL_DOCUMENTATION.md</code>, а реестр переменных — в <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">ENV_VARIABLES.md</code>.
+                Полный технический паспорт системы сохранён в файле <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">TECHNICAL_DOCUMENTATION.md</code>, реестр переменных — в <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">ENV_VARIABLES.md</code>, а контракт зального модуля — в <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">docs/HALL_RECORDING_MODULE.md</code>.
               </p>
               <p className="text-slate-600 leading-relaxed">
-                Ниже приведена актуальная сводка по технологическому стеку, интеграциям и многоступенчатому конвейеру анализа звонков версии 3.0.
+                Ниже приведена актуальная сводка по технологическому стеку, интеграциям и многоступенчатому конвейеру анализа звонков версии 3.1.
               </p>
             </div>
 
