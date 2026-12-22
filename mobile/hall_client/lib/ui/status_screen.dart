@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 import '../models/client_config.dart';
 import '../services/hall_foreground_service.dart';
@@ -13,6 +14,41 @@ class StatusScreen extends StatelessWidget {
   final HallRecorderController controller;
 
   const StatusScreen({super.key, required this.controller});
+
+  Future<void> _openPermissionSettings() async {
+    await openAppSettings();
+  }
+
+  Future<void> _resumeRecording() async {
+    final mic = await Permission.microphone.request();
+    if (!mic.isGranted) {
+      await controller.reportPermissionBlocked(
+        logCode: 'mic_permission_missing',
+        reason: 'Нет разрешения на микрофон (RECORD_AUDIO).',
+        statusMessage:
+            'Запись не идёт: нет разрешения на микрофон (RECORD_AUDIO). '
+            'Предоставьте доступ в настройках приложения и нажмите «Возобновить запись».',
+      );
+      return;
+    }
+
+    // Android 13+: обязательный запрос POST_NOTIFICATIONS до старта FGS
+    final notif = await Permission.notification.request();
+    if (!notif.isGranted) {
+      await controller.reportPermissionBlocked(
+        logCode: 'notification_permission_missing',
+        reason:
+            'Нет разрешения на уведомления (POST_NOTIFICATIONS, Android 13+).',
+        statusMessage:
+            'Запись не идёт: запрещены уведомления (POST_NOTIFICATIONS). '
+            'Без них уведомление фонового сервиса скрывается системой. '
+            'Разрешите уведомления в настройках приложения и нажмите «Возобновить запись».',
+      );
+      return;
+    }
+
+    await controller.startRecordingLoop(verifyFirst: true);
+  }
 
   Future<void> _requestStopWithPin(BuildContext context) async {
     final pin = await PinVerifyDialog.show(
@@ -133,6 +169,18 @@ class StatusScreen extends StatelessWidget {
                           ),
                         ),
                       ],
+                      if (snap.state == ClientRuntimeState.stopped &&
+                          snap.missingPermissionReason != null) ...[
+                        const SizedBox(height: 16),
+                        FilledButton.icon(
+                          onPressed: _openPermissionSettings,
+                          icon: const Icon(Icons.settings),
+                          label: const Text('Открыть настройки разрешений'),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: Colors.deepOrange.shade700,
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -195,17 +243,23 @@ class StatusScreen extends StatelessWidget {
                 // Действия управления (остановка строго по PIN)
                 if (snap.state == ClientRuntimeState.stopped)
                   FilledButton.icon(
-                    onPressed: () =>
-                        controller.startRecordingLoop(verifyFirst: true),
+                    onPressed:
+                        controller.isTransitioning ? null : _resumeRecording,
                     icon: const Icon(Icons.fiber_manual_record),
-                    label: const Text('Возобновить запись'),
+                    label: Text(
+                      controller.isTransitioning
+                          ? 'Запуск записи...'
+                          : 'Возобновить запись',
+                    ),
                     style: FilledButton.styleFrom(
                       padding: const EdgeInsets.symmetric(vertical: 15),
                     ),
                   )
                 else if (snap.state != ClientRuntimeState.tokenRevoked)
                   OutlinedButton.icon(
-                    onPressed: () => _requestStopWithPin(context),
+                    onPressed: controller.isTransitioning
+                        ? null
+                        : () => _requestStopWithPin(context),
                     icon: const Icon(Icons.lock),
                     label: const Text('Остановить запись (требуется PIN)'),
                     style: OutlinedButton.styleFrom(
@@ -295,6 +349,24 @@ class StatusScreen extends StatelessWidget {
           borderColor: Colors.red.shade400,
         );
       case ClientRuntimeState.stopped:
+        if (snap.missingPermissionReason != null) {
+          return _StatusBannerStyle(
+            title: 'Запись не идёт — нет разрешения',
+            subtitle: snap.missingPermissionReason!,
+            icon: Icons.notifications_off,
+            accentColor: Colors.deepOrange.shade900,
+            backgroundColor: Colors.deepOrange.shade50,
+            borderColor: Colors.deepOrange.shade400,
+          );
+        }
+        return _StatusBannerStyle(
+          title: 'Остановлено',
+          subtitle: 'Запись не ведётся.',
+          icon: Icons.pause_circle_outline,
+          accentColor: Colors.grey.shade800,
+          backgroundColor: Colors.grey.shade100,
+          borderColor: Colors.grey.shade400,
+        );
       case ClientRuntimeState.verifying:
       case ClientRuntimeState.unconfigured:
         return _StatusBannerStyle(

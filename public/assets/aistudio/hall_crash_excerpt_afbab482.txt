@@ -1,0 +1,185 @@
+=== ДИАГНОСТИЧЕСКИЙ ФРАГМЕНТ logcat (устроен из полного дампа hall_log.txt, 257740 строк) ===
+Приложение: ru.fashionlook.hallclient (Flutter), сервис: com.pravera.flutter_foreground_task.service.ForegroundService
+targetSDK=36, Samsung, Android 14+
+Паттерн: 1) FGS со сломанным уведомлением (Notification(channel=hall_recording_foreground_v1) БЕЗ ИКОНКИ) -> RemoteServiceException$CannotPostForegroundServiceNotificationException;
+2) через ~5 сек система перезапускает сервис ИЗ ФОНА (uidState: RCVR) -> startForeground с типом microphone -> SecurityException (нет eligible state) -> 'crashed too many times, killing!' -> краш-луп, в т.ч. после перезагрузки.
+
+================================================================================
+### ПЕРВЫЙ КРАШ: сломанное уведомление форграунд-сервиса (no icon) -> FATAL
+================================================================================
+12-22 14:39:38.932  1885  4629 I ActivityManager: Background started FGS: Allowed [callingPackage: ru.fashionlook.hallclient; callingUid: 10369; uidState: TOP ; uidBFSL: [BFSL]; BFGS denied: false; intent: Intent { xflg=0x4 cmp=ru.fashionlook.hallclient/com.pravera.flutter_foreground_task.service.ForegroundService }; code:PROC_STATE_TOP; tempAllowListReason:<,reasonCode:SYSTEM_ALLOW_LISTED,duration:9223372036854775807,callingUid:-1>; allowWiu:12; targetSdkVersion:36; callerTargetSdkVersion:36; startForegroundCount:0; bindFromPackage:null; isBindService:false]
+12-22 14:39:38.945  1885  4606 E DisplayModeDirector: Couldn't find a mode for the requestedRefreshRate: 0.0 on Display: 0
+12-22 14:39:38.954  1885  2149 I ActivityManager: Changes in 99000 20 to 19, 0 to 384
+12-22 14:39:38.987  1885  1885 I ConditionProviders:  Allowing condition provider com.sec.android.app.launcher/com.android.launcher3.notification.NotificationListener (userSet: true)
+12-22 14:39:38.992  1885  1885 D ConditionProviders: populateComponentsToBind userComponents userId=0 componentName=ComponentInfo{com.google.android.gms/com.google.android.location.settings.DrivingConditionProvider}
+12-22 14:39:38.993  1885  1885 D ConditionProviders: populateComponentsToBind snoozed userId=0 componentName=ComponentInfo{com.google.android.gms/com.google.android.location.settings.DrivingConditionProvider}
+12-22 14:39:39.002  1885  1885 W LoadedApk: Slow system_server main thread handled for com.samsung.notification.REQUEST_REBIND_LISTENER took 118 ms, Receiver = com.android.server.notification.NotificationManagerService$3@f391b07
+12-22 14:39:39.003  1885  1885 W Looper  : Slow dispatch took 118ms main app=system_server main=true group=FOREGROUND h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@1bf1d1d m=0
+12-22 14:39:39.008  1885  1885 W Looper  : Slow delivery took 218ms main app=system_server main=true group=FOREGROUND h=android.app.ActivityThread$H c=android.app.LoadedApk$ReceiverDispatcher$Args$$ExternalSyntheticLambda0@3d348bf m=0
+12-22 14:39:39.009  1885  1885 I InputMethodManagerService: subtype state: oldSubtype = android.view.inputmethod.InputMethodSubtype@10001 newSubtype = android.view.inputmethod.InputMethodSubtype@10001 force = false, intent received : false
+12-22 14:39:39.012  8322  8322 E ActivityThread: ConnectivityService is null in handleBindApplication!
+12-22 14:39:39.013  1885  2233 D AppWidgetServiceImpl: Trying to notify widget providers changed
+12-22 14:39:39.013  1885  2233 D AppWidgetServiceImpl: Trying to notify widget providers changed
+12-22 14:39:39.016  1885  2149 I AppWidgetServiceImpl: getInstalledProvidersForProfiles lock in null
+12-22 14:39:39.017  1885  2149 I AppWidgetServiceImpl: getInstalledProvidersForProfiles lock exit 190
+12-22 14:39:39.021  1885  4625 I ActivityManager: Changes in 99000 19 to 5, 384 to 504
+12-22 14:39:39.028  1885  2489 I ActivityManager: Changes in 10062 10 to 19, 384 to 0
+12-22 14:39:39.034  1885  2150 I AppWidgetServiceImpl: getInstalledProvidersForProfiles lock in cc.pacer.androidapp
+12-22 14:39:39.034  1885  2150 I AppWidgetServiceImpl: getInstalledProvidersForProfiles lock exit 2
+12-22 14:39:39.042  1885  1885 D OlafRestriction:  olaf state update: state=false
+12-22 14:39:39.042  1885  1885 D OlafRestriction:  sending trigger onRestrictionStateChanged msg.
+12-22 14:39:39.051  1885  2233 D AppWidgetServiceImpl: Trying to notify widget providers changed
+12-22 14:39:39.051  1885  1921 I AppWidgetServiceImpl: handleSaveMessage 0
+12-22 14:39:39.051  1885  2233 D AppWidgetServiceImpl: Trying to notify widget providers changed
+12-22 14:39:39.046  1885  2489 I ActivityManager: Changes in 5004 10 to 19, 384 to 0
+12-22 14:39:39.063  1885  1885 D OlafRestriction:  olaf state update: state=true
+12-22 14:39:39.063  1885  1885 D OlafRestriction:  sending trigger onRestrictionStateChanged msg.
+12-22 14:39:39.082  1885  1922 V ActivityManager: Attempted to start a foreground service (ru.fashionlook.hallclient/com.pravera.flutter_foreground_task.service.ForegroundService) with a broken notification (no icon: Notification(channel=hall_recording_foreground_v1 shortcut=null contentView=null vibrate=null sound=null defaults=0 flags=ONGOING_EVENT|ONLY_ALERT_ONCE|FOREGROUND_SERVICE color=0x00000000 vis=PUBLIC semFlags=0x0 semPriority=0 semMissedCount=0 semScenarioType=0))
+12-22 14:39:39.084  1885  1922 W ActivityManager: Error showing notification for service
+12-22 14:39:39.084  1885  1922 W ActivityManager: java.lang.RuntimeException: invalid service notification: Notification(channel=hall_recording_foreground_v1 shortcut=null contentView=null vibrate=null sound=null defaults=0 flags=ONGOING_EVENT|ONLY_ALERT_ONCE|FOREGROUND_SERVICE color=0x00000000 vis=PUBLIC semFlags=0x0 semPriority=0 semMissedCount=0 semScenarioType=0)
+12-22 14:39:39.084  1885  1922 W ActivityManager: 	at com.android.server.am.ServiceRecord$2.run(qb/117538154 199b7ff14894a9b24a77cb7c45e0b4c1bda1a55e31285680e11fb7f2a9a77b04:384)
+12-22 14:39:39.084  1885  1922 W ActivityManager: 	at android.os.Handler.handleCallback(Handler.java:1095)
+12-22 14:39:39.084  1885  1922 W ActivityManager: 	at android.os.Handler.dispatchMessageImpl(Handler.java:135)
+12-22 14:39:39.084  1885  1922 W ActivityManager: 	at android.os.Handler.dispatchMessage(Handler.java:125)
+12-22 14:39:39.084  1885  1922 W ActivityManager: 	at android.os.Looper.loopOnce(Looper.java:321)
+12-22 14:39:39.084  1885  1922 W ActivityManager: 	at android.os.Looper.loop(Looper.java:422)
+12-22 14:39:39.084  1885  1922 W ActivityManager: 	at android.os.HandlerThread.run(HandlerThread.java:139)
+12-22 14:39:39.084  1885  1922 W ActivityManager: 	at com.android.server.ServiceThread.run(ServiceThread.java:46)
+12-22 14:39:39.085  1885  1885 I Telecom : PhoneAccountRegistrar: getSimCallManager: SimCallManager for subId 1 queried, returning: null: TSI.gSCM(a)@AKQ
+12-22 14:39:39.086  1885  8303 I Telecom : CallsManager: updateEmergencyCallNotificationAsync; show=false: CM.UEMCNA@AKM
+12-22 14:39:39.090  1885  2028 W ActivityManager: Skipping manifest association check for null package. SourceUid: -1, SourcePkg: null, TargetUid: 10369, TargetPkg: ru.fashionlook.hallclient
+12-22 14:39:39.092  1885  1885 I InputMethodManagerService: subtype state: oldSubtype = android.view.inputmethod.InputMethodSubtype@10001 newSubtype = android.view.inputmethod.InputMethodSubtype@10001 force = false, intent received : false
+12-22 14:39:39.096  1885  1885 I InputMethodManagerService: subtype state: oldSubtype = android.view.inputmethod.InputMethodSubtype@10001 newSubtype = android.view.inputmethod.InputMethodSubtype@10001 force = false, intent received : false
+12-22 14:39:39.097  1885  1885 I SGM:GosNotifyThread: NetworkReceiver, onReceive(), action: android.net.wifi.STATE_CHANGE
+12-22 14:39:39.097  1885  1885 D SGM:GosNotifyThread: NetworkReceiver, onReceive(), Wi-Fi is available
+12-22 14:39:39.102  1885  2122 D SGM:GosNotifyThread: notifyWifiConnectedToGos(), before send intent to GOS. type:16
+12-22 14:39:39.115  1885  1922 W ForegroundServiceTypeLoggerModule: Logger should be tracking FGS types correctly for UID 10369 in package ru.fashionlook.hallclient
+12-22 14:39:39.138   775   775 W keymint_tee: [WRN] begin req PARAMS: A32, BM32, PD1, 
+12-22 14:39:39.139   775   775 D android.hardware.security.keymint-service: begin: ret 0
+12-22 14:39:39.140   774   774 I keystore2: system/security/keystore2/src/security_level.rs:525 - In create_operation. Success to create IKeystoreOperation. AppUid(10369), None, TEE
+12-22 14:39:39.141  1885  2122 D SGM:GosNotifyThread: notifyWifiConnectedToGos(), after send intent to GOS. ComponentInfo{com.samsung.android.game.gos/com.samsung.android.game.gos.service.GameIntentService}
+12-22 14:39:39.142   775   775 D android.hardware.security.keymint-service: update: ret 0
+12-22 14:39:39.143   775   775 D android.hardware.security.keymint-service: finish: ret 0
+12-22 14:39:39.147   775   775 W keymint_tee: [WRN] begin req PARAMS: A32, BM32, PD1, 
+12-22 14:39:39.148   775   775 D android.hardware.security.keymint-service: begin: ret 0
+12-22 14:39:39.149   774   774 I keystore2: system/security/keystore2/src/security_level.rs:525 - In create_operation. Success to create IKeystoreOperation. AppUid(10369), None, TEE
+12-22 14:39:39.150  1885  1915 D DisplayManagerService: network connected
+12-22 14:39:39.151   775   775 D android.hardware.security.keymint-service: update: ret 0
+12-22 14:39:39.152  8115  8115 E AndroidRuntime: FATAL EXCEPTION: main
+12-22 14:39:39.152  8115  8115 E AndroidRuntime: Process: ru.fashionlook.hallclient, PID: 8115
+12-22 14:39:39.152  8115  8115 E AndroidRuntime: android.app.RemoteServiceException$CannotPostForegroundServiceNotificationException: Bad notification for startForeground
+12-22 14:39:39.152  8115  8115 E AndroidRuntime: 	at android.app.ActivityThread.throwRemoteServiceException(ActivityThread.java:2860)
+12-22 14:39:39.152  8115  8115 E AndroidRuntime: 	at android.app.ActivityThread.-$$Nest$mthrowRemoteServiceException(ActivityThread.java:0)
+12-22 14:39:39.152  8115  8115 E AndroidRuntime: 	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:3284)
+12-22 14:39:39.152  8115  8115 E AndroidRuntime: 	at android.os.Handler.dispatchMessageImpl(Handler.java:142)
+12-22 14:39:39.152  8115  8115 E AndroidRuntime: 	at android.os.Handler.dispatchMessage(Handler.java:125)
+12-22 14:39:39.152  8115  8115 E AndroidRuntime: 	at android.os.Looper.loopOnce(Looper.java:321)
+12-22 14:39:39.152  8115  8115 E AndroidRuntime: 	at android.os.Looper.loop(Looper.java:422)
+12-22 14:39:39.152  8115  8115 E AndroidRuntime: 	at android.app.ActivityThread.main(ActivityThread.java:10616)
+12-22 14:39:39.152  8115  8115 E AndroidRuntime: 	at java.lang.reflect.Method.invoke(Native Method)
+12-22 14:39:39.152  8115  8115 E AndroidRuntime: 	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:635)
+
+================================================================================
+### ВТОРОЙ КРАШ (перезапуск из фона): SecurityException на FGS microphone -> crashed too many times
+================================================================================
+12-22 14:39:53.847  1885  4612 W ActivityManager: Foreground service started from background can not have location/camera/microphone access: service ru.fashionlook.hallclient/com.pravera.flutter_foreground_task.service.ForegroundService
+12-22 14:39:53.864  1885  3904 I ActivityManager: Changes in 10105 4 to 10, 440 to 384
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: FATAL EXCEPTION: main
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: Process: ru.fashionlook.hallclient, PID: 10129
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: java.lang.RuntimeException: Unable to start service com.pravera.flutter_foreground_task.service.ForegroundService@c287708 with Intent { xflg=0x4 cmp=ru.fashionlook.hallclient/com.pravera.flutter_foreground_task.service.ForegroundService }
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.net.Uri$$ExternalSyntheticBUOutline0.m(D8$$SyntheticClass:0)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.app.ActivityThread.handleServiceArgs(ActivityThread.java:6566)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.app.ActivityThread.-$$Nest$mhandleServiceArgs(ActivityThread.java:0)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:3190)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.os.Handler.dispatchMessageImpl(Handler.java:142)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.os.Handler.dispatchMessage(Handler.java:125)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.os.Looper.loopOnce(Looper.java:321)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.os.Looper.loop(Looper.java:422)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.app.ActivityThread.main(ActivityThread.java:10616)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at java.lang.reflect.Method.invoke(Native Method)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:635)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:982)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: Caused by: java.lang.SecurityException: Starting FGS with type microphone callerApp=ProcessRecord{a47173a 10129:ru.fashionlook.hallclient/u0a369} targetSDK=36 requires permissions: all of the permissions [android.permission.FOREGROUND_SERVICE_MICROPHONE] and any of the permissions [android.permission.CAPTURE_AUDIO_HOTWORD, android.permission.CAPTURE_AUDIO_OUTPUT, android.permission.CAPTURE_MEDIA_OUTPUT, android.permission.CAPTURE_TUNER_AUDIO_INPUT, android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT, android.permission.RECORD_AUDIO]  and the app must be in the eligible state/exemptions to access the foreground only permission
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.os.Parcel.createExceptionOrNull(Parcel.java:3407)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.os.Parcel.createException(Parcel.java:3391)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.os.Parcel.readException(Parcel.java:3374)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.os.Parcel.readException(Parcel.java:3316)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.app.IActivityManager$Stub$Proxy.setServiceForeground(IActivityManager.java:7708)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.app.Service.startForeground(Service.java:862)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at d1.n(r8-map-id-2780b5499aea2aad88d969e5f16a8f1d7c7a3f7d3052f2af29c818c925aaee1c:2)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at com.pravera.flutter_foreground_task.service.ForegroundService.startForegroundService(r8-map-id-2780b5499aea2aad88d969e5f16a8f1d7c7a3f7d3052f2af29c818c925aaee1c:22)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at com.pravera.flutter_foreground_task.service.ForegroundService.onStartCommand(r8-map-id-2780b5499aea2aad88d969e5f16a8f1d7c7a3f7d3052f2af29c818c925aaee1c:92)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	at android.app.ActivityThread.handleServiceArgs(ActivityThread.java:6550)
+12-22 14:39:53.875 10129 10129 E AndroidRuntime: 	... 10 more
+12-22 14:39:53.924  1885 10195 I DropBoxManagerService: add tag=data_app_crash isTagEnabled=true flags=0x2
+12-22 14:39:53.957  2911  5203 E LoadedApk: Exception : java.lang.NullPointerException: Attempt to invoke virtual method 'boolean android.os.Looper.isPerfLogEnable()' on a null object reference
+12-22 14:39:53.987   667   667 D io_stats: !@   8,32 r 259172 7246336 w 23958 246152 d 2138 846352 f 1139 4137 iot 33536 46774 th 0 0 0 pt 0 inp 1 0 172.919
+12-22 14:39:54.034  1885 10205 W ActivityManager: crash : ru.fashionlook.hallclient,10369
+12-22 14:39:54.039  1885  2028 W ActivityManager: Process ru.fashionlook.hallclient has crashed too many times, killing! Reason: crashed quickly
+12-22 14:39:54.044  1885  2028 I ActivityManager: Killing 10129:ru.fashionlook.hallclient/u0a369 (adj 200): crash
+
+================================================================================
+### ПОВТОР ЦИКЛА ПОЗЖЕ (для подтверждения паттерна)
+================================================================================
+12-22 15:07:41.856 28195 13461 I mali    : Successfully parsed 2 environment variable(s) from /vendor/etc/mali_platform.config.
+12-22 15:07:41.867 28195 13461 I flutter : [IMPORTANT:flutter/shell/platform/android/android_context_vk_impeller.cc(74)] Using the Impeller rendering backend (Vulkan).
+12-22 15:07:41.872 28195 28195 I VRI[MainActivity]@5e16d3f: call setFrameRateCategory for touch hint category=no preference, reason=boost timeout, vri=VRI[MainActivity]@5e16d3f
+12-22 15:07:41.874  1885  2921 I WifiService: releaseWifiLock uid=10369
+12-22 15:07:41.875 28195 28195 E ForegroundService: The service was terminated due to an unexpected problem. The service will restart after 5 seconds.
+12-22 15:07:41.878  1331  1331 I SurfaceFlinger: [VRI-ru.fashionlook.hallclient/ru.fashionlook.hallclient.MainActivity$_28195#995] setFrameRateCategory: NoPreference
+12-22 15:07:41.878  1331  1331 I SurfaceFlinger: Can't find HRR max refresh rate by policy with the same group 0
+12-22 15:07:41.879 28195 28195 D AndroidRuntime: Shutting down VM
+12-22 15:07:41.879 28195 28195 E AndroidRuntime: FATAL EXCEPTION: main
+12-22 15:07:41.879 28195 28195 E AndroidRuntime: Process: ru.fashionlook.hallclient, PID: 28195
+12-22 15:07:41.879 28195 28195 E AndroidRuntime: android.app.RemoteServiceException$CannotPostForegroundServiceNotificationException: Bad notification for startForeground
+12-22 15:07:41.879 28195 28195 E AndroidRuntime: 	at android.app.ActivityThread.throwRemoteServiceException(ActivityThread.java:2860)
+12-22 15:07:41.879 28195 28195 E AndroidRuntime: 	at android.app.ActivityThread.-$$Nest$mthrowRemoteServiceException(ActivityThread.java:0)
+12-22 15:07:41.879 28195 28195 E AndroidRuntime: 	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:3284)
+12-22 15:07:41.879 28195 28195 E AndroidRuntime: 	at android.os.Handler.dispatchMessageImpl(Handler.java:142)
+12-22 15:07:41.879 28195 28195 E AndroidRuntime: 	at android.os.Handler.dispatchMessage(Handler.java:125)
+12-22 15:07:41.879 28195 28195 E AndroidRuntime: 	at android.os.Looper.loopOnce(Looper.java:321)
+
+================================================================================
+### ПОВТОР ЦИКЛА 2: снова crashed too many times
+================================================================================
+12-22 15:07:47.037  1885  4625 W ActivityManager: Foreground service started from background can not have location/camera/microphone access: service ru.fashionlook.hallclient/com.pravera.flutter_foreground_task.service.ForegroundService
+12-22 15:07:47.039 13547 13547 D AndroidRuntime: Shutting down VM
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: FATAL EXCEPTION: main
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: Process: ru.fashionlook.hallclient, PID: 13547
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: java.lang.RuntimeException: Unable to start service com.pravera.flutter_foreground_task.service.ForegroundService@9af4ea1 with Intent { xflg=0x4 cmp=ru.fashionlook.hallclient/com.pravera.flutter_foreground_task.service.ForegroundService }
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.net.Uri$$ExternalSyntheticBUOutline0.m(D8$$SyntheticClass:0)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.app.ActivityThread.handleServiceArgs(ActivityThread.java:6566)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.app.ActivityThread.-$$Nest$mhandleServiceArgs(ActivityThread.java:0)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:3190)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.os.Handler.dispatchMessageImpl(Handler.java:142)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.os.Handler.dispatchMessage(Handler.java:125)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.os.Looper.loopOnce(Looper.java:321)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.os.Looper.loop(Looper.java:422)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.app.ActivityThread.main(ActivityThread.java:10616)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at java.lang.reflect.Method.invoke(Native Method)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:635)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:982)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: Caused by: java.lang.SecurityException: Starting FGS with type microphone callerApp=ProcessRecord{dd9fef1 13547:ru.fashionlook.hallclient/u0a369} targetSDK=36 requires permissions: all of the permissions [android.permission.FOREGROUND_SERVICE_MICROPHONE] and any of the permissions [android.permission.CAPTURE_AUDIO_HOTWORD, android.permission.CAPTURE_AUDIO_OUTPUT, android.permission.CAPTURE_MEDIA_OUTPUT, android.permission.CAPTURE_TUNER_AUDIO_INPUT, android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT, android.permission.RECORD_AUDIO]  and the app must be in the eligible state/exemptions to access the foreground only permission
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.os.Parcel.createExceptionOrNull(Parcel.java:3407)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.os.Parcel.createException(Parcel.java:3391)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.os.Parcel.readException(Parcel.java:3374)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.os.Parcel.readException(Parcel.java:3316)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.app.IActivityManager$Stub$Proxy.setServiceForeground(IActivityManager.java:7708)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.app.Service.startForeground(Service.java:862)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at d1.n(r8-map-id-2780b5499aea2aad88d969e5f16a8f1d7c7a3f7d3052f2af29c818c925aaee1c:2)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at com.pravera.flutter_foreground_task.service.ForegroundService.startForegroundService(r8-map-id-2780b5499aea2aad88d969e5f16a8f1d7c7a3f7d3052f2af29c818c925aaee1c:22)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at com.pravera.flutter_foreground_task.service.ForegroundService.onStartCommand(r8-map-id-2780b5499aea2aad88d969e5f16a8f1d7c7a3f7d3052f2af29c818c925aaee1c:92)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.app.ActivityThread.handleServiceArgs(ActivityThread.java:6550)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	... 10 more
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: Caused by: android.os.RemoteException: Remote stack trace:
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at com.android.server.am.ActiveServices.validateForegroundServiceType(qb/117538154 199b7ff14894a9b24a77cb7c45e0b4c1bda1a55e31285680e11fb7f2a9a77b04:125)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at com.android.server.am.ActiveServices.setServiceForegroundInnerLocked(qb/117538154 199b7ff14894a9b24a77cb7c45e0b4c1bda1a55e31285680e11fb7f2a9a77b04:1286)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at com.android.server.am.ActiveServices.setServiceForegroundLocked(qb/117538154 199b7ff14894a9b24a77cb7c45e0b4c1bda1a55e31285680e11fb7f2a9a77b04:50)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at com.android.server.am.ActivityManagerService.setServiceForeground(qb/117538154 199b7ff14894a9b24a77cb7c45e0b4c1bda1a55e31285680e11fb7f2a9a77b04:18)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 	at android.app.IActivityManager$Stub.onTransact$setServiceForeground$(IActivityManager.java:13112)
+12-22 15:07:47.039 13547 13547 E AndroidRuntime: 
+12-22 15:07:47.048  1885  4625 D Debug   : low && ship && 3rdparty app crash, do not dump
+12-22 15:07:47.048  1885 13568 I DropBoxManagerService: add tag=data_app_crash isTagEnabled=true flags=0x2
+12-22 15:07:47.050  1885  4625 W ActivityManager: Process ru.fashionlook.hallclient has crashed too many times, killing! Reason: crashed quickly
+12-22 15:07:47.050  1885 13569 W ActivityManager: crash : ru.fashionlook.hallclient,10369
+12-22 15:07:47.052  1885  4625 I ActivityManager: Killing 13547:ru.fashionlook.hallclient/u0a369 (adj 200): crash

@@ -36,6 +36,7 @@ class _SetupScreenState extends State<SetupScreen> {
   bool _obscureToken = true;
   bool _submitting = false;
   bool _hasExistingPin = false;
+  bool _permissionPermanentlyDenied = false;
   String? _errorText;
   String? _infoText;
 
@@ -78,16 +79,38 @@ class _SetupScreenState extends State<SetupScreen> {
 
   Future<bool> _ensurePermissions() async {
     final mic = await Permission.microphone.request();
+    if (!mounted) return false;
     if (!mic.isGranted) {
       setState(() {
+        _permissionPermanentlyDenied = mic.isPermanentlyDenied;
         _errorText =
-            'Для круглосуточной записи требуется разрешение на микрофон.';
+            'Запись не запущена: требуется разрешение на микрофон (RECORD_AUDIO).';
       });
       return false;
     }
-    // Android 13+: разрешение на постоянное уведомление foreground-сервиса
-    await Permission.notification.request();
+
+    // Android 13+ (API 33+): без POST_NOTIFICATIONS уведомление FGS молча скрывается системой.
+    // Если пользователь отказал — не стартуем FGS и показываем понятную причину.
+    final notif = await Permission.notification.request();
+    if (!mounted) return false;
+    if (!notif.isGranted) {
+      setState(() {
+        _permissionPermanentlyDenied = notif.isPermanentlyDenied;
+        _errorText =
+            'Запись не запущена: требуется разрешение на уведомления (POST_NOTIFICATIONS, Android 13+). '
+            'Без него постоянное уведомление сервиса не отображается.';
+      });
+      return false;
+    }
+
+    if (_permissionPermanentlyDenied) {
+      setState(() => _permissionPermanentlyDenied = false);
+    }
     return true;
+  }
+
+  Future<void> _openPermissionSettings() async {
+    await openAppSettings();
   }
 
   Future<void> _onVerifyAndStart() async {
@@ -307,12 +330,25 @@ class _SetupScreenState extends State<SetupScreen> {
                 if (_errorText != null)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 12),
-                    child: Text(
-                      _errorText!,
-                      style: TextStyle(
-                        color: theme.colorScheme.error,
-                        fontWeight: FontWeight.w600,
-                      ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          _errorText!,
+                          style: TextStyle(
+                            color: theme.colorScheme.error,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        if (_permissionPermanentlyDenied) ...[
+                          const SizedBox(height: 8),
+                          OutlinedButton.icon(
+                            onPressed: _openPermissionSettings,
+                            icon: const Icon(Icons.settings),
+                            label: const Text('Открыть настройки разрешений'),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
                 if (_infoText != null)

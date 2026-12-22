@@ -1,4 +1,5 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Микрофон и круглосуточный Foreground Service -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -12,18 +13,25 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
-    <!-- Автозапуск после перезагрузки устройства -->
+    <!-- Автозапуск после перезагрузки устройства (опционально SYSTEM_ALERT_WINDOW для автооткрытия Activity на Android 10+) -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <!-- Запрет бэкапов в облако/ADB (токен и аудио не покидают устройство вне /api/hall/ingest) -->
     <application
         android:label="Запись зала"
+        android:icon="@mipmap/ic_launcher"
         android:name="${applicationName}"
         android:allowBackup="false"
         android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:networkSecurityConfig="@xml/network_security_config"
         android:usesCleartextTraffic="false">
+
+        <!-- Явная монохромная иконка для уведомления Foreground Service (flutter_foreground_task) -->
+        <meta-data
+            android:name="ru.fashionlook.hallclient.notification_icon"
+            android:resource="@drawable/ic_stat_hall_mic" />
 
         <activity
             android:name=".MainActivity"
@@ -49,7 +57,17 @@
             android:stopWithTask="false"
             android:foregroundServiceType="microphone" />
 
-        <!-- Нативный BOOT_COMPLETED ресивер автозапуска после перезагрузки -->
+        <!-- Удаляем встроенные фоновые ресиверы плагина: на Android 14+ (targetSdk=36)
+             запуск FGS типа microphone из BroadcastReceiver (uidState=RCVR) запрещён ОС
+             и вызывает SecurityException / краш-луп. Восстановление после ребута ведёт BootCompletedReceiver. -->
+        <receiver
+            android:name="com.pravera.flutter_foreground_task.service.BootReceiver"
+            tools:node="remove" />
+        <receiver
+            android:name="com.pravera.flutter_foreground_task.service.RestartReceiver"
+            tools:node="remove" />
+
+        <!-- Нативный BOOT_COMPLETED ресивер (без фонового запуска microphone-FGS) -->
         <receiver
             android:name=".BootCompletedReceiver"
             android:enabled="true"

@@ -49,9 +49,10 @@ class _HallKeepAliveTaskHandler extends TaskHandler {
   }
 
   @override
-  Future<void> onDestroy(DateTime timestamp) async {
+  Future<void> onDestroy(DateTime timestamp, bool isTimeout) async {
     FlutterForegroundTask.sendDataToMain({
       'event': 'service_destroyed',
+      'isTimeout': isTimeout,
       'ts': timestamp.toUtc().toIso8601String(),
     });
   }
@@ -70,6 +71,7 @@ class HallClientStatusSnapshot {
   final String? lastHeartbeatAtIso;
   final DateTime? nextRetryAtUtc;
   final String? statusMessage;
+  final String? missingPermissionReason;
   final List<String> recentLogs;
 
   const HallClientStatusSnapshot({
@@ -84,6 +86,7 @@ class HallClientStatusSnapshot {
     required this.lastHeartbeatAtIso,
     required this.nextRetryAtUtc,
     required this.statusMessage,
+    required this.missingPermissionReason,
     required this.recentLogs,
   });
 }
@@ -99,6 +102,12 @@ class HallClientStatusSnapshot {
 ///   429 (строгое ожидание по `Retry-After`), сетевых ошибок (backoff с джиттером).
 /// - `heartbeat_only: true` во время пауз записи (включая звонок/потерю AudioFocus).
 class HallRecorderController extends ChangeNotifier {
+  static const String notificationIconMetaDataName =
+      'ru.fashionlook.hallclient.notification_icon';
+  static const NotificationIcon _notificationIcon = NotificationIcon(
+    metaDataName: notificationIconMetaDataName,
+  );
+
   final HallConfigStorage _configStorage;
   final SecureCredentialsStore _credentialsStore;
   final HallIngestApiClient _apiClient;
@@ -110,11 +119,15 @@ class HallRecorderController extends ChangeNotifier {
   final AudioRecorder _recorder = AudioRecorder();
 
   bool _initialized = false;
+  bool _pendingAutoResume = false;
+  bool _isStarting = false;
+  bool _isStoppingService = false;
   ClientRuntimeState _state = ClientRuntimeState.unconfigured;
   HallClientConfig? _config;
   int _sentSegmentsCount = 0;
   String? _lastHeartbeatAtIso;
   String? _statusMessage;
+  String? _missingPermissionReason;
 
   DateTime? _currentSegmentStartedAtUtc;
   String? _activeTempWavPath;
@@ -124,6 +137,7 @@ class HallRecorderController extends ChangeNotifier {
   StreamSubscription<AudioInterruptionEvent>? _interruptionSub;
   StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
 
+  Completer<void>? _finalizeInFlight;
   bool _isStoppingOrCutting = false;
   bool _isUploading = false;
   bool _isRecordingActive = false;
@@ -144,6 +158,10 @@ class HallRecorderController extends ChangeNotifier {
         _backoffPolicy = backoffPolicy ?? BackoffPolicy(),
         _audioFocusPolicy = audioFocusPolicy ?? const AudioFocusPolicy();
 
+  bool get pendingAutoResume => _pendingAutoResume;
+
+  bool get isTransitioning => _isStarting || _isStoppingService;
+
   HallClientStatusSnapshot get snapshot => HallClientStatusSnapshot(
         state: _state,
         config: _config,
@@ -158,8 +176,26 @@ class HallRecorderController extends ChangeNotifier {
         lastHeartbeatAtIso: _lastHeartbeatAtIso,
         nextRetryAtUtc: _retryNotBeforeUtc,
         statusMessage: _statusMessage,
+        missingPermissionReason: _missingPermissionReason,
         recentLogs: _initialized ? _logger.recentEntries : const [],
       );
+
+  /// Фиксирует отказ в запуске записи из-за отсутствующего runtime-разрешения
+  /// (микрофон или POST_NOTIFICATIONS) без старта Foreground Service.
+  Future<void> reportPermissionBlocked({
+    required String logCode,
+    required String reason,
+    required String statusMessage,
+  }) async {
+    _pendingAutoResume = false;
+    _missingPermissionReason = reason;
+    _state = ClientRuntimeState.stopped;
+    _statusMessage = statusMessage;
+    if (_initialized) {
+      await _logger.error(logCode, '$reason $statusMessage');
+    }
+    notifyListeners();
+  }
 
   Future<void> initialize() async {
     if (_initialized) return;
@@ -189,20 +225,40 @@ class HallRecorderController extends ChangeNotifier {
     final token = await _credentialsStore.readHallToken();
     if (_config != null && _config!.isConfigured && token != null) {
       if (_config!.recordingDesired) {
-        await _logger.info(
-          'app_boot_autoresume',
-          'Автовосстановление записи зала "${_config!.displayHallTitle}" (очередь=${_queue.pendingCount}).',
-        );
-        await startRecordingLoop(verifyFirst: false);
+        // Android 14+ (targetSdk=36): FGS типа microphone запускаем строго из
+        // активного foreground-состояния Activity (AppLifecycleState.resumed),
+        // а не до runApp() / из фонового контекста.
+        _pendingAutoResume = true;
+        _state = ClientRuntimeState.stopped;
+        _statusMessage = 'Восстановление записи...';
       } else {
+        _pendingAutoResume = false;
         _state = ClientRuntimeState.stopped;
         _statusMessage = 'Запись остановлена вручную.';
       }
     } else {
+      _pendingAutoResume = false;
       _state = ClientRuntimeState.unconfigured;
     }
 
     notifyListeners();
+  }
+
+  /// Вызывается из `HallRecorderApp`, когда Activity гарантированно в foreground (`TOP`).
+  Future<void> resumeIfPendingInForeground() async {
+    if (!_initialized || !_pendingAutoResume || _isStarting || _isStoppingService) {
+      return;
+    }
+    _pendingAutoResume = false;
+    final cfg = _config;
+    if (cfg == null || !cfg.isConfigured || !cfg.recordingDesired) return;
+
+    await _logger.info(
+      'app_boot_autoresume',
+      'Автовосстановление записи зала "${cfg.displayHallTitle}" в foreground '
+          '(очередь=${_queue.pendingCount}).',
+    );
+    await startRecordingLoop(verifyFirst: false);
   }
 
   void _initForegroundTaskConfig() {
@@ -225,8 +281,12 @@ class HallRecorderController extends ChangeNotifier {
       ),
       foregroundTaskOptions: ForegroundTaskOptions(
         eventAction: ForegroundTaskEventAction.repeat(30000),
-        autoRunOnBoot: true,
-        autoRunOnMyPackageReplaced: true,
+        // Отключаем встроенные фоновые рестарты плагина (BootReceiver / RestartReceiver):
+        // на Android 14+ (targetSdk=36) запуск microphone-FGS из BroadcastReceiver (uidState=RCVR)
+        // запрещён ОС и приводит к SecurityException и краш-лупу.
+        autoRunOnBoot: false,
+        autoRunOnMyPackageReplaced: false,
+        allowAutoRestart: false,
         allowWakeLock: true,
         allowWifiLock: true,
       ),
@@ -364,76 +424,153 @@ class HallRecorderController extends ChangeNotifier {
 
   /// Запуск круглосуточной записи, foreground-сервиса, аудиофокуса, досылки и heartbeat.
   Future<void> startRecordingLoop({bool verifyFirst = true}) async {
-    final cfg = _config;
-    final token = await _credentialsStore.readHallToken();
-    if (cfg == null || !cfg.isConfigured || token == null) {
-      _state = ClientRuntimeState.unconfigured;
-      _statusMessage = 'Укажите адрес сервера, токен зала и имя источника.';
-      notifyListeners();
-      return;
-    }
-
-    if (verifyFirst) {
-      final check = await _apiClient.verifyToken(
-        serverBaseUrl: cfg.serverBaseUrl,
-        token: token,
-        hallId: cfg.hallId,
-        sourceId: cfg.sourceId,
-      );
-      if (check.isTokenRevoked) {
-        await _handleTokenRevoked(
-          check.errorMessage ?? 'Токен отозван, обновите в админке.',
-        );
-        return;
-      }
-      if (!check.valid && !check.isNetworkError) {
-        _statusMessage = check.errorMessage;
-      }
-    }
-
-    final updatedCfg = cfg.copyWith(recordingDesired: true);
-    _config = updatedCfg;
-    await _configStorage.saveConfig(updatedCfg);
-
-    if (updatedCfg.keepScreenOn) {
-      await WakelockPlus.enable();
-    } else {
-      await WakelockPlus.disable();
-    }
-
-    await _startForegroundNotification(updatedCfg);
-    await _configureAudioSession();
-
-    _consecutiveNetworkFailures = 0;
-    _retryNotBeforeUtc = null;
-    _state = ClientRuntimeState.recording;
-    _statusMessage = 'Идёт запись зала ${updatedCfg.displayHallTitle}';
+    if (_isStarting || _isStoppingService) return;
+    _isStarting = true;
+    _pendingAutoResume = false;
     notifyListeners();
 
-    // Стартовый heartbeat, чтобы источник сразу стал online в админке ещё до завершения первых 60 сек
-    unawaited(_sendHeartbeatNow(stateLabel: 'recording_started'));
-    await _startNextSegment();
-    _startBackgroundTimers();
+    try {
+      final cfg = _config;
+      final token = await _credentialsStore.readHallToken();
+      if (cfg == null || !cfg.isConfigured || token == null) {
+        _state = ClientRuntimeState.unconfigured;
+        _statusMessage = 'Укажите адрес сервера, токен зала и имя источника.';
+        notifyListeners();
+        return;
+      }
+
+      if (verifyFirst) {
+        final check = await _apiClient.verifyToken(
+          serverBaseUrl: cfg.serverBaseUrl,
+          token: token,
+          hallId: cfg.hallId,
+          sourceId: cfg.sourceId,
+        );
+        if (check.isTokenRevoked) {
+          await _handleTokenRevoked(
+            check.errorMessage ?? 'Токен отозван, обновите в админке.',
+          );
+          return;
+        }
+        if (!check.valid && !check.isNetworkError) {
+          _statusMessage = check.errorMessage;
+        }
+      }
+
+      // На Android 14+ (targetSdk=36) запуск FGS с типом `microphone` без
+      // выданного runtime-разрешения RECORD_AUDIO запрещён ОС (SecurityException).
+      final hasMicPermission = await _recorder.hasPermission();
+      if (!hasMicPermission) {
+        await _logger.error(
+          'mic_permission_missing',
+          'Отказ запуска microphone-FGS: отсутствует разрешение RECORD_AUDIO.',
+        );
+        _missingPermissionReason = 'Нет разрешения на микрофон (RECORD_AUDIO).';
+        _state = ClientRuntimeState.stopped;
+        _statusMessage =
+            'Запись не идёт: нет разрешения на микрофон (RECORD_AUDIO). '
+            'Предоставьте доступ в настройках Android и нажмите «Возобновить запись».';
+        notifyListeners();
+        return;
+      }
+
+      // На Android 13+ (API 33+) без runtime-разрешения POST_NOTIFICATIONS
+      // постоянное уведомление FGS молча не отображается ОС.
+      // Если пользователь отказал — FGS не стартуем и показываем понятную причину в UI.
+      var notificationPermission =
+          await FlutterForegroundTask.checkNotificationPermission();
+      if (notificationPermission != NotificationPermission.granted) {
+        notificationPermission =
+            await FlutterForegroundTask.requestNotificationPermission();
+      }
+      if (notificationPermission != NotificationPermission.granted) {
+        await _logger.error(
+          'notification_permission_missing',
+          'Отказ запуска FGS: отсутствует разрешение POST_NOTIFICATIONS '
+              '(${notificationPermission.name}).',
+        );
+        _missingPermissionReason =
+            'Нет разрешения на уведомления (POST_NOTIFICATIONS, Android 13+).';
+        _state = ClientRuntimeState.stopped;
+        _statusMessage =
+            'Запись не идёт: запрещены уведомления (POST_NOTIFICATIONS). '
+            'Без них уведомление фонового сервиса скрывается системой. '
+            'Разрешите уведомления в настройках приложения и нажмите «Возобновить запись».';
+        notifyListeners();
+        return;
+      }
+
+      _missingPermissionReason = null;
+
+      final updatedCfg = cfg.copyWith(recordingDesired: true);
+      _config = updatedCfg;
+      await _configStorage.saveConfig(updatedCfg);
+
+      if (updatedCfg.keepScreenOn) {
+        await WakelockPlus.enable();
+      } else {
+        await WakelockPlus.disable();
+      }
+
+      final serviceResult = await _startForegroundNotification(updatedCfg);
+      if (serviceResult is ServiceRequestFailure) {
+        await WakelockPlus.disable();
+        await _logger.error(
+          'fgs_start_failed',
+          'Не удалось запустить Foreground Service: ${serviceResult.error}',
+        );
+        _state = ClientRuntimeState.stopped;
+        _statusMessage =
+            'Не удалось запустить фоновый сервис: ${serviceResult.error}';
+        notifyListeners();
+        return;
+      }
+
+      await _configureAudioSession();
+
+      _consecutiveNetworkFailures = 0;
+      _retryNotBeforeUtc = null;
+      _state = ClientRuntimeState.recording;
+      _statusMessage = 'Идёт запись зала ${updatedCfg.displayHallTitle}';
+      notifyListeners();
+
+      // Стартовый heartbeat, чтобы источник сразу стал online в админке ещё до завершения первых 60 сек
+      unawaited(_sendHeartbeatNow(stateLabel: 'recording_started'));
+      await _startNextSegment();
+      _startBackgroundTimers();
+    } finally {
+      _isStarting = false;
+      notifyListeners();
+    }
   }
 
-  Future<void> _startForegroundNotification(HallClientConfig cfg) async {
+  Future<ServiceRequestResult> _startForegroundNotification(
+    HallClientConfig cfg,
+  ) async {
     final title = 'Идёт запись зала ${cfg.displayHallTitle}';
     final text = 'Источник: ${cfg.sourceId} • Сегменты по ${cfg.segmentSeconds} с';
 
     if (await FlutterForegroundTask.isRunningService) {
-      await FlutterForegroundTask.updateService(
+      return FlutterForegroundTask.updateService(
         notificationTitle: title,
         notificationText: text,
-      );
-    } else {
-      // Важно: notificationButtons не передаём — в шторке НЕТ кнопки остановки!
-      await FlutterForegroundTask.startService(
-        serviceId: 1101,
-        notificationTitle: title,
-        notificationText: text,
-        callback: hallForegroundTaskCallback,
+        notificationIcon: _notificationIcon,
       );
     }
+
+    // Важно:
+    // 1) notificationButtons не передаём — в шторке НЕТ кнопки остановки!
+    // 2) notificationIcon ссылается на meta-data -> @drawable/ic_stat_hall_mic,
+    //    иначе Android отвергает уведомление с CannotPostForegroundServiceNotificationException (no icon).
+    // 3) serviceTypes явно указывает ForegroundServiceTypes.microphone для Android 14+.
+    return FlutterForegroundTask.startService(
+      serviceId: 1101,
+      serviceTypes: const [ForegroundServiceTypes.microphone],
+      notificationTitle: title,
+      notificationText: text,
+      notificationIcon: _notificationIcon,
+      callback: hallForegroundTaskCallback,
+    );
   }
 
   Future<void> _configureAudioSession() async {
@@ -596,8 +733,13 @@ class HallRecorderController extends ChangeNotifier {
   }
 
   Future<void> _finalizeActiveSegment({required bool startNextAfter}) async {
-    if (_isStoppingOrCutting) return;
+    if (_isStoppingOrCutting) {
+      await _finalizeInFlight?.future;
+      return;
+    }
     _isStoppingOrCutting = true;
+    final completer = Completer<void>();
+    _finalizeInFlight = completer;
     _segmentCutTimer?.cancel();
 
     final cfg = _config;
@@ -651,6 +793,10 @@ class HallRecorderController extends ChangeNotifier {
       );
     } finally {
       _isStoppingOrCutting = false;
+      _finalizeInFlight = null;
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
     }
 
     if (startNextAfter &&
@@ -879,25 +1025,46 @@ class HallRecorderController extends ChangeNotifier {
     required String statusMessage,
     required bool clearRecordingDesired,
   }) async {
-    _segmentCutTimer?.cancel();
-    _uploaderTimer?.cancel();
-    _heartbeatTimer?.cancel();
-
-    await _finalizeActiveSegment(startNextAfter: false);
-
-    if (clearRecordingDesired && _config != null) {
-      _config = _config!.copyWith(recordingDesired: false);
-      await _configStorage.saveConfig(_config!);
-    }
-
-    await WakelockPlus.disable();
-    if (await FlutterForegroundTask.isRunningService) {
-      await FlutterForegroundTask.stopService();
-    }
-
+    if (_isStoppingService) return;
+    _isStoppingService = true;
+    _pendingAutoResume = false;
+    _missingPermissionReason = null;
     _state = targetState;
     _statusMessage = statusMessage;
-    notifyListeners();
+
+    try {
+      _segmentCutTimer?.cancel();
+      _uploaderTimer?.cancel();
+      _heartbeatTimer?.cancel();
+      await _interruptionSub?.cancel();
+      _interruptionSub = null;
+
+      if (clearRecordingDesired && _config != null) {
+        _config = _config!.copyWith(recordingDesired: false);
+        await _configStorage.saveConfig(_config!);
+      }
+
+      notifyListeners();
+
+      await _finalizeActiveSegment(startNextAfter: false);
+
+      _consecutiveNetworkFailures = 0;
+      _retryNotBeforeUtc = null;
+
+      await WakelockPlus.disable();
+      if (await FlutterForegroundTask.isRunningService) {
+        final stopResult = await FlutterForegroundTask.stopService();
+        if (stopResult is ServiceRequestFailure) {
+          await _logger.warn(
+            'fgs_stop_failed',
+            'Ошибка остановки Foreground Service: ${stopResult.error}',
+          );
+        }
+      }
+    } finally {
+      _isStoppingService = false;
+      notifyListeners();
+    }
   }
 
   @override
