@@ -244,8 +244,44 @@ export interface HallSegmentSummary {
   status: HallSegmentStatus;
   normalized?: boolean;
   call_id?: string | null;
+  archive_s3_key?: string | null;
   error?: string | null;
   received_at: string;
+}
+
+export interface HallPendingWindowSegment {
+  segment_id: string;
+  hall_id: string;
+  source_id: string;
+  hall_source: HallAudioSource;
+  source_kind: HallSourceKind;
+  s3_audio_key: string;
+  processing_s3_key: string;
+  archive_s3_key: string;
+  archive_encrypted: boolean;
+  filename: string;
+  started_at: string;
+  ended_at: string;
+  duration_sec: number;
+  started_at_local?: string;
+  started_at_timezone?: string;
+  started_at_offset?: string;
+  sha256: string;
+  size_bytes: number;
+  received_at: string;
+}
+
+export interface HallPendingDialogueWindow {
+  window_id: string;
+  hall_id: string;
+  source_id: string;
+  hall_source: HallAudioSource;
+  source_kind: HallSourceKind;
+  first_started_at: string;
+  last_ended_at: string;
+  last_received_at: string;
+  total_speech_sec: number;
+  segments: HallPendingWindowSegment[];
 }
 
 export interface HallUnsortedRecord {
@@ -576,6 +612,11 @@ export interface CallRecord {
   hall_coverage_incomplete?: boolean;
   hall_coverage_incomplete_label?: string;
   hall_coverage_pauses_count?: number;
+  hall_dialogue_window_id?: string;
+  hall_stitched_segment_ids?: string[];
+  hall_stitched_segment_count?: number;
+  hall_stitched_archive_keys?: string[];
+  hall_window_ended_at?: string;
   transcript_incomplete?: boolean;
   failed_segments?: Array<{
     segmentIndex: number;
@@ -854,6 +895,26 @@ export interface SystemConfig {
   hallOrphanGraceMs?: number;
   /** Максимальный размер одного сегмента для POST /api/hall/ingest (МБ, по умолчанию 50) */
   hallIngestMaxSegmentMb?: number;
+  /** Клиентский детектор речи (VAD): включён по умолчанию */
+  hallVadEnabled?: boolean;
+  /** Клиентский VAD: минимальный порог RMS (0.002..0.25, по умолчанию 0.015) */
+  hallVadMinRms?: number;
+  /** Клиентский VAD: адаптивный запас над фоновым шумом (дБ, 3..24, по умолчанию 9) */
+  hallVadAdaptiveMarginDb?: number;
+  /** Клиентский VAD: пауза тишины после речи для закрытия сегмента (сек, 2..15, по умолчанию 4) */
+  hallVadSilenceStopSec?: number;
+  /** Клиентский VAD: пре-ролл буфер до первой детекции речи (мс, 500..3000, по умолчанию 1500) */
+  hallVadPreRollMs?: number;
+  /** Клиентский VAD: верхний предел сегмента при непрерывной речи (сек, 15..60, по умолчанию 60) */
+  hallVadMaxSegmentSec?: number;
+  /** Серверная склейка подряд идущих сегментов источника в диалоговое окно перед ASR */
+  hallDialogueWindowEnabled?: boolean;
+  /** Максимальная длительность диалогового окна перед ASR (мин, 2..30, по умолчанию 10) */
+  hallDialogueWindowMaxMin?: number;
+  /** Максимальный расчётный бюджет текста на диалоговое окно (символов, 2000..100000, по умолчанию 12000) */
+  hallDialogueWindowMaxChars?: number;
+  /** Длительность паузы тишины между сегментами для разрыва диалогового окна (сек, 15..1800, по умолчанию 90) */
+  hallDialogueGapSplitSec?: number;
 }
 
 export interface LogEntry {

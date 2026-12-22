@@ -21,6 +21,7 @@ import 'event_logger.dart';
 import 'hall_ingest_api_client.dart';
 import 'offline_segment_queue.dart';
 import 'secure_credentials_store.dart';
+import 'vad_segmenter.dart';
 
 /// Точка входа фонового изолята `flutter_foreground_task`.
 /// Удерживает Android Foreground Service с постоянным уведомлением
@@ -73,6 +74,7 @@ class HallClientStatusSnapshot {
   final String? statusMessage;
   final String? missingPermissionReason;
   final List<String> recentLogs;
+  final VadHourlyStats vadHourlyStats;
 
   const HallClientStatusSnapshot({
     required this.state,
@@ -88,6 +90,7 @@ class HallClientStatusSnapshot {
     required this.statusMessage,
     required this.missingPermissionReason,
     required this.recentLogs,
+    this.vadHourlyStats = const VadHourlyStats(),
   });
 }
 
@@ -117,6 +120,7 @@ class HallRecorderController extends ChangeNotifier {
   late final HallEventLogger _logger;
   late final OfflineSegmentQueue _queue;
   final AudioRecorder _recorder = AudioRecorder();
+  final AdaptiveVadSegmenter _vadSegmenter = AdaptiveVadSegmenter();
 
   bool _initialized = false;
   bool _pendingAutoResume = false;
@@ -130,14 +134,16 @@ class HallRecorderController extends ChangeNotifier {
   String? _missingPermissionReason;
 
   DateTime? _currentSegmentStartedAtUtc;
-  String? _activeTempWavPath;
-  Timer? _segmentCutTimer;
+  StreamSubscription<Uint8List>? _pcmStreamSub;
+  Timer? _streamRestartTimer;
+  Timer? _vadUiTimer;
   Timer? _uploaderTimer;
   Timer? _heartbeatTimer;
   StreamSubscription<AudioInterruptionEvent>? _interruptionSub;
   StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
 
   Completer<void>? _finalizeInFlight;
+  Future<void> _enqueueChain = Future<void>.value();
   bool _isStoppingOrCutting = false;
   bool _isUploading = false;
   bool _isRecordingActive = false;
@@ -178,6 +184,7 @@ class HallRecorderController extends ChangeNotifier {
         statusMessage: _statusMessage,
         missingPermissionReason: _missingPermissionReason,
         recentLogs: _initialized ? _logger.recentEntries : const [],
+        vadHourlyStats: _vadSegmenter.hourlyTracker.snapshot(),
       );
 
   /// Фиксирует отказ в запуске записи из-за отсутствующего runtime-разрешения
@@ -206,6 +213,9 @@ class HallRecorderController extends ChangeNotifier {
 
     _logger = HallEventLogger(logFile: logFile);
     _config = await _configStorage.loadConfig();
+    if (_config != null) {
+      _vadSegmenter.updateConfig(_config!.vadConfig);
+    }
     _sentSegmentsCount = await _configStorage.loadSentCount();
     _lastHeartbeatAtIso = await _configStorage.loadLastHeartbeatAt();
 
@@ -391,6 +401,15 @@ class HallRecorderController extends ChangeNotifier {
       await _credentialsStore.saveStopPin(stopPin.trim());
     }
 
+    final resolvedVad = result.vadConfig ??
+        _config?.vadConfig ??
+        const VadConfig();
+    final initialClockOffsetMs =
+        result.estimatedClockOffsetMs ?? _config?.serverClockOffsetMs ?? 0;
+    final initialClockSyncAtIso = result.estimatedClockOffsetMs != null
+        ? DateTime.now().toUtc().toIso8601String()
+        : _config?.lastClockSyncAtIso;
+
     final newConfig = HallClientConfig(
       serverBaseUrl: serverBaseUrl.trim().replaceAll(RegExp(r'/+$'), ''),
       hallId: result.hallId!,
@@ -398,8 +417,8 @@ class HallRecorderController extends ChangeNotifier {
       sourceId: normalizedSourceId,
       sourceName:
           sourceName.trim().isNotEmpty ? sourceName.trim() : normalizedSourceId,
-      segmentSeconds:
-          result.segmentSeconds ?? HallClientConfig.defaultSegmentSeconds,
+      segmentSeconds: result.segmentSeconds ??
+          resolvedVad.maxSegmentSec,
       heartbeatIntervalSec: result.recommendedHeartbeatSec ??
           HallClientConfig.defaultHeartbeatIntervalSec,
       heartbeatTimeoutMinutes: result.heartbeatTimeoutMinutes ??
@@ -409,14 +428,21 @@ class HallRecorderController extends ChangeNotifier {
       keepScreenOn: keepScreenOn,
       autoStartOnBoot: autoStartOnBoot,
       recordingDesired: true,
+      vadConfig: resolvedVad,
+      serverClockOffsetMs: initialClockOffsetMs,
+      lastClockSyncAtIso: initialClockSyncAtIso,
     );
 
     _config = newConfig;
+    _vadSegmenter.updateConfig(resolvedVad);
     await _configStorage.saveConfig(newConfig);
     await _logger.info(
       'config_verified',
       'Токен подтверждён: зал "${newConfig.displayHallTitle}" (${newConfig.hallId}), '
-          'источник "${newConfig.sourceId}", статус=${result.sourceStatus}.',
+          'источник "${newConfig.sourceId}", статус=${result.sourceStatus}, '
+          'VAD=${resolvedVad.enabled ? 'вкл' : 'выкл'} '
+          '(пауза=${resolvedVad.silenceStopSec}с, пре-ролл=${resolvedVad.preRollMs}мс), '
+          'offset=${initialClockOffsetMs}мс.',
     );
     notifyListeners();
     return result;
@@ -451,6 +477,12 @@ class HallRecorderController extends ChangeNotifier {
             check.errorMessage ?? 'Токен отозван, обновите в админке.',
           );
           return;
+        }
+        if (check.valid && check.vadConfig != null) {
+          await _applyServerVadConfigIfChanged(check.vadConfig);
+        }
+        if (check.valid && check.estimatedClockOffsetMs != null) {
+          await _applyServerClockOffsetIfAvailable(check.estimatedClockOffsetMs);
         }
         if (!check.valid && !check.isNetworkError) {
           _statusMessage = check.errorMessage;
@@ -548,7 +580,9 @@ class HallRecorderController extends ChangeNotifier {
     HallClientConfig cfg,
   ) async {
     final title = 'Идёт запись зала ${cfg.displayHallTitle}';
-    final text = 'Источник: ${cfg.sourceId} • Сегменты по ${cfg.segmentSeconds} с';
+    final text = cfg.vadConfig.enabled
+        ? 'Источник: ${cfg.sourceId} • VAD (до ${cfg.vadConfig.maxSegmentSec} с)'
+        : 'Источник: ${cfg.sourceId} • Сегменты по ${cfg.segmentSeconds} с';
 
     if (await FlutterForegroundTask.isRunningService) {
       return FlutterForegroundTask.updateService(
@@ -630,7 +664,7 @@ class HallRecorderController extends ChangeNotifier {
         'audio_focus_pause',
         'Эксклюзивная потеря аудиофокуса (звонок/аудио): корректно закрываем сегмент и держим heartbeat.',
       );
-      _segmentCutTimer?.cancel();
+      _streamRestartTimer?.cancel();
       await _finalizeActiveSegment(startNextAfter: false);
       _state = ClientRuntimeState.pausedAudioFocus;
       _statusMessage = 'Пауза из-за звонка/аудио — heartbeat активен';
@@ -664,6 +698,16 @@ class HallRecorderController extends ChangeNotifier {
       (_) => unawaited(_drainQueueOnce()),
     );
 
+    _vadUiTimer?.cancel();
+    _vadUiTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) {
+        if (_isRecordingActive) {
+          notifyListeners();
+        }
+      },
+    );
+
     final hbSec = _config?.heartbeatIntervalSec ??
         HallClientConfig.defaultHeartbeatIntervalSec;
     _heartbeatTimer?.cancel();
@@ -673,6 +717,110 @@ class HallRecorderController extends ChangeNotifier {
     );
   }
 
+  Future<void> _applyServerVadConfigIfChanged(VadConfig? nextVad) async {
+    final cfg = _config;
+    if (nextVad == null || cfg == null) return;
+    if (nextVad == cfg.vadConfig) return;
+
+    _vadSegmenter.updateConfig(nextVad);
+    final updated = cfg.copyWith(
+      vadConfig: nextVad,
+      segmentSeconds: nextVad.maxSegmentSec,
+    );
+    _config = updated;
+    await _configStorage.saveConfig(updated);
+    await _logger.info(
+      'vad_config_synced',
+      'Обновлены параметры VAD с сервера: enabled=${nextVad.enabled}, '
+          'minRms=${nextVad.minRms}, margin=${nextVad.adaptiveMarginDb}dB, '
+          'pause=${nextVad.silenceStopSec}s, preRoll=${nextVad.preRollMs}ms, '
+          'maxSeg=${nextVad.maxSegmentSec}s.',
+    );
+    notifyListeners();
+  }
+
+  Future<void> _applyServerClockOffsetIfAvailable(int? measuredOffsetMs) async {
+    final cfg = _config;
+    if (measuredOffsetMs == null || cfg == null) return;
+
+    final prevOffset = cfg.serverClockOffsetMs;
+    final isFirstSync = cfg.lastClockSyncAtIso == null;
+    final deltaMs = (measuredOffsetMs - prevOffset).abs();
+
+    // При первой синхронизации или резком сдвиге часов (>= 2 с) принимаем новое значение сразу,
+    // иначе мягко сглаживаем сетевой джиттер через EMA (0.3 / 0.7).
+    final nextOffset = (isFirstSync || deltaMs >= 2000)
+        ? measuredOffsetMs
+        : ((prevOffset * 0.7) + (measuredOffsetMs * 0.3)).round();
+
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final updated = cfg.copyWith(
+      serverClockOffsetMs: nextOffset,
+      lastClockSyncAtIso: nowIso,
+    );
+    _config = updated;
+
+    if (isFirstSync || (nextOffset - prevOffset).abs() >= 250) {
+      await _configStorage.saveConfig(updated);
+    }
+    if ((isFirstSync && nextOffset.abs() >= 1000) || deltaMs >= 2000) {
+      await _logger.info(
+        'clock_offset_synced',
+        'Синхронизировано смещение часов с сервером: ${nextOffset}мс '
+            '(было ${prevOffset}мс, измерено ${measuredOffsetMs}мс).',
+      );
+    }
+  }
+
+  Future<void> _enqueueVadSegmentSerialized(CompletedVadSegment segment) {
+    _enqueueChain = _enqueueChain.then((_) async {
+      final cfg = _config;
+      if (cfg == null) return;
+      if (segment.wavBytes.length <= 44) return;
+
+      final offsetMs = cfg.serverClockOffsetMs;
+      final adjustedStartedAtUtc =
+          segment.startedAtUtc.add(Duration(milliseconds: offsetMs));
+
+      final meta = <String, String>{
+        ..._deviceMeta,
+        'vad_enabled': _vadSegmenter.config.enabled ? 'true' : 'false',
+        'vad_speech_sec': segment.speechDurationSec.toStringAsFixed(2),
+        'vad_peak_rms': segment.peakRms.toStringAsFixed(4),
+        'vad_noise_floor_rms': segment.noiseFloorRms.toStringAsFixed(4),
+        'clock_offset_ms': offsetMs.toString(),
+        'clock_synced': cfg.lastClockSyncAtIso != null ? 'true' : 'false',
+        if (segment.closedByMaxDuration) 'vad_close_reason': 'max_duration',
+        if (!segment.closedByMaxDuration) 'vad_close_reason': 'silence_pause',
+      };
+
+      final manifest = SegmentContractHelper.buildManifestForWav(
+        hallId: cfg.hallId,
+        sourceId: cfg.sourceId,
+        startedAt: adjustedStartedAtUtc,
+        wavBytes: segment.wavBytes,
+        measuredDurationSec: segment.durationSec,
+        sourceKind: HallClientConfig.canonicalSourceKind,
+        clientMeta: meta,
+      );
+
+      await _queue.enqueueWavBytes(
+        wavBytes: segment.wavBytes,
+        manifest: manifest,
+      );
+      notifyListeners();
+      unawaited(_drainQueueOnce());
+    }).catchError((Object e) async {
+      await _logger.error(
+        'vad_enqueue_error',
+        'Ошибка постановки речевого сегмента в офлайн-очередь: $e',
+      );
+    });
+    return _enqueueChain;
+  }
+
+  /// Запускает непрерывный PCM16 16kHz mono поток и подаёт кадры в `AdaptiveVadSegmenter`.
+  /// Чистая тишина не создаёт файлы и не попадает в `OfflineSegmentQueue`.
   Future<void> _startNextSegment() async {
     final cfg = _config;
     if (cfg == null || !cfg.recordingDesired) return;
@@ -681,6 +829,7 @@ class HallRecorderController extends ChangeNotifier {
         _state == ClientRuntimeState.pausedAudioFocus) {
       return;
     }
+    if (_isRecordingActive) return;
 
     try {
       final hasPerm = await _recorder.hasPermission();
@@ -692,40 +841,74 @@ class HallRecorderController extends ChangeNotifier {
         return;
       }
 
-      final startedAt = DateTime.now().toUtc();
-      final stem = SegmentContractHelper.buildSegmentStem(startedAt);
-      final tmpPath = p.join(_queue.queueDir.path, '$stem.recording.tmp');
+      _vadSegmenter.updateConfig(cfg.vadConfig);
+      _vadSegmenter.resetSessionBuffers();
+      _streamRestartTimer?.cancel();
 
-      await _recorder.start(
+      final stream = await _recorder.startStream(
         const RecordConfig(
-          encoder: AudioEncoder.wav,
+          encoder: AudioEncoder.pcm16bits,
           sampleRate: HallClientConfig.targetSampleRate,
           numChannels: HallClientConfig.targetChannels,
           autoGain: false,
           echoCancel: false,
           noiseSuppress: false,
         ),
-        path: tmpPath,
       );
 
-      _currentSegmentStartedAtUtc = startedAt;
-      _activeTempWavPath = tmpPath;
+      _currentSegmentStartedAtUtc = DateTime.now().toUtc();
       _isRecordingActive = true;
       notifyListeners();
 
-      _segmentCutTimer?.cancel();
-      _segmentCutTimer = Timer(
-        Duration(seconds: cfg.segmentSeconds),
-        () => unawaited(_finalizeActiveSegment(startNextAfter: true)),
+      await _pcmStreamSub?.cancel();
+      _pcmStreamSub = stream.listen(
+        (Uint8List chunk) {
+          final nowUtc = DateTime.now().toUtc();
+          final completed = _vadSegmenter.addPcmChunk(
+            chunk,
+            chunkEndedAtUtc: nowUtc,
+          );
+          for (final seg in completed) {
+            unawaited(_enqueueVadSegmentSerialized(seg));
+          }
+        },
+        onError: (Object error) {
+          unawaited(_handlePcmStreamInterrupted('Ошибка PCM-потока: $error'));
+        },
+        onDone: () {
+          if (_isRecordingActive && !_isStoppingOrCutting) {
+            unawaited(
+              _handlePcmStreamInterrupted('PCM-поток микрофона завершился неожиданно.'),
+            );
+          }
+        },
+        cancelOnError: false,
       );
     } catch (e) {
       _isRecordingActive = false;
       await _logger.error(
         'segment_start_error',
-        'Ошибка запуска записи сегмента: $e. Повтор через 5 сек.',
+        'Ошибка запуска PCM-потока VAD: $e. Повтор через 5 сек.',
       );
-      _segmentCutTimer?.cancel();
-      _segmentCutTimer = Timer(
+      _streamRestartTimer?.cancel();
+      _streamRestartTimer = Timer(
+        const Duration(seconds: 5),
+        () => unawaited(_startNextSegment()),
+      );
+    }
+  }
+
+  Future<void> _handlePcmStreamInterrupted(String reason) async {
+    if (_isStoppingOrCutting) return;
+    await _logger.warn('pcm_stream_interrupted', reason);
+    await _finalizeActiveSegment(startNextAfter: false);
+
+    if (_config?.recordingDesired == true &&
+        _state != ClientRuntimeState.tokenRevoked &&
+        _state != ClientRuntimeState.pausedAudioFocus &&
+        _state != ClientRuntimeState.stopped) {
+      _streamRestartTimer?.cancel();
+      _streamRestartTimer = Timer(
         const Duration(seconds: 5),
         () => unawaited(_startNextSegment()),
       );
@@ -740,56 +923,31 @@ class HallRecorderController extends ChangeNotifier {
     _isStoppingOrCutting = true;
     final completer = Completer<void>();
     _finalizeInFlight = completer;
-    _segmentCutTimer?.cancel();
-
-    final cfg = _config;
-    final startedAt = _currentSegmentStartedAtUtc;
-    final tmpPath = _activeTempWavPath;
+    _streamRestartTimer?.cancel();
 
     _currentSegmentStartedAtUtc = null;
-    _activeTempWavPath = null;
     _isRecordingActive = false;
 
     try {
-      String? recordedPath;
+      await _pcmStreamSub?.cancel();
+      _pcmStreamSub = null;
+
       if (await _recorder.isRecording()) {
-        recordedPath = await _recorder.stop();
+        await _recorder.stop();
       }
-      final filePath = recordedPath ?? tmpPath;
 
-      if (cfg != null && startedAt != null && filePath != null) {
-        final wavFile = File(filePath);
-        if (await wavFile.exists()) {
-          final bytes = await wavFile.readAsBytes();
-          try {
-            await wavFile.delete();
-          } catch (_) {}
-
-          if (bytes.length > 44) {
-            final measuredSec = DateTime.now()
-                    .toUtc()
-                    .difference(startedAt)
-                    .inMilliseconds /
-                1000.0;
-            final manifest = SegmentContractHelper.buildManifestForWav(
-              hallId: cfg.hallId,
-              sourceId: cfg.sourceId,
-              startedAt: startedAt,
-              wavBytes: bytes,
-              measuredDurationSec: measuredSec,
-              sourceKind: HallClientConfig.canonicalSourceKind,
-              clientMeta: _deviceMeta,
-            );
-            await _queue.enqueueWavBytes(wavBytes: bytes, manifest: manifest);
-            notifyListeners();
-            unawaited(_drainQueueOnce());
-          }
-        }
+      // Сбрасываем активную речь (если она шла). При тишине flush() возвращает null — пустой файл НЕ создаётся.
+      final finalSegment = _vadSegmenter.flush(nowUtc: DateTime.now().toUtc());
+      if (finalSegment != null) {
+        await _enqueueVadSegmentSerialized(finalSegment);
+      } else {
+        await _enqueueChain;
       }
+      notifyListeners();
     } catch (e) {
       await _logger.error(
         'segment_finalize_error',
-        'Ошибка финализации WAV-сегмента: $e',
+        'Ошибка финализации VAD-сегмента: $e',
       );
     } finally {
       _isStoppingOrCutting = false;
@@ -850,6 +1008,9 @@ class HallRecorderController extends ChangeNotifier {
           _lastHeartbeatAtIso =
               res.lastSeenAt ?? _lastSuccessfulContactUtc!.toIso8601String();
           await _configStorage.saveLastHeartbeatAt(_lastHeartbeatAtIso!);
+          if (res.estimatedClockOffsetMs != null) {
+            await _applyServerClockOffsetIfAvailable(res.estimatedClockOffsetMs);
+          }
 
           if (_state == ClientRuntimeState.offlineQueueing ||
               _state == ClientRuntimeState.rateLimited) {
@@ -961,12 +1122,19 @@ class HallRecorderController extends ChangeNotifier {
     final token = await _credentialsStore.readHallToken();
     if (cfg == null || token == null) return;
 
+    final hourly = _vadSegmenter.hourlyTracker.snapshot();
+    final meta = <String, String>{
+      ..._deviceMeta,
+      'vad_enabled': cfg.vadConfig.enabled ? 'true' : 'false',
+      'vad_speech_pct_1h': hourly.speechPercent.toString(),
+    };
+
     final res = await _apiClient.sendHeartbeat(
       config: cfg,
       token: token,
       stateLabel: stateLabel,
       pendingQueueCount: _queue.pendingCount,
-      extraMeta: _deviceMeta,
+      extraMeta: meta,
     );
 
     if (res.isSuccess) {
@@ -974,6 +1142,12 @@ class HallRecorderController extends ChangeNotifier {
       _lastHeartbeatAtIso =
           res.lastSeenAt ?? _lastSuccessfulContactUtc!.toIso8601String();
       await _configStorage.saveLastHeartbeatAt(_lastHeartbeatAtIso!);
+      if (res.vadConfig != null) {
+        await _applyServerVadConfigIfChanged(res.vadConfig);
+      }
+      if (res.estimatedClockOffsetMs != null) {
+        await _applyServerClockOffsetIfAvailable(res.estimatedClockOffsetMs);
+      }
       notifyListeners();
     } else if (res.kind == IngestOutcomeKind.tokenRevoked) {
       await _handleTokenRevoked(
@@ -1033,7 +1207,8 @@ class HallRecorderController extends ChangeNotifier {
     _statusMessage = statusMessage;
 
     try {
-      _segmentCutTimer?.cancel();
+      _streamRestartTimer?.cancel();
+      _vadUiTimer?.cancel();
       _uploaderTimer?.cancel();
       _heartbeatTimer?.cancel();
       await _interruptionSub?.cancel();
@@ -1069,9 +1244,11 @@ class HallRecorderController extends ChangeNotifier {
 
   @override
   void dispose() {
-    _segmentCutTimer?.cancel();
+    _streamRestartTimer?.cancel();
+    _vadUiTimer?.cancel();
     _uploaderTimer?.cancel();
     _heartbeatTimer?.cancel();
+    _pcmStreamSub?.cancel();
     _interruptionSub?.cancel();
     _connectivitySub?.cancel();
     FlutterForegroundTask.removeTaskDataCallback(_onForegroundTaskMessage);

@@ -52,6 +52,14 @@ import {
   reconcileHallContractPairsAndOrphans,
 } from './hallUnsortedManager.js';
 import { mapSourceKindToLegacyHallSource } from './hallIngestService.js';
+import {
+  appendSegmentToPendingDialogueWindow,
+  buildDialogueWindowFilename,
+  popReadyPendingDialogueWindows,
+  stitchNormalizedMono16kWavBuffers,
+} from './hallDialogueWindowStitcher.js';
+import { getHallDialogueWindowSettings } from './hallVadWindowConfig.js';
+import type { HallPendingDialogueWindow, HallPendingWindowSegment } from '../types.js';
 
 export interface S3InboxObjectSummary {
   key: string;
@@ -101,6 +109,7 @@ export interface HallInboxPollFileOutcome {
     | 'duplicate'
     | 'failed'
     | 'contract_normalized'
+    | 'dialogue_window_buffered'
     | 'waiting_manifest_pair'
     | 'unsorted';
   callId?: string;
@@ -108,6 +117,8 @@ export interface HallInboxPollFileOutcome {
   processingKey?: string;
   failedKey?: string;
   unsortedKey?: string;
+  dialogueWindowId?: string;
+  stitchedSegmentCount?: number;
   error?: string;
 }
 
@@ -119,6 +130,8 @@ export interface HallInboxPollResult {
   processedCount: number;
   contractProcessedCount?: number;
   contractWaitingPairsCount?: number;
+  dialogueWindowsFlushedCount?: number;
+  dialogueSegmentsBufferedCount?: number;
   unsortedMovedCount?: number;
   orphansMovedCount?: number;
   waitingPairCount?: number;
@@ -141,6 +154,10 @@ export interface HallInboxPollerDeps {
   getDurationSeconds?: (buffer: Buffer, filename: string) => number | undefined;
   normalizeContractAudio?: (buffer: Buffer) => HallNormalizedAudioResult;
   orphanGraceMs?: number;
+  /** Включает склейку подряд идущих контрактных сегментов одного источника в диалоговое окно перед ASR */
+  enableDialogueWindowStitching?: boolean;
+  /** Принудительно закрывает и отправляет в ASR все открытые диалоговые окна в конце цикла */
+  forceFlushDialogueWindows?: boolean;
   now?: () => Date;
   appendLog: (
     type: LogEntry['type'],
@@ -164,6 +181,13 @@ export interface HallInboxPollerDeps {
     startedAtParsed: boolean;
     sourceS3Key: string;
     processingS3Key: string;
+    dialogueWindowMeta?: {
+      windowId: string;
+      segmentIds: string[];
+      segmentCount: number;
+      archiveKeys: string[];
+      windowEndedAt: string;
+    };
   }) => Promise<{
     callId: string;
     startedAt?: string;
@@ -584,20 +608,43 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
     }
 
     // ─── Ветка А: обработка сегментов нового контракта hall-inbox/{hall_id}/{YYYYMMDD}/{source_id}/seg_*.wav + .json ───
-    if (contractObjects.length > 0) {
+    const dialogueSettings = getHallDialogueWindowSettings((dbSlice as any)?.config);
+    const dialogueWindowEnabled =
+      deps.enableDialogueWindowStitching !== undefined
+        ? deps.enableDialogueWindowStitching
+        : Boolean((dbSlice as any)?.config?.hallDialogueWindowEnabled === true);
+    const hasPendingDialogueWindows =
+      dialogueWindowEnabled &&
+      Array.isArray(dbSlice?.hallPendingDialogueWindows) &&
+      dbSlice.hallPendingDialogueWindows.length > 0;
+
+    if (contractObjects.length > 0 || hasPendingDialogueWindows) {
       const effectiveContractDb: HallUnsortedDbSlice = dbSlice || {
         calls: deps.getExistingCalls(),
       };
       ensureHallRegistryInitialized(effectiveContractDb);
 
-      const reconciled = await reconcileHallContractPairsAndOrphans({
-        db: effectiveContractDb,
-        ops: unsortedS3Ops,
-        objects: contractObjects,
-        inboxPrefix,
-        orphanGraceMs: deps.orphanGraceMs,
-        now: currentNow,
-        persistFn: deps.persistDb,
+      const inMemoryNormalizedBuffers = new Map<string, Buffer>();
+      const windowsToFlush: HallPendingDialogueWindow[] = [];
+
+      const reconciled = contractObjects.length > 0
+        ? await reconcileHallContractPairsAndOrphans({
+            db: effectiveContractDb,
+            ops: unsortedS3Ops,
+            objects: contractObjects,
+            inboxPrefix,
+            orphanGraceMs: deps.orphanGraceMs,
+            now: currentNow,
+            persistFn: deps.persistDb,
+          })
+        : { readyPairs: [], waitingPairs: [], orphansMoved: [] };
+
+      // Хронологическая сортировка готовых пар по (hallId, sourceId, key),
+      // чтобы склейка диалоговых окон всегда получала сегменты строго по порядку времени.
+      reconciled.readyPairs.sort((a, b) => {
+        if (a.hallId !== b.hallId) return a.hallId.localeCompare(b.hallId);
+        if (a.sourceId !== b.sourceId) return a.sourceId.localeCompare(b.sourceId);
+        return a.audio.key.localeCompare(b.audio.key);
       });
 
       for (const waiting of reconciled.waitingPairs) {
@@ -949,6 +996,117 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
           const resolvedStartedAt = parsedStarted.valid ? parsedStarted.utcIso : manifest.started_at;
           const hallSourceLegacy = mapSourceKindToLegacyHallSource(resolvedSourceKind);
 
+          if (dialogueWindowEnabled) {
+            // Режим диалоговых окон перед ASR:
+            // 1) Индивидуальный оригинал сегмента СРАЗУ шифруется и сохраняется в S3-архив (152-ФЗ без изменений).
+            const segmentArchiveKey = ensureEncryptedS3Key(
+              buildHallArchiveS3Key({
+                keyPrefix: adapter.keyPrefix,
+                startedAt: resolvedStartedAt,
+                hallId: pair.hallId,
+                callId: norm.segmentSummary.id,
+                filename: audioFilename,
+              })
+            );
+
+            let storedEncrypted = false;
+            if (adapter.putEncryptedObject) {
+              await adapter.putEncryptedObject(segmentArchiveKey, audioDownloaded.buffer, {
+                mimeType: audioDownloaded.contentType || 'audio/wav',
+                originalFilename: audioFilename,
+                sha256: originalSha256,
+                metadata: {
+                  source: 'hall',
+                  'hall-source': hallSourceLegacy,
+                  'hall-id': pair.hallId,
+                  'device-id': pair.sourceId,
+                  'segment-id': norm.segmentSummary.id,
+                  sha256: originalSha256,
+                },
+              });
+              storedEncrypted = true;
+            } else {
+              await adapter.copyObject(pair.audio.key, segmentArchiveKey);
+            }
+
+            // 2) Фиксируем сегмент в hallSegments + heartbeat и очищаем входную пару из hall-inbox/
+            recordHallSegmentAndScheduleSave(
+              effectiveContractDb,
+              {
+                ...norm.segmentSummary,
+                status: 'normalized',
+                normalized: true,
+                processing_s3_key: norm.processingKey,
+                archive_s3_key: segmentArchiveKey,
+                call_id: null,
+                error: null,
+              },
+              deps.persistDb
+            );
+            touchHallSourceHeartbeat(effectiveContractDb, pair.sourceId, pair.hallId, polledAt, deps.persistDb);
+
+            await adapter.deleteObject(pair.audio.key);
+            await adapter.deleteObject(pair.manifest.key).catch(() => {});
+
+            // 3) Добавляем сегмент в буфер диалогового окна источника (hall_id, source_id)
+            const effectiveDurationSec =
+              Number.isFinite(norm.result.durationSec) && norm.result.durationSec > 0
+                ? norm.result.durationSec
+                : Math.max(0.1, Number(manifest.duration_sec) || 1);
+            const startMs = Date.parse(resolvedStartedAt);
+            const endedAtIso = Number.isFinite(startMs)
+              ? new Date(startMs + Math.round(effectiveDurationSec * 1000)).toISOString()
+              : resolvedStartedAt;
+
+            inMemoryNormalizedBuffers.set(norm.processingKey, norm.result.normalizedBuffer);
+
+            const pendingSeg: HallPendingWindowSegment = {
+              segment_id: norm.segmentSummary.id,
+              hall_id: pair.hallId,
+              source_id: pair.sourceId,
+              hall_source: hallSourceLegacy,
+              source_kind: resolvedSourceKind,
+              s3_audio_key: pair.audio.key,
+              processing_s3_key: norm.processingKey,
+              archive_s3_key: segmentArchiveKey,
+              archive_encrypted: storedEncrypted,
+              filename: audioFilename,
+              started_at: resolvedStartedAt,
+              ended_at: endedAtIso,
+              duration_sec: effectiveDurationSec,
+              started_at_local: parsedStarted.valid ? parsedStarted.localIsoWithOffset : undefined,
+              started_at_timezone: parsedStarted.valid ? parsedStarted.timeZone : salonTimeZone,
+              started_at_offset: parsedStarted.valid ? parsedStarted.offset : undefined,
+              sha256: originalSha256,
+              size_bytes: audioDownloaded.buffer.length,
+              received_at: polledAt,
+            };
+
+            const appendRes = appendSegmentToPendingDialogueWindow(
+              effectiveContractDb,
+              pendingSeg,
+              dialogueSettings
+            );
+            if (appendRes.closedWindows.length > 0) {
+              windowsToFlush.push(...appendRes.closedWindows);
+            }
+            if (deps.persistDb) {
+              await deps.persistDb(effectiveContractDb);
+            }
+
+            result.contractProcessedCount = (result.contractProcessedCount || 0) + 1;
+            result.dialogueSegmentsBufferedCount = (result.dialogueSegmentsBufferedCount || 0) + 1;
+            result.outcomes.push({
+              key: pair.audio.key,
+              filename: audioFilename,
+              status: 'dialogue_window_buffered',
+              processingKey: norm.processingKey,
+              archiveKey: segmentArchiveKey,
+              dialogueWindowId: appendRes.activeWindow.window_id,
+            });
+            continue;
+          }
+
           const ingested = await deps.ingestValidatedFile({
             buffer: norm.result.normalizedBuffer,
             filename: audioFilename,
@@ -1009,6 +1167,7 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
               status: 'processed',
               normalized: true,
               processing_s3_key: norm.processingKey,
+              archive_s3_key: archiveKey,
               call_id: ingested.callId,
               error: null,
             },
@@ -1056,6 +1215,156 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
             status: 'failed',
             error: errMsg,
           });
+        }
+      }
+
+      // ─── Сброс и склейка готовых диалоговых окон перед ASR ───
+      if (dialogueWindowEnabled) {
+        const timedOutOrFullWindows = popReadyPendingDialogueWindows(
+          effectiveContractDb,
+          currentNow.getTime(),
+          dialogueSettings,
+          { forceFlushAll: deps.forceFlushDialogueWindows }
+        );
+        if (timedOutOrFullWindows.length > 0) {
+          windowsToFlush.push(...timedOutOrFullWindows);
+        }
+
+        for (const win of windowsToFlush) {
+          const windowFilename = buildDialogueWindowFilename(win);
+          try {
+            const wavInputs = [];
+            for (const seg of win.segments) {
+              let segBuf = inMemoryNormalizedBuffers.get(seg.processing_s3_key);
+              if (!segBuf) {
+                const downloaded = await adapter.getObject(seg.processing_s3_key);
+                segBuf = downloaded.buffer;
+              }
+              wavInputs.push({
+                startedAtIso: seg.started_at,
+                endedAtIso: seg.ended_at,
+                wavBuffer: segBuf,
+              });
+            }
+
+            const stitched = stitchNormalizedMono16kWavBuffers(wavInputs);
+            const firstSeg = win.segments[0];
+            const lastSeg = win.segments[win.segments.length - 1];
+            const existingCalls = deps.getExistingCalls();
+            const windowValidation = validateHallAudioFile({
+              buffer: stitched.wavBuffer,
+              filename: windowFilename,
+              mimeType: 'audio/wav',
+              existingCalls,
+              durationSecondsOverride: stitched.durationSec,
+            });
+
+            if (!windowValidation.valid) {
+              throw new Error(
+                windowValidation.errorMessage || 'Склеенное диалоговое окно не прошло валидацию аудио.'
+              );
+            }
+
+            const segmentIds = win.segments.map((s) => s.segment_id);
+            const archiveKeys = win.segments.map((s) => s.archive_s3_key);
+
+            const ingested = await deps.ingestValidatedFile({
+              buffer: stitched.wavBuffer,
+              filename: windowFilename,
+              mimeType: 'audio/wav',
+              validation: windowValidation,
+              hallSource: win.hall_source,
+              hallId: win.hall_id,
+              deviceId: win.source_id,
+              startedAt: firstSeg.started_at,
+              startedAtLocal: firstSeg.started_at_local,
+              startedAtTimezone: firstSeg.started_at_timezone || salonTimeZone,
+              startedAtOffset: firstSeg.started_at_offset,
+              startedAtParsed: true,
+              sourceS3Key: firstSeg.s3_audio_key,
+              processingS3Key: firstSeg.processing_s3_key,
+              dialogueWindowMeta: {
+                windowId: win.window_id,
+                segmentIds,
+                segmentCount: win.segments.length,
+                archiveKeys,
+                windowEndedAt: lastSeg.ended_at,
+              },
+            });
+
+            if (deps.setArchiveKey) {
+              await deps.setArchiveKey(
+                ingested.callId,
+                firstSeg.archive_s3_key,
+                firstSeg.archive_encrypted,
+                ingested.rxChannel
+              );
+            }
+
+            // Привязываем все исходные сегменты окна к созданному CallRecord (архив каждого сегмента сохранён)
+            if (Array.isArray(effectiveContractDb.hallSegments)) {
+              const segIdSet = new Set(segmentIds);
+              for (const segRecord of effectiveContractDb.hallSegments) {
+                if (segIdSet.has(segRecord.id)) {
+                  segRecord.status = 'processed';
+                  segRecord.call_id = ingested.callId;
+                }
+              }
+            }
+            if (deps.persistDb) {
+              await deps.persistDb(effectiveContractDb);
+            }
+
+            if (deps.pipelineQueue) {
+              deps.pipelineQueue.enqueue(ingested.callId, { channel: 's3_inbox' });
+            } else if (deps.triggerPipeline) {
+              await deps.triggerPipeline(ingested.callId);
+            }
+
+            result.processedCount += 1;
+            result.dialogueWindowsFlushedCount = (result.dialogueWindowsFlushedCount || 0) + 1;
+            deps.appendLog(
+              'success',
+              'hall',
+              `[S3 Inbox] Склеено диалоговое окно "${windowFilename}" (${win.segments.length} сегм., ${Math.round(stitched.durationSec)} с) -> ASR (ID=${ingested.callId}).`,
+              `hallId=${win.hall_id}, sourceId=${win.source_id}, windowId=${win.window_id}, archives=${archiveKeys.length}`
+            );
+            result.outcomes.push({
+              key: firstSeg.s3_audio_key,
+              filename: windowFilename,
+              status: 'contract_normalized',
+              callId: ingested.callId,
+              processingKey: firstSeg.processing_s3_key,
+              archiveKey: firstSeg.archive_s3_key,
+              dialogueWindowId: win.window_id,
+              stitchedSegmentCount: win.segments.length,
+            });
+          } catch (winErr: any) {
+            const errMsg = winErr?.message || String(winErr);
+            // Возвращаем окно в буфер при временном сбое, чтобы не потерять сегменты
+            if (!Array.isArray(effectiveContractDb.hallPendingDialogueWindows)) {
+              effectiveContractDb.hallPendingDialogueWindows = [];
+            }
+            if (!effectiveContractDb.hallPendingDialogueWindows.some((w) => w.window_id === win.window_id)) {
+              effectiveContractDb.hallPendingDialogueWindows.push(win);
+            }
+            if (deps.persistDb) {
+              await deps.persistDb(effectiveContractDb);
+            }
+            deps.appendLog(
+              'error',
+              'hall',
+              `[S3 Inbox] Ошибка склейки диалогового окна "${windowFilename}" (${win.window_id}): ${errMsg}`
+            );
+            result.failedCount += 1;
+            result.outcomes.push({
+              key: win.segments[0]?.s3_audio_key || windowFilename,
+              filename: windowFilename,
+              status: 'failed',
+              dialogueWindowId: win.window_id,
+              error: errMsg,
+            });
+          }
         }
       }
     }

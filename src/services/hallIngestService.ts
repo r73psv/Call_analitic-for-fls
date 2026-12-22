@@ -37,6 +37,7 @@ import {
   moveObjectToHallUnsorted,
   verifyS3KeyAbsentBeforeUpload,
 } from './hallUnsortedManager.js';
+import { buildClientVadSettingsWirePayload } from './hallVadWindowConfig.js';
 
 export const HALL_INGEST_DEFAULT_MAX_SEGMENT_MB = 50;
 
@@ -436,6 +437,8 @@ export function verifyHallIngestTokenRequest<T extends HallUnsortedDbSlice>(
     Math.min(180, Math.floor((heartbeatTimeoutMinutes * 60) / 3))
   );
 
+  const vadSettings = buildClientVadSettingsWirePayload(db.config);
+
   return {
     httpStatus: 200,
     body: {
@@ -446,8 +449,10 @@ export function verifyHallIngestTokenRequest<T extends HallUnsortedDbSlice>(
       heartbeat_timeout_minutes: heartbeatTimeoutMinutes,
       auto_register_sources: Boolean(matchedHall.auto_register_sources),
       max_segment_mb: maxSegmentMb,
-      segment_seconds: 60,
+      segment_seconds: vadSettings.max_segment_sec,
       recommended_heartbeat_sec: recommendedHeartbeatSec,
+      vad_settings: vadSettings,
+      server_time_utc: now.toISOString(),
       ...(requestedSourceId ? { source_id: requestedSourceId } : {}),
       source_status: sourceStatus,
     },
@@ -876,6 +881,8 @@ export async function processHallIngestRequest<T extends HallUnsortedDbSlice>(
         source_id: source.id,
         self_registered: selfRegisteredNow,
         last_seen_at: touched?.last_seen_at || nowIso,
+        server_time_utc: nowIso,
+        vad_settings: buildClientVadSettingsWirePayload(db.config),
       },
     };
   }
@@ -1060,6 +1067,7 @@ export async function processHallIngestRequest<T extends HallUnsortedDbSlice>(
         self_registered: selfRegisteredNow,
         audio_key: dupCheck.existingSegment?.s3_audio_key || audioKey,
         last_seen_at: touched?.last_seen_at || nowIso,
+        server_time_utc: nowIso,
       },
     };
   }
@@ -1111,6 +1119,7 @@ export async function processHallIngestRequest<T extends HallUnsortedDbSlice>(
           source_id: source.id,
           audio_key: audioKey,
           last_seen_at: touched?.last_seen_at || nowIso,
+          server_time_utc: nowIso,
         },
       };
     }
@@ -1191,6 +1200,7 @@ export async function processHallIngestRequest<T extends HallUnsortedDbSlice>(
       size_bytes: sizeBytes,
       stored_in_s3: storedInS3,
       last_seen_at: touched?.last_seen_at || nowIso,
+      server_time_utc: nowIso,
     },
   };
 }

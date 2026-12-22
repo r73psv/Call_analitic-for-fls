@@ -53,6 +53,12 @@ import {
   type HallS3InboxAdapter,
 } from '../services/hallInboxPoller.js';
 import { mapSourceKindToLegacyHallSource } from '../services/hallIngestService.js';
+import {
+  getHallClientVadSettings,
+  getHallDialogueWindowSettings,
+  HALL_DIALOGUE_WINDOW_BOUNDS,
+  HALL_VAD_BOUNDS,
+} from '../services/hallVadWindowConfig.js';
 import { getEnvValue } from '../services/serverEnv.js';
 import { resolveReportTimeZone } from '../services/vkDailyReport.js';
 
@@ -276,6 +282,28 @@ function getEffectiveMaxSegmentMb(store: AppDatabase): number {
   return DEFAULT_INGEST_MAX_SEGMENT_MB;
 }
 
+function buildEffectiveHallSettingsPayload(store: AppDatabase, inboxPrefix: string) {
+  const vad = getHallClientVadSettings(store.config);
+  const dialogue = getHallDialogueWindowSettings(store.config);
+  return {
+    hallStrictContractEnabled: Boolean(store.config?.hallStrictContractEnabled),
+    hallStrictContractEnvForced: process.env.HALL_STRICT_CONTRACT_ENABLED === 'true',
+    hallOrphanGraceMs: getHallOrphanGraceMs(store.config),
+    hallIngestMaxSegmentMb: getEffectiveMaxSegmentMb(store),
+    inboxPrefix,
+    hallVadEnabled: vad.enabled,
+    hallVadMinRms: vad.minRms,
+    hallVadAdaptiveMarginDb: vad.adaptiveMarginDb,
+    hallVadSilenceStopSec: vad.silenceStopSec,
+    hallVadPreRollMs: vad.preRollMs,
+    hallVadMaxSegmentSec: vad.maxSegmentSec,
+    hallDialogueWindowEnabled: dialogue.enabled,
+    hallDialogueWindowMaxMin: dialogue.maxWindowMin,
+    hallDialogueWindowMaxChars: dialogue.maxWindowChars,
+    hallDialogueGapSplitSec: dialogue.gapSplitSec,
+  };
+}
+
 function estimateWavDurationSeconds(buffer: Buffer): number | null {
   if (buffer.length < 44) return null;
   if (buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WAVE') {
@@ -382,11 +410,7 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
         halls: enrichedHalls,
         summary: summarizeHallMonitoring(halls, sources, now),
         settings: {
-          hallStrictContractEnabled: Boolean(store.config?.hallStrictContractEnabled),
-          hallStrictContractEnvForced: process.env.HALL_STRICT_CONTRACT_ENABLED === 'true',
-          hallOrphanGraceMs: getHallOrphanGraceMs(store.config),
-          hallIngestMaxSegmentMb: getEffectiveMaxSegmentMb(store),
-          inboxPrefix: resolveInboxPrefix(store),
+          ...buildEffectiveHallSettingsPayload(store, resolveInboxPrefix(store)),
           pendingUnsortedCount: unsorted.filter((u) => u.status === 'pending').length,
         },
       });
@@ -1055,13 +1079,7 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
 
       return res.json({
         ok: true,
-        settings: {
-          hallStrictContractEnabled: Boolean(store.config?.hallStrictContractEnabled),
-          hallStrictContractEnvForced: process.env.HALL_STRICT_CONTRACT_ENABLED === 'true',
-          hallOrphanGraceMs: getHallOrphanGraceMs(store.config),
-          hallIngestMaxSegmentMb: getEffectiveMaxSegmentMb(store),
-          inboxPrefix: resolveInboxPrefix(store),
-        },
+        settings: buildEffectiveHallSettingsPayload(store, resolveInboxPrefix(store)),
         monitoringSummary: summarizeHallMonitoring(halls, sources, now),
         pendingUnsortedCount: unsorted.filter((u) => u.status === 'pending').length,
         recentSegmentsCount: (store.hallSegments || []).length,
@@ -1074,10 +1092,7 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
 
   /**
    * PATCH /api/admin/hall-settings
-   * Обновляет глобальные настройки контракта:
-   * - `hallStrictContractEnabled` (boolean)
-   * - `hallOrphanGraceMs` (1000..3600000 мс)
-   * - `hallIngestMaxSegmentMb` (1..200 МБ)
+   * Обновляет глобальные настройки контракта, клиентского VAD и склейки диалоговых окон перед ASR.
    */
   router.patch('/hall-settings', async (req: Request, res: Response) => {
     try {
@@ -1123,10 +1138,155 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
         changes.push(`hallIngestMaxSegmentMb=${mb}`);
       }
 
+      if (body.hallVadEnabled !== undefined) {
+        if (typeof body.hallVadEnabled !== 'boolean') {
+          return res.status(400).json({
+            error: 'Поле hallVadEnabled должно быть булевым значением (true/false).',
+          });
+        }
+        store.config.hallVadEnabled = body.hallVadEnabled;
+        changes.push(`hallVadEnabled=${body.hallVadEnabled}`);
+      }
+
+      if (body.hallVadMinRms !== undefined) {
+        const val = Number(body.hallVadMinRms);
+        if (
+          !Number.isFinite(val) ||
+          val < HALL_VAD_BOUNDS.minRms.min ||
+          val > HALL_VAD_BOUNDS.minRms.max
+        ) {
+          return res.status(400).json({
+            error: `Поле hallVadMinRms должно быть числом в диапазоне ${HALL_VAD_BOUNDS.minRms.min}..${HALL_VAD_BOUNDS.minRms.max}.`,
+          });
+        }
+        store.config.hallVadMinRms = Number(val.toFixed(4));
+        changes.push(`hallVadMinRms=${store.config.hallVadMinRms}`);
+      }
+
+      if (body.hallVadAdaptiveMarginDb !== undefined) {
+        const val = Number(body.hallVadAdaptiveMarginDb);
+        if (
+          !Number.isFinite(val) ||
+          val < HALL_VAD_BOUNDS.adaptiveMarginDb.min ||
+          val > HALL_VAD_BOUNDS.adaptiveMarginDb.max
+        ) {
+          return res.status(400).json({
+            error: `Поле hallVadAdaptiveMarginDb должно быть числом в диапазоне ${HALL_VAD_BOUNDS.adaptiveMarginDb.min}..${HALL_VAD_BOUNDS.adaptiveMarginDb.max} дБ.`,
+          });
+        }
+        store.config.hallVadAdaptiveMarginDb = Number(val.toFixed(1));
+        changes.push(`hallVadAdaptiveMarginDb=${store.config.hallVadAdaptiveMarginDb}`);
+      }
+
+      if (body.hallVadSilenceStopSec !== undefined) {
+        const val = Number(body.hallVadSilenceStopSec);
+        if (
+          !Number.isFinite(val) ||
+          val < HALL_VAD_BOUNDS.silenceStopSec.min ||
+          val > HALL_VAD_BOUNDS.silenceStopSec.max
+        ) {
+          return res.status(400).json({
+            error: `Поле hallVadSilenceStopSec должно быть числом в диапазоне ${HALL_VAD_BOUNDS.silenceStopSec.min}..${HALL_VAD_BOUNDS.silenceStopSec.max} сек.`,
+          });
+        }
+        store.config.hallVadSilenceStopSec = Number(val.toFixed(1));
+        changes.push(`hallVadSilenceStopSec=${store.config.hallVadSilenceStopSec}`);
+      }
+
+      if (body.hallVadPreRollMs !== undefined) {
+        const val = Number(body.hallVadPreRollMs);
+        if (
+          !Number.isFinite(val) ||
+          !Number.isInteger(val) ||
+          val < HALL_VAD_BOUNDS.preRollMs.min ||
+          val > HALL_VAD_BOUNDS.preRollMs.max
+        ) {
+          return res.status(400).json({
+            error: `Поле hallVadPreRollMs должно быть целым числом в диапазоне ${HALL_VAD_BOUNDS.preRollMs.min}..${HALL_VAD_BOUNDS.preRollMs.max} мс.`,
+          });
+        }
+        store.config.hallVadPreRollMs = val;
+        changes.push(`hallVadPreRollMs=${val}`);
+      }
+
+      if (body.hallVadMaxSegmentSec !== undefined) {
+        const val = Number(body.hallVadMaxSegmentSec);
+        if (
+          !Number.isFinite(val) ||
+          !Number.isInteger(val) ||
+          val < HALL_VAD_BOUNDS.maxSegmentSec.min ||
+          val > HALL_VAD_BOUNDS.maxSegmentSec.max
+        ) {
+          return res.status(400).json({
+            error: `Поле hallVadMaxSegmentSec должно быть целым числом в диапазоне ${HALL_VAD_BOUNDS.maxSegmentSec.min}..${HALL_VAD_BOUNDS.maxSegmentSec.max} сек.`,
+          });
+        }
+        store.config.hallVadMaxSegmentSec = val;
+        changes.push(`hallVadMaxSegmentSec=${val}`);
+      }
+
+      if (body.hallDialogueWindowEnabled !== undefined) {
+        if (typeof body.hallDialogueWindowEnabled !== 'boolean') {
+          return res.status(400).json({
+            error: 'Поле hallDialogueWindowEnabled должно быть булевым значением (true/false).',
+          });
+        }
+        store.config.hallDialogueWindowEnabled = body.hallDialogueWindowEnabled;
+        changes.push(`hallDialogueWindowEnabled=${body.hallDialogueWindowEnabled}`);
+      }
+
+      if (body.hallDialogueWindowMaxMin !== undefined) {
+        const val = Number(body.hallDialogueWindowMaxMin);
+        if (
+          !Number.isFinite(val) ||
+          !Number.isInteger(val) ||
+          val < HALL_DIALOGUE_WINDOW_BOUNDS.maxWindowMin.min ||
+          val > HALL_DIALOGUE_WINDOW_BOUNDS.maxWindowMin.max
+        ) {
+          return res.status(400).json({
+            error: `Поле hallDialogueWindowMaxMin должно быть целым числом в диапазоне ${HALL_DIALOGUE_WINDOW_BOUNDS.maxWindowMin.min}..${HALL_DIALOGUE_WINDOW_BOUNDS.maxWindowMin.max} мин.`,
+          });
+        }
+        store.config.hallDialogueWindowMaxMin = val;
+        changes.push(`hallDialogueWindowMaxMin=${val}`);
+      }
+
+      if (body.hallDialogueWindowMaxChars !== undefined) {
+        const val = Number(body.hallDialogueWindowMaxChars);
+        if (
+          !Number.isFinite(val) ||
+          !Number.isInteger(val) ||
+          val < HALL_DIALOGUE_WINDOW_BOUNDS.maxWindowChars.min ||
+          val > HALL_DIALOGUE_WINDOW_BOUNDS.maxWindowChars.max
+        ) {
+          return res.status(400).json({
+            error: `Поле hallDialogueWindowMaxChars должно быть целым числом в диапазоне ${HALL_DIALOGUE_WINDOW_BOUNDS.maxWindowChars.min}..${HALL_DIALOGUE_WINDOW_BOUNDS.maxWindowChars.max} символов.`,
+          });
+        }
+        store.config.hallDialogueWindowMaxChars = val;
+        changes.push(`hallDialogueWindowMaxChars=${val}`);
+      }
+
+      if (body.hallDialogueGapSplitSec !== undefined) {
+        const val = Number(body.hallDialogueGapSplitSec);
+        if (
+          !Number.isFinite(val) ||
+          !Number.isInteger(val) ||
+          val < HALL_DIALOGUE_WINDOW_BOUNDS.gapSplitSec.min ||
+          val > HALL_DIALOGUE_WINDOW_BOUNDS.gapSplitSec.max
+        ) {
+          return res.status(400).json({
+            error: `Поле hallDialogueGapSplitSec должно быть целым числом в диапазоне ${HALL_DIALOGUE_WINDOW_BOUNDS.gapSplitSec.min}..${HALL_DIALOGUE_WINDOW_BOUNDS.gapSplitSec.max} сек.`,
+          });
+        }
+        store.config.hallDialogueGapSplitSec = val;
+        changes.push(`hallDialogueGapSplitSec=${val}`);
+      }
+
       if (changes.length === 0) {
         return res.status(400).json({
           error:
-            'Не передано ни одного допустимого параметра (hallStrictContractEnabled, hallOrphanGraceMs, hallIngestMaxSegmentMb).',
+            'Не передано ни одного допустимого параметра настроек зального модуля.',
         });
       }
 
@@ -1146,13 +1306,7 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
 
       return res.json({
         ok: true,
-        settings: {
-          hallStrictContractEnabled: Boolean(store.config.hallStrictContractEnabled),
-          hallStrictContractEnvForced: process.env.HALL_STRICT_CONTRACT_ENABLED === 'true',
-          hallOrphanGraceMs: getHallOrphanGraceMs(store.config),
-          hallIngestMaxSegmentMb: getEffectiveMaxSegmentMb(store),
-          inboxPrefix: resolveInboxPrefix(store),
-        },
+        settings: buildEffectiveHallSettingsPayload(store, resolveInboxPrefix(store)),
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Ошибка сохранения настроек зального контракта.' });

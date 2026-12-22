@@ -8,6 +8,7 @@ import 'package:http_parser/http_parser.dart';
 import '../models/client_config.dart';
 import 'backoff_policy.dart';
 import 'offline_segment_queue.dart';
+import 'vad_segmenter.dart';
 
 /// Результат легковесной проверки токена (`POST /api/hall/ingest/verify`).
 class TokenVerifyResult {
@@ -24,6 +25,10 @@ class TokenVerifyResult {
   final Duration? retryAfter;
   final String? errorMessage;
   final bool isNetworkError;
+  final VadConfig? vadConfig;
+  final DateTime? serverTimeUtc;
+  final int? estimatedClockOffsetMs;
+  final int? roundTripMs;
 
   const TokenVerifyResult({
     required this.valid,
@@ -39,6 +44,10 @@ class TokenVerifyResult {
     this.retryAfter,
     this.errorMessage,
     this.isNetworkError = false,
+    this.vadConfig,
+    this.serverTimeUtc,
+    this.estimatedClockOffsetMs,
+    this.roundTripMs,
   });
 
   bool get isTokenRevoked => httpStatus == 401;
@@ -64,6 +73,10 @@ class IngestCallResult {
   final String? reason;
   final String? message;
   final String? lastSeenAt;
+  final VadConfig? vadConfig;
+  final DateTime? serverTimeUtc;
+  final int? estimatedClockOffsetMs;
+  final int? roundTripMs;
 
   const IngestCallResult({
     required this.kind,
@@ -72,6 +85,10 @@ class IngestCallResult {
     this.reason,
     this.message,
     this.lastSeenAt,
+    this.vadConfig,
+    this.serverTimeUtc,
+    this.estimatedClockOffsetMs,
+    this.roundTripMs,
   });
 
   bool get isSuccess =>
@@ -91,14 +108,35 @@ class HallIngestApiClient {
   static const String ingestPath = '/api/hall/ingest';
   static const String verifyPath = '/api/hall/ingest/verify';
   static const Duration defaultTimeout = Duration(seconds: 45);
+  static const int maxClockSyncRttMs = 15000;
+
+  static DateTime _defaultUtcClock() => DateTime.now().toUtc();
 
   final http.Client _httpClient;
   final Duration timeout;
+  final DateTime Function() _clock;
 
   HallIngestApiClient({
     http.Client? httpClient,
     this.timeout = defaultTimeout,
-  }) : _httpClient = httpClient ?? http.Client();
+    DateTime Function()? clock,
+  })  : _httpClient = httpClient ?? http.Client(),
+        _clock = clock ?? _defaultUtcClock;
+
+  /// Оценивает смещение часов `serverTime - deviceTime` (мс) по алгоритму Кристиана
+  /// (середина RTT). Игнорирует аномально долгие ответы (> 15 с) и невалидный RTT.
+  static int? estimateClockOffsetMs({
+    required DateTime requestSentAtUtc,
+    required DateTime responseReceivedAtUtc,
+    required DateTime serverTimeUtc,
+  }) {
+    final sentMs = requestSentAtUtc.toUtc().millisecondsSinceEpoch;
+    final recvMs = responseReceivedAtUtc.toUtc().millisecondsSinceEpoch;
+    final rttMs = recvMs - sentMs;
+    if (rttMs < 0 || rttMs > maxClockSyncRttMs) return null;
+    final midpointMs = sentMs + (rttMs ~/ 2);
+    return serverTimeUtc.toUtc().millisecondsSinceEpoch - midpointMs;
+  }
 
   Uri buildVerifyUri(String serverBaseUrl) {
     final cleanBase = _validateAndTrimBaseUrl(serverBaseUrl);
@@ -132,6 +170,7 @@ class HallIngestApiClient {
         if (sourceId != null && sourceId.trim().isNotEmpty)
           'source_id': sourceId.trim(),
       };
+      final requestSentAtUtc = _clock().toUtc();
       final response = await _httpClient
           .post(
             uri,
@@ -143,9 +182,20 @@ class HallIngestApiClient {
             body: jsonEncode(body),
           )
           .timeout(timeout);
+      final responseReceivedAtUtc = _clock().toUtc();
 
       final parsed = _tryDecodeJsonMap(response.body);
       if (response.statusCode == 200 && parsed?['valid'] == true) {
+        final serverTimeUtc = _tryParseServerTimeUtc(parsed?['server_time_utc']);
+        final rttMs =
+            responseReceivedAtUtc.difference(requestSentAtUtc).inMilliseconds;
+        final clockOffsetMs = serverTimeUtc != null
+            ? estimateClockOffsetMs(
+                requestSentAtUtc: requestSentAtUtc,
+                responseReceivedAtUtc: responseReceivedAtUtc,
+                serverTimeUtc: serverTimeUtc,
+              )
+            : null;
         return TokenVerifyResult(
           valid: true,
           httpStatus: 200,
@@ -159,6 +209,10 @@ class HallIngestApiClient {
           segmentSeconds: (parsed?['segment_seconds'] as num?)?.toInt(),
           autoRegisterSources: parsed?['auto_register_sources'] as bool?,
           sourceStatus: parsed?['source_status'] as String?,
+          vadConfig: VadConfig.tryFromMap(parsed?['vad_settings']),
+          serverTimeUtc: serverTimeUtc,
+          estimatedClockOffsetMs: clockOffsetMs,
+          roundTripMs: rttMs >= 0 ? rttMs : null,
         );
       }
 
@@ -264,9 +318,16 @@ class HallIngestApiClient {
         ),
       );
 
+      final requestSentAtUtc = _clock().toUtc();
       final streamed = await _httpClient.send(req).timeout(timeout);
       final response = await http.Response.fromStream(streamed);
-      return _classifyIngestResponse(response, now: now);
+      final responseReceivedAtUtc = _clock().toUtc();
+      return _classifyIngestResponse(
+        response,
+        now: now,
+        requestSentAtUtc: requestSentAtUtc,
+        responseReceivedAtUtc: responseReceivedAtUtc,
+      );
     } on TimeoutException {
       return const IngestCallResult(
         kind: IngestOutcomeKind.transientNetworkError,
@@ -317,6 +378,7 @@ class HallIngestApiClient {
         'device_meta': meta,
       };
 
+      final requestSentAtUtc = _clock().toUtc();
       final response = await _httpClient
           .post(
             uri,
@@ -328,8 +390,14 @@ class HallIngestApiClient {
             body: jsonEncode(payload),
           )
           .timeout(timeout);
+      final responseReceivedAtUtc = _clock().toUtc();
 
-      return _classifyIngestResponse(response, now: now);
+      return _classifyIngestResponse(
+        response,
+        now: now,
+        requestSentAtUtc: requestSentAtUtc,
+        responseReceivedAtUtc: responseReceivedAtUtc,
+      );
     } on TimeoutException {
       return const IngestCallResult(
         kind: IngestOutcomeKind.transientNetworkError,
@@ -354,10 +422,26 @@ class HallIngestApiClient {
   IngestCallResult _classifyIngestResponse(
     http.Response response, {
     DateTime? now,
+    DateTime? requestSentAtUtc,
+    DateTime? responseReceivedAtUtc,
   }) {
     final code = response.statusCode;
     final parsed = _tryDecodeJsonMap(response.body);
     final lastSeenAt = parsed?['last_seen_at'] as String?;
+    final serverVadConfig = VadConfig.tryFromMap(parsed?['vad_settings']);
+    final serverTimeUtc = _tryParseServerTimeUtc(parsed?['server_time_utc']);
+    final rttMs = (requestSentAtUtc != null && responseReceivedAtUtc != null)
+        ? responseReceivedAtUtc.difference(requestSentAtUtc).inMilliseconds
+        : null;
+    final clockOffsetMs = (serverTimeUtc != null &&
+            requestSentAtUtc != null &&
+            responseReceivedAtUtc != null)
+        ? estimateClockOffsetMs(
+            requestSentAtUtc: requestSentAtUtc,
+            responseReceivedAtUtc: responseReceivedAtUtc,
+            serverTimeUtc: serverTimeUtc,
+          )
+        : null;
 
     if (code == 401) {
       return IngestCallResult(
@@ -398,6 +482,10 @@ class HallIngestApiClient {
           reason: parsed?['reason'] as String? ?? 'quarantined_unsorted',
           message: parsed?['error'] as String? ?? 'Сегмент помещён в карантин.',
           lastSeenAt: lastSeenAt,
+          vadConfig: serverVadConfig,
+          serverTimeUtc: serverTimeUtc,
+          estimatedClockOffsetMs: clockOffsetMs,
+          roundTripMs: rttMs != null && rttMs >= 0 ? rttMs : null,
         );
       }
       if (parsed?['duplicate'] == true) {
@@ -405,12 +493,20 @@ class HallIngestApiClient {
           kind: IngestOutcomeKind.deliveredDuplicate,
           httpStatus: code,
           lastSeenAt: lastSeenAt,
+          vadConfig: serverVadConfig,
+          serverTimeUtc: serverTimeUtc,
+          estimatedClockOffsetMs: clockOffsetMs,
+          roundTripMs: rttMs != null && rttMs >= 0 ? rttMs : null,
         );
       }
       return IngestCallResult(
         kind: IngestOutcomeKind.delivered,
         httpStatus: code,
         lastSeenAt: lastSeenAt,
+        vadConfig: serverVadConfig,
+        serverTimeUtc: serverTimeUtc,
+        estimatedClockOffsetMs: clockOffsetMs,
+        roundTripMs: rttMs != null && rttMs >= 0 ? rttMs : null,
       );
     }
 
@@ -427,6 +523,11 @@ class HallIngestApiClient {
       httpStatus: code,
       message: parsed?['error'] as String? ?? 'Временная ошибка сервера (HTTP $code).',
     );
+  }
+
+  DateTime? _tryParseServerTimeUtc(Object? raw) {
+    if (raw is! String || raw.trim().isEmpty) return null;
+    return DateTime.tryParse(raw.trim())?.toUtc();
   }
 
   Map<String, dynamic>? _tryDecodeJsonMap(String body) {

@@ -279,6 +279,13 @@ export function buildAndStoreHallCallRecord(params: {
   hallMinuteKey?: string;
   hallFormatConflict?: boolean;
   hallFormatConflictWarning?: string;
+  dialogueWindowMeta?: {
+    windowId: string;
+    segmentIds: string[];
+    segmentCount: number;
+    archiveKeys: string[];
+    windowEndedAt: string;
+  };
 }): CallRecord {
   const callId = generateHallCallId();
   const audioUrl = `/api/megafon-ats/record-proxy?callId=${encodeURIComponent(callId)}`;
@@ -347,6 +354,15 @@ export function buildAndStoreHallCallRecord(params: {
           hall_format_conflict: true,
           hall_format_conflict_warning:
             params.hallFormatConflictWarning || HALL_FORMAT_CONFLICT_WARNING,
+        }
+      : {}),
+    ...(params.dialogueWindowMeta
+      ? {
+          hall_dialogue_window_id: params.dialogueWindowMeta.windowId,
+          hall_stitched_segment_ids: params.dialogueWindowMeta.segmentIds,
+          hall_stitched_segment_count: params.dialogueWindowMeta.segmentCount,
+          hall_stitched_archive_keys: params.dialogueWindowMeta.archiveKeys,
+          hall_window_ended_at: params.dialogueWindowMeta.windowEndedAt,
         }
       : {}),
     type: 'incoming',
@@ -464,6 +480,13 @@ export function ingestHallFileWithPairing(params: {
   archiveS3Key?: string;
   nowMs?: number;
   pairWaitMinutes?: number;
+  dialogueWindowMeta?: {
+    windowId: string;
+    segmentIds: string[];
+    segmentCount: number;
+    archiveKeys: string[];
+    windowEndedAt: string;
+  };
   onHallConsent?: (call: CallRecord) => Promise<void> | void;
 }): HallPairIngestResult {
   const cleanFilename = path.basename(params.filename || 'recording.wav');

@@ -51,6 +51,16 @@ export interface AdminHallContractSettings {
   hallIngestMaxSegmentMb: number;
   inboxPrefix: string;
   pendingUnsortedCount?: number;
+  hallVadEnabled?: boolean;
+  hallVadMinRms?: number;
+  hallVadAdaptiveMarginDb?: number;
+  hallVadSilenceStopSec?: number;
+  hallVadPreRollMs?: number;
+  hallVadMaxSegmentSec?: number;
+  hallDialogueWindowEnabled?: boolean;
+  hallDialogueWindowMaxMin?: number;
+  hallDialogueWindowMaxChars?: number;
+  hallDialogueGapSplitSec?: number;
 }
 
 export interface AdminHallsResponse {

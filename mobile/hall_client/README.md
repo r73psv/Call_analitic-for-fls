@@ -7,8 +7,8 @@ Flutter-приложение для круглосуточной фоновой 
 ## 1. Архитектура и изоляция
 
 - **Только 2 серверных маршрута:**
-  1. `POST /api/hall/ingest/verify` — легковесная read-only проверка токена до запуска записи (возвращает `hall_id`, `hall_name`, порог heartbeat и лимит сегмента).
-  2. `POST /api/hall/ingest` — отправка пары `seg_{HHMMSS}_{мс}.wav` + `seg_{HHMMSS}_{мс}.json` (multipart/form-data) и `heartbeat_only: true` в паузах.
+  1. `POST /api/hall/ingest/verify` — легковесная read-only проверка токена до запуска записи (возвращает `hall_id`, `hall_name`, порог heartbeat, лимит сегмента, актуальные `vad_settings` и `server_time_utc`).
+  2. `POST /api/hall/ingest` — отправка пары `seg_{HHMMSS}_{мс}.wav` + `seg_{HHMMSS}_{мс}.json` (multipart/form-data) и `heartbeat_only: true` в паузах (в 2xx-ответах сервер также возвращает `server_time_utc`, а в heartbeat — актуальные `vad_settings`).
 - **Нет S3-ключей и прямых обращений к S3** на устройстве.
 - **Нет обращений к телефонному модулю** (`/api/calls*`, `/api/megafon*`).
 - **Безопасность токена:** `Authorization: Bearer {HALL_TOKEN}` хранится в Android Keystore (`EncryptedSharedPreferences`), маскируется в локальном логе (`[REDACTED]`), а `android:allowBackup="false"` + `data_extraction_rules.xml` исключают выгрузку в Google Backup и ADB backup.
@@ -29,10 +29,20 @@ Flutter-приложение для круглосуточной фоновой 
 
 ---
 
-## 3. Параметры сегментов и офлайн-очереди
+## 3. Параметры сегментов, VAD, синхронизации часов и офлайн-очереди
 
-- **Формат:** WAV PCM 16-bit, 16 000 Гц, 1 канал (mono), сегменты по **60 с** (`≈ 1.92 МБ` на сегмент).
-- **Имена пары:** `seg_{HHMMSS}_{мс}.wav` + `seg_{HHMMSS}_{мс}.json` (UTC).
+- **Формат:** WAV PCM 16-bit, 16 000 Гц, 1 канал (mono), верхний предел сегмента — **60 с** (`≈ 1.92 МБ` на полный сегмент).
+- **Адаптивный VAD (до попадания в очередь):** непрерывный PCM16-поток анализируется по адаптивному RMS-порогу над фоновым шумом; чистая тишина не записывается и не попадает в очередь; начало фразы сохраняется через пре-ролл буфер (~1.5 с); сегмент закрывается по паузе тишины после речи (~4 с) либо принудительно на 60 с при непрерывной речи. Все пороги настраиваются в админке и синхронизируются через `verify` / `heartbeat`. На экране статуса отображается скользящий агрегат «Речь / тишина за последний час».
+- **Имена пары и временные метки:** `seg_{HHMMSS}_{мс}.wav` + `seg_{HHMMSS}_{мс}.json` (UTC). Клиент передаёт точный `started_at` (с учётом пре-ролла) и фактический `duration_sec` из WAV-заголовка; сервер при склейке диалогового окна вычисляет `ended_at = started_at + duration_sec`.
+- **Синхронизация часов устройства с сервером (clock offset):**
+  - При каждом успешном `verify`, `heartbeat_only` и доставке сегмента сервер возвращает `server_time_utc`.
+  - Клиент вычисляет смещение `serverClockOffsetMs = server_time_utc − (t_send + RTT / 2)` (алгоритм Кристиана), сглаживает мелкий сетевой джиттер через EMA (при первом замере или скачке `>= 2 с` применяет сразу), отбрасывает замеры с `RTT > 15 с` и сохраняет `serverClockOffsetMs` в конфигурации.
+  - Перед созданием манифеста и имени файла `started_at` корректируется на `serverClockOffsetMs` (значение `clock_offset_ms` также фиксируется в `client_meta`), поэтому имя файла, манифест и склейка диалоговых окон на сервере согласованы по серверным часам.
+- **Известные ограничения по синхронизации времени:**
+  - Если на устройстве вручную перевели системные часы или произошёл резкий скачок времени **в полностью офлайн-режиме** (до следующего успешного `verify` / `heartbeat` / `ingest`), сегменты этого офлайн-интервала будут записаны со старым сохранённым `serverClockOffsetMs` до восстановления связи.
+  - Уже поставленные в `OfflineSegmentQueue` пары файлов сохраняют свой зафиксированный `started_at` (манифест и имя файла не переписываются задним числом ради целостности `sha256` и контракта).
+  - При асимметричной сетевой задержке остаточная погрешность оценки offset составляет до `RTT / 2` (обычно десятки миллисекунд).
+  - На телефоне в зале рекомендуется оставлять включённой системную автосинхронизацию времени Android («Дата и время сети» / NTP).
 - **Лимит очереди на диске:** **500 сегментов** (`≈ 8.3 часа`, `≈ 960 МБ`).
 - **При переполнении:** удаляются старейшие сегменты по `started_at` с обязательной записью `[queue_overflow_evicted]` в `hall_client.log`.
 - **Доставка:** строго по возрастанию `started_at`; удаление локальной пары только после HTTP `2xx`; локальный реестр доставленных `sha256` защищает от дублей.
@@ -49,7 +59,7 @@ Flutter-приложение для круглосуточной фоновой 
 - **Flutter SDK:** `>= 3.44` (актуальный канал `stable`, проверено на `3.50+`), **Dart:** `>= 3.12`, **JDK 17**, **Android SDK 34+**.
 - **Зависимости и Gradle:** `material_ui: ^1.0.0`, `flutter_foreground_task: ^9.2.1` (явная иконка `@drawable/ic_stat_hall_mic`, `ForegroundServiceTypes.microphone`, `allowAutoRestart: false`), `record: ^7.2.0` (согласованное семейство `record_platform_interface 2.2.0` / `record_linux 2.1.2` / `record_android 2.x`), AGP `9.3.1`, Kotlin `2.4.20`.
 - **Настройки памяти Gradle (`android/gradle.properties`):** `org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g`, `android.enableJetifier=false` (все плагины на AndroidX); флаги `android.builtInKotlin=false` и `android.newDsl=false` оставлены как временное ограничение совместимости с плагинами под AGP 9.
-- **Юнит-тесты (`test/`):** 5 наборов (`manifest_test.dart`, `offline_queue_test.dart`, `backoff_policy_test.dart`, `ingest_client_isolation_test.dart`, `foreground_service_contract_test.dart`).
+- **Юнит-тесты (`test/`):** 6 наборов (`manifest_test.dart`, `offline_queue_test.dart`, `backoff_policy_test.dart`, `ingest_client_isolation_test.dart`, `foreground_service_contract_test.dart`, `vad_segmenter_test.dart`).
 
 ### Локальная сборка
 ```bash

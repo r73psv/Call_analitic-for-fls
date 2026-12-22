@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import '../services/vad_segmenter.dart';
+
 /// Состояния работы мобильного клиента-источника зала.
 enum ClientRuntimeState {
   /// Первый запуск или настройки сброшены.
@@ -59,6 +61,9 @@ class HallClientConfig {
   final bool keepScreenOn;
   final bool autoStartOnBoot;
   final bool recordingDesired;
+  final VadConfig vadConfig;
+  final int serverClockOffsetMs;
+  final String? lastClockSyncAtIso;
 
   const HallClientConfig({
     required this.serverBaseUrl,
@@ -74,6 +79,9 @@ class HallClientConfig {
     this.keepScreenOn = true,
     this.autoStartOnBoot = true,
     this.recordingDesired = false,
+    this.vadConfig = const VadConfig(),
+    this.serverClockOffsetMs = 0,
+    this.lastClockSyncAtIso,
   });
 
   bool get isConfigured =>
@@ -101,6 +109,9 @@ class HallClientConfig {
     bool? keepScreenOn,
     bool? autoStartOnBoot,
     bool? recordingDesired,
+    VadConfig? vadConfig,
+    int? serverClockOffsetMs,
+    String? lastClockSyncAtIso,
   }) {
     return HallClientConfig(
       serverBaseUrl: serverBaseUrl ?? this.serverBaseUrl,
@@ -117,6 +128,9 @@ class HallClientConfig {
       keepScreenOn: keepScreenOn ?? this.keepScreenOn,
       autoStartOnBoot: autoStartOnBoot ?? this.autoStartOnBoot,
       recordingDesired: recordingDesired ?? this.recordingDesired,
+      vadConfig: vadConfig ?? this.vadConfig,
+      serverClockOffsetMs: serverClockOffsetMs ?? this.serverClockOffsetMs,
+      lastClockSyncAtIso: lastClockSyncAtIso ?? this.lastClockSyncAtIso,
     );
   }
 
@@ -134,6 +148,9 @@ class HallClientConfig {
         'keepScreenOn': keepScreenOn,
         'autoStartOnBoot': autoStartOnBoot,
         'recordingDesired': recordingDesired,
+        'vadConfig': vadConfig.toJson(),
+        'serverClockOffsetMs': serverClockOffsetMs,
+        if (lastClockSyncAtIso != null) 'lastClockSyncAtIso': lastClockSyncAtIso,
       };
 
   String toJsonString() => jsonEncode(toJson());
@@ -159,6 +176,9 @@ class HallClientConfig {
       keepScreenOn: json['keepScreenOn'] as bool? ?? true,
       autoStartOnBoot: json['autoStartOnBoot'] as bool? ?? true,
       recordingDesired: json['recordingDesired'] as bool? ?? false,
+      vadConfig: VadConfig.tryFromMap(json['vadConfig']) ?? const VadConfig(),
+      serverClockOffsetMs: (json['serverClockOffsetMs'] as num?)?.toInt() ?? 0,
+      lastClockSyncAtIso: json['lastClockSyncAtIso'] as String?,
     );
   }
 

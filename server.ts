@@ -87,6 +87,7 @@ import {
   releaseExpiredWaitingHallPairs,
 } from './src/routes/hall.js';
 import { runHallInboxPollCycle, getHallInboxPollerState } from './src/services/hallInboxPoller.js';
+import { getHallDialogueWindowSettings } from './src/services/hallVadWindowConfig.js';
 import {
   HALL_MISSING_PAIR_NOTE,
   HALL_NO_SPEECH_STATUS_LABEL,
@@ -8446,9 +8447,12 @@ function releaseExpiredHallPairsNow(): number {
 }
 
 function executeHallInboxPoll() {
+  const initialDb = readDb();
+  const dialogueSettings = getHallDialogueWindowSettings(initialDb.config);
   return runHallInboxPollCycle({
     getDb: readDb,
     persistDb: writeDb,
+    enableDialogueWindowStitching: dialogueSettings.enabled,
     getExistingCalls: () => {
       const db = readDb();
       return Array.isArray(db.calls) ? db.calls : [];
@@ -8501,6 +8505,7 @@ function executeHallInboxPoll() {
         salonId,
         salonTimeZone: resolveReportTimeZone(),
         sourceS3Key: params.sourceS3Key,
+        dialogueWindowMeta: params.dialogueWindowMeta,
         onHallConsent: registerHallSignageConsent,
       });
       return {

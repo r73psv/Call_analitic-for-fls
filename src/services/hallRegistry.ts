@@ -13,6 +13,7 @@ import type {
   HallSourceKind,
   HallSourceRecord,
   HallUnsortedRecord,
+  HallPendingDialogueWindow,
 } from '../types.js';
 export {
   getHallSourceMonitorStatus,
@@ -43,6 +44,7 @@ export interface HallRegistryStoreSlice {
   hallSegments?: HallSegmentSummary[];
   hallUnsorted?: HallUnsortedRecord[];
   hallDailyStats?: HallDailyStatsRecord[];
+  hallPendingDialogueWindows?: HallPendingDialogueWindow[];
 }
 
 export type HallRegistryPersistFn<T extends HallRegistryStoreSlice = HallRegistryStoreSlice> = (

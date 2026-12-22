@@ -4,6 +4,7 @@ import 'package:permission_handler/permission_handler.dart';
 
 import '../models/client_config.dart';
 import '../services/hall_foreground_service.dart';
+import '../services/vad_segmenter.dart';
 import 'pin_dialog.dart';
 import 'setup_screen.dart';
 
@@ -211,6 +212,16 @@ class StatusScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: 12),
 
+                // Индикатор детектора речи (VAD): агрегат «речь / тишина за последний час»
+                _VadHourlyCard(
+                  stats: snap.vadHourlyStats,
+                  vadConfig: cfg?.vadConfig ?? const VadConfig(),
+                  isRecording: snap.state == ClientRuntimeState.recording ||
+                      snap.state == ClientRuntimeState.offlineQueueing ||
+                      snap.state == ClientRuntimeState.rateLimited,
+                ),
+                const SizedBox(height: 12),
+
                 // Паспорт подключения (без токена и без S3!)
                 Card(
                   child: Padding(
@@ -223,7 +234,9 @@ class StatusScreen extends StatelessWidget {
                         _InfoRow('Сервер', cfg?.normalizedBaseUrl ?? '—'),
                         _InfoRow(
                           'Формат',
-                          'WAV 16 kHz mono • ${cfg?.segmentSeconds ?? 60} с',
+                          cfg?.vadConfig.enabled ?? true
+                              ? 'WAV 16 kHz mono • VAD (до ${cfg?.vadConfig.maxSegmentSec ?? 60} с)'
+                              : 'WAV 16 kHz mono • ${cfg?.segmentSeconds ?? 60} с',
                         ),
                         _InfoRow(
                           'Последний контакт',
@@ -471,6 +484,140 @@ class _InfoRow extends StatelessWidget {
           ),
           Expanded(child: Text(value)),
         ],
+      ),
+    );
+  }
+}
+
+class _VadHourlyCard extends StatelessWidget {
+  final VadHourlyStats stats;
+  final VadConfig vadConfig;
+  final bool isRecording;
+
+  const _VadHourlyCard({
+    required this.stats,
+    required this.vadConfig,
+    required this.isRecording,
+  });
+
+  String _formatDurationMinSec(double seconds) {
+    final totalSec = seconds.round();
+    final mins = totalSec ~/ 60;
+    final secs = totalSec % 60;
+    if (mins == 0) return '$secs с';
+    return '$mins мин ${secs.toString().padLeft(2, '0')} с';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final speechRatio = stats.hasSamples
+        ? (stats.speechSeconds / stats.totalSeconds).clamp(0.0, 1.0)
+        : 0.0;
+    final liveLabel = !isRecording
+        ? 'Не активен'
+        : (stats.isSpeechNow ? 'Идёт речь' : 'Тишина');
+    final liveColor = !isRecording
+        ? Colors.grey.shade700
+        : (stats.isSpeechNow ? Colors.green.shade800 : Colors.blueGrey.shade700);
+    final liveBg = !isRecording
+        ? Colors.grey.shade200
+        : (stats.isSpeechNow ? Colors.green.shade100 : Colors.blueGrey.shade50);
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.graphic_eq,
+                  size: 20,
+                  color: Theme.of(context).colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Речь / тишина за последний час',
+                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: liveBg,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    liveLabel,
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: liveColor,
+                          fontWeight: FontWeight.w700,
+                        ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: LinearProgressIndicator(
+                value: speechRatio,
+                minHeight: 8,
+                backgroundColor: Colors.grey.shade300,
+                valueColor: AlwaysStoppedAnimation<Color>(
+                  Colors.green.shade600,
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  stats.hasSamples
+                      ? 'Речь: ${stats.speechPercent}% (${_formatDurationMinSec(stats.speechSeconds)})'
+                      : 'Речь: ожидание данных',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                        color: Colors.green.shade900,
+                      ),
+                ),
+                Text(
+                  stats.hasSamples
+                      ? 'Тишина: ${stats.silencePercent}% (${_formatDurationMinSec(stats.silenceSeconds)})'
+                      : 'Тишина: —',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Colors.grey.shade700,
+                      ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Сегментов речи за час: ${stats.emittedSegmentsLastHour} • '
+              'Уровень: ${stats.currentRmsDb.toStringAsFixed(0)} dBFS '
+              '(порог ${stats.effectiveThresholdDb.toStringAsFixed(0)} dBFS)',
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: Colors.grey.shade700,
+                  ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              vadConfig.enabled
+                  ? 'VAD: пауза ${vadConfig.silenceStopSec.toStringAsFixed(1)} с • '
+                      'пре-ролл ${(vadConfig.preRollMs / 1000).toStringAsFixed(1)} с • '
+                      'макс. ${vadConfig.maxSegmentSec} с'
+                  : 'VAD отключён администратором (запись по таймеру ${vadConfig.maxSegmentSec} с)',
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: Colors.grey.shade600,
+                  ),
+            ),
+          ],
+        ),
       ),
     );
   }

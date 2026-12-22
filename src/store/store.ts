@@ -21,6 +21,7 @@ import {
   HallSegmentSummary,
   HallUnsortedRecord,
   HallDailyStatsRecord,
+  HallPendingDialogueWindow,
 } from '../types.js';
 import { getInitialUsers } from './user-store.js';
 import { readConsentStoreSync, setConsentStoreDirect } from './consent-store.js';
@@ -48,6 +49,7 @@ export interface AppDatabase {
   hallSegments?: HallSegmentSummary[];
   hallUnsorted?: HallUnsortedRecord[];
   hallDailyStats?: HallDailyStatsRecord[];
+  hallPendingDialogueWindows?: HallPendingDialogueWindow[];
 }
 
 export function getDefaultConfig(): SystemConfig {
