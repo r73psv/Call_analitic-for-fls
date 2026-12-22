@@ -11,6 +11,21 @@ import 'package:hall_recorder_client/services/offline_segment_queue.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
+http.Response _jsonUtf8Response(
+  Map<String, dynamic> payload,
+  int statusCode, {
+  Map<String, String> extraHeaders = const {},
+}) {
+  return http.Response.bytes(
+    utf8.encode(jsonEncode(payload)),
+    statusCode,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      ...extraHeaders,
+    },
+  );
+}
+
 void main() {
   group('HallIngestApiClient protocol & strict isolation', () {
     final recordedUris = <Uri>[];
@@ -24,8 +39,8 @@ void main() {
         recordedUris.add(req.url);
         expect(req.headers['authorization'] ?? req.headers['Authorization'],
             equals('Bearer htok_test_valid'));
-        return http.Response(
-          jsonEncode({
+        return _jsonUtf8Response(
+          {
             'ok': true,
             'valid': true,
             'hall_id': 'hall1',
@@ -36,7 +51,7 @@ void main() {
             'segment_seconds': 60,
             'auto_register_sources': true,
             'source_status': 'will_auto_register',
-          }),
+          },
           200,
         );
       });
@@ -59,21 +74,21 @@ void main() {
       final mockHttp = MockClient((req) async {
         recordedUris.add(req.url);
         if (mode == '401') {
-          return http.Response(jsonEncode({'ok': false, 'error': 'Revoked'}), 401);
+          return _jsonUtf8Response({'ok': false, 'error': 'Revoked'}, 401);
         }
         if (mode == '429') {
-          return http.Response(
-            jsonEncode({'ok': false, 'error': 'Rate limit'}),
+          return _jsonUtf8Response(
+            {'ok': false, 'error': 'Rate limit'},
             429,
-            headers: {'retry-after': '75'},
+            extraHeaders: {'retry-after': '75'},
           );
         }
-        return http.Response(
-          jsonEncode({
+        return _jsonUtf8Response(
+          {
             'ok': true,
             'status': 'heartbeat_ok',
             'last_seen_at': '2026-12-21T12:00:00.000Z',
-          }),
+          },
           200,
         );
       });
@@ -148,8 +163,8 @@ void main() {
           recordedUris.add(req.url);
           expect(req.method, equals('POST'));
           expect(req.url.path, equals('/api/hall/ingest'));
-          return http.Response(
-            jsonEncode({'ok': true, 'accepted': true, 'status': 'accepted'}),
+          return _jsonUtf8Response(
+            {'ok': true, 'accepted': true, 'status': 'accepted'},
             202,
           );
         });
