@@ -1,6 +1,6 @@
 # ТЕХНИЧЕСКАЯ АРХИТЕКТУРА И ОПИСАНИЕ СИСТЕМЫ
 ## Интеллектуальная система речевой аналитики и контроля качества звонков («Fashion Look Studio» / «LIQ28»)
-*(Версия 3.1 • Телефония + Универсальный зальный модуль • GigaASR / Yandex SpeechKit / T-Bank VoiceKit • Сбер GigaChat Ultra + Repair + Verifier • МегаФон ВАТС • 152-ФЗ РФ)*
+*(Версия 3.2 • Телефония + Универсальный зальный модуль + Мобильный Android-клиент • GigaASR / Yandex SpeechKit / T-Bank VoiceKit • Сбер GigaChat Ultra + Repair + Verifier • МегаФон ВАТС • 152-ФЗ РФ)*
 
 ---
 
@@ -36,6 +36,7 @@
 | **Оповещения VK** | VK REST API (`vkMessageFormatter.ts`, `vkDailyReport.ts`) | Карточки звонков с обязательным кратким пересказом диалога + ежедневная сводка KPI после 21:00 |
 | **Интеграция CRM** | YClients API (`yclients.ts`) — строго Read-Only | Только чтение списка мастеров салона (логин + пароль + Partner Token), запись в CRM отключена |
 | **Контейнеризация** | Docker (Multi-stage build) + dumb-init | Изолированная производственная среда с безопасным PID 1 процессом |
+| **Мобильный клиент зала** | Flutter `>= 3.44` / Dart `>= 3.12` / Android APK | Стационарный Android-источник 24/7 (`flutter_foreground_task`, `record ^7.2.0`, `material_ui`, Android Keystore, GitHub Actions CI) |
 
 ---
 
@@ -103,14 +104,22 @@
 │       ├── hallMonitoring.ts      # Единая функция статуса getHallSourceMonitorStatus (online/silent/never_seen/disabled)
 │       ├── hallInboxPoller.ts     # Поллер S3 hall-inbox/ (новый контракт + совместимость legacy)
 │       └── hallClientTemplates.ts # Генератор конфигов и PowerShell/Android/iOS шаблонов без S3-ключей
+├── .github/workflows/
+│   └── build-hall-client-apk.yml        # CI-сборка APK: flutter analyze, 4 набора Dart-тестов, release/sideload APK
+├── mobile/hall_client/                  # Мобильный Android-клиент зала (Шаг 11, Flutter/Dart)
+│   ├── pubspec.yaml                     # Зависимости (record ^7.2.0, flutter_foreground_task, material_ui и др.)
+│   ├── lib/                             # Foreground Service, офлайн-очередь (500 сегм.), Keystore, PIN, Audio Focus
+│   ├── android/                         # AndroidManifest, BootCompletedReceiver, Gradle (AGP 9.3.1, -Xmx4g, no Jetifier)
+│   ├── test/                            # 4 набора юнит-тестов (manifest, offline_queue, backoff_policy, ingest_isolation)
+│   └── README.md                        # Инструкция сборки APK, подготовки телефона и чек-лист приёмки
 ├── scripts/
 │   ├── hall-thin-client.ps1             # Многозальный PowerShell-клиент (USB-донглы / Радио-RX)
 │   └── hall-client.config.example.json  # Пример конфигурации ПК-клиента (без секретов)
 ├── docs/
 │   └── HALL_RECORDING_MODULE.md         # Краткое руководство и справочник контракта зального модуля
-├── USER_GUIDE.md                  # Пользовательское руководство v3.1
-├── ENV_VARIABLES.md               # Актуальный реестр переменных окружения (синхронизирован с .env.example и Dockerfile)
-└── TECHNICAL_DOCUMENTATION.md     # Настоящий документ (техническая архитектура системы v3.1)
+├── USER_GUIDE.md                  # Пользовательское руководство v3.2
+├── ENV_VARIABLES.md               # Актуальный реестр переменных окружения (синхронизирован с .env.example, Dockerfile и CI)
+└── TECHNICAL_DOCUMENTATION.md     # Настоящий документ (техническая архитектура системы v3.2)
 ```
 
 ---
@@ -625,9 +634,10 @@ hall-inbox/{hall_id}/{YYYYMMDD}/{source_id}/seg_{HHMMSS}_{мс}.json
 - Для стандартного PCM WAV реализован быстрый разбор RIFF/WAVE-заголовка в памяти с fallback на `ffprobe` для сжатых форматов.
 - Нормализованный файл записывается в отдельный ключ `hall-inbox/processing/{hall_id}/{YYYYMMDD}/{source_id}/{stem}.norm.wav`; оригинал в `hall-inbox/` сохраняется нетронутым до успешного шифрования (AES-256-GCM) в архив и постановки в очередь ASR.
 
-### 13.6. Эндпоинт тонких клиентов `POST /api/hall/ingest` (`src/services/hallIngestService.ts`, `src/routes/hall.ts`)
+### 13.6. Эндпоинты тонких клиентов `POST /api/hall/ingest` и `GET/POST /api/hall/ingest/verify` (`src/services/hallIngestService.ts`, `src/routes/hall.ts`)
 - **Авторизация:** `Authorization: Bearer {HALL_TOKEN}` (или `x-hall-token`). Проверка constant-time (`scrypt` + `timingSafeEqual`), токен никогда не логируется. На неверные попытки действует rate-limiter с экспоненциальной блокировкой и заголовком `Retry-After`.
-- **Валидация входа:** проверка `content-type` (аудио MIME для `multipart/form-data`, `application/json` для `heartbeat_only`) и лимита размера `hallIngestMaxSegmentMb` (по умолчанию 50 МБ, HTTP `413` при превышении).
+- **Легковесная проверка токена (`GET/POST /api/hall/ingest/verify`):** read-only эндпоинт для первичной настройки клиента до начала записи (не мутирует реестр и S3, разделяет rate-limit с `/api/hall/ingest`); возвращает `hall_id`, `hall_name`, `heartbeat_timeout_minutes`, `recommended_heartbeat_sec`, `max_segment_mb`, `segment_seconds`, `auto_register_sources` и статус источника.
+- **Валидация входа и парного манифеста:** проверка `content-type` (аудио MIME для `multipart/form-data`, `application/json` для `heartbeat_only`), лимита размера `hallIngestMaxSegmentMb` (по умолчанию 50 МБ, HTTP `413` при превышении) и алиасов `source_kind` (`android` / `phone_android`, `ios` / `phone_ios`). При передаче парного файла `manifest` сервер сверяет `sha256`, `size_bytes`, `duration_sec`, `started_at`, `hall_id`, `source_id` с фактически принятым WAV-файлом и отправляет несовпадения в `_unsorted/`.
 - **Саморегистрация:** управляется флагом `auto_register_sources` зала — при `true` неизвестный `source_id` создаётся автоматически, при `false` сегмент уходит в `_unsorted/` (`unknown_source`) до решения администратора.
 - **Heartbeat в паузах:** JSON-запрос с `heartbeat_only: true` обновляет `last_seen_at` без загрузки аудио, сохраняя статус источника `online` в паузах записи.
 
@@ -651,4 +661,13 @@ hall-inbox/{hall_id}/{YYYYMMDD}/{source_id}/seg_{HHMMSS}_{мс}.json
 - В рантайм-стадии `Dockerfile` (`node:22-alpine`) устанавливается `ffmpeg` и при сборке проверяется наличие обеих утилит (`ffmpeg -version` и `ffprobe -version`), собирается `dist/server.cjs`, настроен `HEALTHCHECK`, порт `3000` (`0.0.0.0`) и `VOLUME ["/app/data", ...]`.
 - В `Dockerfile` применяется только явное выборочное копирование исходников, а `.dockerignore` исключает `.env*`, `data/`, `keys/`, `*.enc`, `*.pem`, `*.key`, `data-store*.json` — секреты и рабочая база в образ не попадают.
 - Подробный справочник контракта и таблица расшифровки причин `_unsorted/` также вынесены в `docs/HALL_RECORDING_MODULE.md`.
+
+### 13.10. Мобильный клиент-источник зала (`mobile/hall_client/`, Шаг 11 — Android-first)
+- **Назначение и строгая изоляция:** стационарное Flutter-приложение для круглосуточной фоновой записи 60-сек WAV-сегментов (16 kHz mono PCM) на Android-телефоне в зале. Общается исключительно с `POST /api/hall/ingest/verify` и `POST /api/hall/ingest` — прямых S3-ключей, S3-запросов и телефонных маршрутов (`/api/calls*`, `/api/megafon*`) в клиенте нет (проверяется автотестом `hallMobileClientStep11.test.ts` и Dart-тестом `ingest_client_isolation_test.dart`).
+- **Фоновая работа 24/7 и автозапуск:** постоянный Android Foreground Service (`flutter_foreground_task`, `foregroundServiceType="microphone"`, уведомление «Идёт запись зала [название]» без кнопок остановки), сторожевой watchdog-перезапуск, `WakelockPlus`, отключение оптимизации батареи и нативный `BootCompletedReceiver` (`BOOT_COMPLETED` / `QUICKBOOT_POWERON` / `MY_PACKAGE_REPLACED`).
+- **Конкурирующее аудио (`AudioFocusPolicy` — `pause_with_clean_cut_and_heartbeat`):** краткий ducking (подсказки навигатора, уведомления) не прерывает сегмент; при эксклюзивной потере аудиофокуса (звонок) текущий сегмент корректно финализируется и ставится в очередь, клиент держит `heartbeat_only: true` и автоматически возобновляет запись после возврата фокуса.
+- **Локальная подготовка и офлайн-очередь (`OfflineSegmentQueue`):** честный расчёт `sha256`, `size_bytes`, `duration_sec`, `started_at` на клиенте; пары `seg_{HHMMSS}_{мс}.wav` + `.json`; лимит очереди **500 сегментов** (`≈ 8.3 ч`), при переполнении вытесняются старейшие с записью `[queue_overflow_evicted]`; доставка строго по возрастанию `started_at`; обработка `401` (немедленный стоп + экран отзыва токена), `429` (строго по `Retry-After`) и сетевых сбоев (экспоненциальный backoff с джиттером).
+- **Безопасность на устройстве:** токен зала и salted SHA-256 PIN-кода остановки хранятся в Android Keystore (`EncryptedSharedPreferences`), токен маскируется в логах (`[REDACTED]`), а `android:allowBackup="false"` + `data_extraction_rules.xml` запрещают резервное копирование в облако/ADB.
+- **CI-сборка APK (`.github/workflows/build-hall-client-apk.yml`):** Flutter `>= 3.44` (`stable` 3.50+), `material_ui`, `record: ^7.2.0` (согласованное семейство `record_platform_interface 2.2.0` / `record_linux 2.1.2` / `record_android 2.x`), AGP `9.3.1`, Kotlin `2.4.20`, `org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g`, `android.enableJetifier=false` (известное ограничение: `android.builtInKotlin=false` / `android.newDsl=false`). Прогоняет `flutter analyze`, 4 набора Dart-тестов и собирает `hall-client-android-v1.0.0.apk` (боевая подпись через GitHub Secrets `HALL_APK_KEYSTORE_*` либо автоматический debug-key fallback для sideload-установки). Подробности и чек-лист приёмки — в `mobile/hall_client/README.md`.
+
 

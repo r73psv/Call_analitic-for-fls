@@ -81,10 +81,10 @@ export function UserGuide({ salonName = DEFAULT_SALON_NAME }: UserGuideProps) {
         <div className="mt-6 p-3 rounded-xl bg-purple-50/70 border border-purple-200 text-purple-900 text-[11px] space-y-1.5">
           <div className="font-bold flex items-center gap-1.5">
             <Sparkles className="w-3.5 h-3.5 text-purple-600" />
-            <span>AI CallQA v3.1</span>
+            <span>AI CallQA v3.2</span>
           </div>
           <p className="leading-snug text-purple-800">
-            Телефония + Зальный модуль • GigaChat:Ultra + Verifier • GigaASR / SpeechKit / VoiceKit • 152-ФЗ РФ.
+            Телефония + Зальный модуль + Android-клиент • GigaChat:Ultra + Verifier • GigaASR / SpeechKit / VoiceKit • 152-ФЗ РФ.
           </p>
         </div>
       </div>
@@ -134,12 +134,13 @@ export function UserGuide({ salonName = DEFAULT_SALON_NAME }: UserGuideProps) {
             <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4 space-y-2 text-xs text-blue-950">
               <h4 className="font-bold flex items-center gap-1.5 text-blue-900">
                 <Check className="w-4 h-4 text-blue-600" />
-                Ключевые преимущества обновлённой версии 3.0:
+                Ключевые преимущества актуальной версии 3.2:
               </h4>
               <ul className="list-disc list-inside space-y-1 text-slate-700 leading-relaxed pl-1">
                 <li>100% охват входящих и исходящих звонков (включая подтверждения записи и обзвоны) без ложных штрафов на коротких/справочных вызовах;</li>
                 <li>Двухпроходная проверка фактов и цитат (Verifier) исключает галлюцинации и некорректную привязку реплик;</li>
                 <li>Ежедневная автоматическая сводка основных KPI в VK после 21:00 и обязательный краткий пересказ диалога в каждом уведомлении VK;</li>
+                <li>Изолированный зальный модуль и круглосуточный мобильный Android-клиент (APK) с офлайн-очередью, Keystore и PIN-защитой без выдачи S3-ключей;</li>
                 <li>Строгое соответствие закону № 152-ФЗ РФ: маскирование номеров, шифрование AES-256-GCM, пакетная синхронизация и архивация в S3.</li>
               </ul>
             </div>
@@ -632,9 +633,21 @@ export function UserGuide({ salonName = DEFAULT_SALON_NAME }: UserGuideProps) {
               </div>
             </div>
 
+            <div className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/30 space-y-2 text-xs">
+              <div className="font-bold text-emerald-950">
+                5. Мобильный Android-клиент зала (APK, круглосуточная запись 24/7)
+              </div>
+              <ul className="list-disc list-inside space-y-1 text-slate-700 pl-1 leading-relaxed">
+                <li><strong>Установка и проверка токена:</strong> APK (<code>hall-client-android-v1.0.0.apk</code>) ставится в обход стора; выдайте права на микрофон, уведомления и отключите оптимизацию батареи. Перед стартом токен проверяется через <code>POST /api/hall/ingest/verify</code> и сохраняется в Android Keystore (<code>allowBackup=false</code>).</li>
+                <li><strong>Работа 24/7 и защита от остановки:</strong> пишет 60-сек WAV 16 kHz mono в Foreground Service («Идёт запись зала [название]» без кнопок остановки в шторке), остановка и настройки защищены PIN-кодом, автозапуск работает после перезагрузки телефона.</li>
+                <li><strong>Офлайн-очередь и звонки:</strong> локальный буфер хранит до <strong>500 сегментов</strong> (≈ 8.3 ч) и досылает по порядку при возврате сети; при входящем звонке текущий сегмент аккуратно закрывается, держится <code>heartbeat_only</code> и запись возобновляется после звонка; при отзыве токена (HTTP 401) запись сразу останавливается с экраном замены токена.</li>
+              </ul>
+            </div>
+
             <div className="p-3.5 rounded-xl border border-indigo-100 bg-indigo-50/40 text-xs text-indigo-950">
-              Полный справочник контракта путей S3, схемы <code>manifest.json</code> и расшифровка всех причин карантина приведены в файле{' '}
-              <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">docs/HALL_RECORDING_MODULE.md</code>.
+              Полный справочник контракта путей S3, схемы <code>manifest.json</code> и причин карантина приведён в{' '}
+              <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">docs/HALL_RECORDING_MODULE.md</code>, а инструкция сборки APK и чек-лист приёмки Android-клиента — в{' '}
+              <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">mobile/hall_client/README.md</code>.
             </div>
           </div>
         )}
@@ -658,10 +671,10 @@ export function UserGuide({ salonName = DEFAULT_SALON_NAME }: UserGuideProps) {
 
             <div className="p-4 rounded-xl border border-indigo-100 bg-indigo-50/40 text-xs text-indigo-900 space-y-2">
               <p className="font-semibold text-indigo-950">
-                Полный технический паспорт системы сохранён в файле <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">TECHNICAL_DOCUMENTATION.md</code>, реестр переменных — в <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">ENV_VARIABLES.md</code>, а контракт зального модуля — в <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">docs/HALL_RECORDING_MODULE.md</code>.
+                Полный технический паспорт системы сохранён в файле <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">TECHNICAL_DOCUMENTATION.md</code>, реестр переменных и CI-секретов — в <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">ENV_VARIABLES.md</code>, контракт зального модуля — в <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">docs/HALL_RECORDING_MODULE.md</code>, а документация мобильного Android-клиента — в <code className="bg-white px-1.5 py-0.5 rounded border border-indigo-200 font-mono">mobile/hall_client/README.md</code>.
               </p>
               <p className="text-slate-600 leading-relaxed">
-                Ниже приведена актуальная сводка по технологическому стеку, интеграциям и многоступенчатому конвейеру анализа звонков версии 3.1.
+                Ниже приведена актуальная сводка по технологическому стеку, интеграциям и многоступенчатому конвейеру анализа звонков версии 3.2.
               </p>
             </div>
 
@@ -673,6 +686,7 @@ export function UserGuide({ salonName = DEFAULT_SALON_NAME }: UserGuideProps) {
                 <ul className="text-slate-600 space-y-1 list-disc pl-4 leading-relaxed">
                   <li><strong>Frontend:</strong> React 19, TypeScript, Tailwind CSS, Lucide React, Recharts, Vite.</li>
                   <li><strong>Backend:</strong> Node.js 22, Express, TypeScript, esbuild (bundle <code>dist/server.cjs</code>), node-cron.</li>
+                  <li><strong>Мобильный клиент зала (Android APK):</strong> Flutter <code>&gt;= 3.44</code>, <code>record ^7.2.0</code>, <code>flutter_foreground_task</code>, Android Keystore, CI-сборка в GitHub Actions.</li>
                   <li><strong>Распознавание речи (STT):</strong> GigaASR / GigaAM v3 (Cloud.ru), Yandex SpeechKit, T-Bank VoiceKit (с очередью и ретраями).</li>
                   <li><strong>Нейросеть (LLM):</strong> Сбер GigaChat (<code>Ultra</code> по умолчанию, <code>Max</code>/<code>Pro</code>/<code>Lite</code>) через сертификаты Минцифры РФ.</li>
                   <li><strong>Безопасность:</strong> AES-256-GCM шифрование БД, маскирование 152-ФЗ, журнал согласий и аудита.</li>
@@ -697,7 +711,7 @@ export function UserGuide({ salonName = DEFAULT_SALON_NAME }: UserGuideProps) {
 
             <div className="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2 shadow-3xs text-xs">
               <span className="font-bold text-slate-900 flex items-center gap-1.5">
-                <Sparkles className="w-4 h-4 text-purple-600" /> Конвейер обработки звонка (v3.0)
+                <Sparkles className="w-4 h-4 text-purple-600" /> Конвейер обработки звонка (v3.2)
               </span>
               <ol className="text-slate-600 space-y-1.5 list-decimal pl-4 leading-relaxed">
                 <li><strong>Приём и скачивание MP3:</strong> дедупликация по ID, загрузка аудиозаписи с медиасервера МегаФон.</li>

@@ -45,13 +45,25 @@ Flutter-приложение для круглосуточной фоновой 
 
 ## 4. Сборка APK и установка в обход стора
 
-### Локальная сборка (требуется Flutter >= 3.22, JDK 17, Android SDK 34)
+### Требования и стек сборки
+- **Flutter SDK:** `>= 3.44` (актуальный канал `stable`, проверено на `3.50+`), **Dart:** `>= 3.12`, **JDK 17**, **Android SDK 34+**.
+- **Зависимости и Gradle:** `material_ui: ^1.0.0`, `record: ^7.2.0` (согласованное семейство `record_platform_interface 2.2.0` / `record_linux 2.1.2` / `record_android 2.x`), AGP `9.3.1`, Kotlin `2.4.20`.
+- **Настройки памяти Gradle (`android/gradle.properties`):** `org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g`, `android.enableJetifier=false` (все плагины на AndroidX); флаги `android.builtInKotlin=false` и `android.newDsl=false` оставлены как временное ограничение совместимости с плагинами под AGP 9.
+- **Юнит-тесты (`test/`):** 4 набора (`manifest_test.dart`, `offline_queue_test.dart`, `backoff_policy_test.dart`, `ingest_client_isolation_test.dart`).
+
+### Локальная сборка
 ```bash
 cd mobile/hall_client
 chmod +x scripts/build_apk.sh
 ./scripts/build_apk.sh
 ```
-Для автоматической сборки в GitHub Actions используйте workflow `.github/workflows/build-hall-client-apk.yml` (артефакт `hall-client-android-v1.0.0.apk`).
+
+### Автоматическая сборка в GitHub Actions
+Workflow `.github/workflows/build-hall-client-apk.yml` выполняет `flutter pub get` → `flutter analyze` → `flutter test` → `flutter build apk --release` и публикует артефакт **`hall-client-android-v1.0.0.apk`** (с опциональным входным параметром `default_server_url` для предзаполнения адреса сервера).
+
+Подпись release APK:
+- **Боевая подпись (GitHub Secrets):** задайте все 4 секрета `HALL_APK_KEYSTORE_BASE64`, `HALL_APK_KEYSTORE_PASSWORD`, `HALL_APK_KEY_ALIAS`, `HALL_APK_KEY_PASSWORD` (при неполном наборе сборка завершается с ошибкой).
+- **Sideload-сборка без секретов:** если `HALL_APK_KEYSTORE_BASE64` не задан, `android/app/build.gradle` автоматически использует debug-ключ, пригодный для прямой установки APK в обход стора.
 
 ### Подготовка телефона в зале
 1. Разрешите установку APK из неизвестных источников и установите `hall-client-android-v1.0.0.apk`.
