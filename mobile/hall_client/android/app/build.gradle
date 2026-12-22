@@ -24,7 +24,7 @@ if (flutterVersionName == null) {
 
 android {
     namespace = "ru.fashionlook.hallclient"
-    compileSdk = 34
+    compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
@@ -39,28 +39,46 @@ android {
     defaultConfig {
         applicationId = "ru.fashionlook.hallclient"
         minSdk = 26
-        targetSdk = 34
+        targetSdk = flutter.targetSdkVersion
         versionCode = flutterVersionCode.toInteger()
         versionName = flutterVersionName
     }
 
+    def releaseStorePath = System.getenv("HALL_APK_KEYSTORE_PATH")
+    def releaseStorePassword = System.getenv("HALL_APK_KEYSTORE_PASSWORD")
+    def releaseKeyAlias = System.getenv("HALL_APK_KEY_ALIAS")
+    def releaseKeyPassword = System.getenv("HALL_APK_KEY_PASSWORD")
+    def hasReleaseStorePath = releaseStorePath != null && !releaseStorePath.trim().isEmpty()
+
+    if (hasReleaseStorePath) {
+        if (!file(releaseStorePath).exists()) {
+            throw new GradleException("Release signing error: HALL_APK_KEYSTORE_PATH does not exist: ${releaseStorePath}")
+        }
+        if (!releaseStorePassword || !releaseKeyAlias || !releaseKeyPassword) {
+            throw new GradleException("Release signing error: set HALL_APK_KEYSTORE_PASSWORD, HALL_APK_KEY_ALIAS, and HALL_APK_KEY_PASSWORD together with HALL_APK_KEYSTORE_PATH.")
+        }
+    }
+
     signingConfigs {
         release {
-            def storePath = System.getenv("HALL_APK_KEYSTORE_PATH")
-            if (storePath != null && !storePath.isEmpty()) {
-                storeFile file(storePath)
-                storePassword System.getenv("HALL_APK_KEYSTORE_PASSWORD")
-                keyAlias System.getenv("HALL_APK_KEY_ALIAS")
-                keyPassword System.getenv("HALL_APK_KEY_PASSWORD")
+            if (hasReleaseStorePath) {
+                storeFile file(releaseStorePath)
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
             }
         }
     }
 
     buildTypes {
         release {
-            def hasReleaseKey = System.getenv("HALL_APK_KEYSTORE_PATH") != null &&
-                !System.getenv("HALL_APK_KEYSTORE_PATH").isEmpty()
-            signingConfig = hasReleaseKey ? signingConfigs.release : signingConfigs.debug
+            if (hasReleaseStorePath) {
+                println("[hall_client] Signing release APK with configured release keystore.")
+                signingConfig = signingConfigs.release
+            } else {
+                println("[hall_client] HALL_APK_KEYSTORE_PATH is not set -> falling back to debug signing for sideload APK.")
+                signingConfig = signingConfigs.debug
+            }
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'

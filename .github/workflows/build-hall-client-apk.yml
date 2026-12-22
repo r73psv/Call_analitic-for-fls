@@ -35,6 +35,9 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Print Flutter version
+        run: flutter --version
+
       - name: Install Dart dependencies
         run: flutter pub get
 
@@ -44,16 +47,60 @@ jobs:
       - name: Run Dart unit tests
         run: flutter test
 
+      - name: Ensure Gradle wrapper matches installed Flutter SDK
+        run: |
+          if [ ! -f android/gradlew ] || [ ! -f android/gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "Generating Gradle wrapper from installed Flutter SDK template..."
+            rm -rf /tmp/flutter_wrapper_tpl
+            flutter create --platforms=android --no-pub /tmp/flutter_wrapper_tpl >/dev/null
+            mkdir -p android/gradle/wrapper
+            cp /tmp/flutter_wrapper_tpl/android/gradlew android/gradlew
+            cp /tmp/flutter_wrapper_tpl/android/gradlew.bat android/gradlew.bat
+            cp /tmp/flutter_wrapper_tpl/android/gradle/wrapper/gradle-wrapper.jar android/gradle/wrapper/gradle-wrapper.jar
+            if [ ! -f android/gradle/wrapper/gradle-wrapper.properties ]; then
+              cp /tmp/flutter_wrapper_tpl/android/gradle/wrapper/gradle-wrapper.properties android/gradle/wrapper/gradle-wrapper.properties
+            fi
+            rm -rf /tmp/flutter_wrapper_tpl
+          fi
+          chmod +x android/gradlew
+
       - name: Build Android Release APK
         env:
           DEFAULT_SERVER_URL: ${{ inputs.default_server_url }}
+          HALL_APK_KEYSTORE_BASE64: ${{ secrets.HALL_APK_KEYSTORE_BASE64 }}
+          HALL_APK_KEYSTORE_PASSWORD: ${{ secrets.HALL_APK_KEYSTORE_PASSWORD }}
+          HALL_APK_KEY_ALIAS: ${{ secrets.HALL_APK_KEY_ALIAS }}
+          HALL_APK_KEY_PASSWORD: ${{ secrets.HALL_APK_KEY_PASSWORD }}
         run: |
+          KEYSTORE_TMP=""
+          if [ -n "$HALL_APK_KEYSTORE_BASE64" ]; then
+            if [ -z "$HALL_APK_KEYSTORE_PASSWORD" ] || [ -z "$HALL_APK_KEY_ALIAS" ] || [ -z "$HALL_APK_KEY_PASSWORD" ]; then
+              echo "::error::Release signing secrets incomplete: HALL_APK_KEYSTORE_BASE64 is set, but HALL_APK_KEYSTORE_PASSWORD, HALL_APK_KEY_ALIAS, or HALL_APK_KEY_PASSWORD is missing."
+              exit 1
+            fi
+            KEYSTORE_TMP="/tmp/hall-client-release.jks"
+            echo "$HALL_APK_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_TMP"
+            export HALL_APK_KEYSTORE_PATH="$KEYSTORE_TMP"
+            echo "Signing mode: release keystore (from GitHub Secrets)."
+          else
+            echo "Signing mode: debug-key fallback (no HALL_APK_KEYSTORE_BASE64 secret configured; suitable for sideload APK)."
+          fi
+
           if [ -n "$DEFAULT_SERVER_URL" ]; then
             flutter build apk --release --dart-define=DEFAULT_SERVER_URL="$DEFAULT_SERVER_URL"
           else
             flutter build apk --release
           fi
+
+          if [ -n "$KEYSTORE_TMP" ] && [ -f "$KEYSTORE_TMP" ]; then
+            rm -f "$KEYSTORE_TMP"
+          fi
+
           cp build/app/outputs/flutter-apk/app-release.apk hall-client-android-v1.0.0.apk
+
+      - name: Cleanup temporary keystore on failure
+        if: always()
+        run: rm -f /tmp/hall-client-release.jks
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

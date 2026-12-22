@@ -6,7 +6,6 @@ import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 
 import '../models/client_config.dart';
-import '../models/segment_manifest.dart';
 import 'backoff_policy.dart';
 import 'offline_segment_queue.dart';
 
