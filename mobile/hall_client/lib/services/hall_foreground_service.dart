@@ -442,7 +442,7 @@ class HallRecorderController extends ChangeNotifier {
           'источник "${newConfig.sourceId}", статус=${result.sourceStatus}, '
           'VAD=${resolvedVad.enabled ? 'вкл' : 'выкл'} '
           '(пауза=${resolvedVad.silenceStopSec}с, пре-ролл=${resolvedVad.preRollMs}мс), '
-          'offset=${initialClockOffsetMs}мс.',
+          'offset=$initialClockOffsetMsмс.',
     );
     notifyListeners();
     return result;
@@ -766,8 +766,8 @@ class HallRecorderController extends ChangeNotifier {
     if ((isFirstSync && nextOffset.abs() >= 1000) || deltaMs >= 2000) {
       await _logger.info(
         'clock_offset_synced',
-        'Синхронизировано смещение часов с сервером: ${nextOffset}мс '
-            '(было ${prevOffset}мс, измерено ${measuredOffsetMs}мс).',
+        'Синхронизировано смещение часов с сервером: $nextOffsetмс '
+            '(было $prevOffsetмс, измерено $measuredOffsetMsмс).',
       );
     }
   }
