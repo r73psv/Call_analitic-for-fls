@@ -1,0 +1,63 @@
+name: Build Hall Client Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      default_server_url:
+        description: 'Optional pre-filled server URL (leave empty for runtime input)'
+        required: false
+        default: ''
+  push:
+    paths:
+      - 'mobile/hall_client/**'
+      - '.github/workflows/build-hall-client-apk.yml'
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile/hall_client
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install Dart dependencies
+        run: flutter pub get
+
+      - name: Static analysis
+        run: flutter analyze
+
+      - name: Run Dart unit tests
+        run: flutter test
+
+      - name: Build Android Release APK
+        env:
+          DEFAULT_SERVER_URL: ${{ inputs.default_server_url }}
+        run: |
+          if [ -n "$DEFAULT_SERVER_URL" ]; then
+            flutter build apk --release --dart-define=DEFAULT_SERVER_URL="$DEFAULT_SERVER_URL"
+          else
+            flutter build apk --release
+          fi
+          cp build/app/outputs/flutter-apk/app-release.apk hall-client-android-v1.0.0.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hall-client-android-v1.0.0-apk
+          path: mobile/hall_client/hall-client-android-v1.0.0.apk
+          retention-days: 30

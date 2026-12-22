@@ -19,6 +19,7 @@ import {
   buildHallSegmentManifest,
   buildHallUnsortedKey,
   isValidContractSlug,
+  validateHallSegmentManifest,
 } from './hallInboxContract.js';
 import {
   DEFAULT_HALL_UNSORTED_LIMIT,
@@ -247,12 +248,210 @@ export function mapSourceKindToLegacyHallSource(kind: HallSourceKind): HallAudio
 export function normalizeSourceKindInput(raw?: string | null): HallSourceKind {
   const val = String(raw || '').trim().toLowerCase();
   if (val === 'pc_ffmpeg' || val === 'pc' || val === 'pc_recorder') return 'pc_ffmpeg';
-  if (val === 'android') return 'android';
-  if (val === 'ios' || val === 'iphone') return 'ios';
+  if (
+    val === 'android' ||
+    val === 'phone_android' ||
+    val === 'android_phone' ||
+    val === 'mobile_android'
+  ) {
+    return 'android';
+  }
+  if (
+    val === 'ios' ||
+    val === 'iphone' ||
+    val === 'phone_ios' ||
+    val === 'ios_phone' ||
+    val === 'mobile_ios'
+  ) {
+    return 'ios';
+  }
   if (val === 'radio_rx' || val === 'radio' || val === 'petlichka') return 'radio_rx';
   if (val === 'dictaphone') return 'dictaphone';
   if (val === 'legacy') return 'legacy';
   return 'other';
+}
+
+export interface VerifyHallTokenParams<T extends HallUnsortedDbSlice> {
+  db: T;
+  ip: string;
+  token: string;
+  hallId?: string;
+  sourceId?: string;
+  now?: Date;
+  rateLimiter: HallIngestRateLimiter;
+  appendLog?: (
+    type: 'info' | 'success' | 'error' | 'warning',
+    module: string,
+    message: string,
+    details?: string
+  ) => void;
+}
+
+/**
+ * Легковесная проверка токена подключения зала перед стартом клиента (`GET/POST /api/hall/ingest/verify`).
+ * - НЕ создаёт источники и НЕ пишет сегменты в S3/БД (read-only).
+ * - Разделяет общий `HallIngestRateLimiter` с `POST /api/hall/ingest`.
+ * - При отсутствии `hall_id` проверяет все залы в constant-time режиме (без раннего выхода),
+ *   чтобы мобильный клиент мог получить `hall_id` и `hall_name` по одному токену.
+ */
+export function verifyHallIngestTokenRequest<T extends HallUnsortedDbSlice>(
+  params: VerifyHallTokenParams<T>
+): HallIngestHttpResult {
+  const { db, rateLimiter } = params;
+  ensureHallRegistryInitialized(db);
+
+  const now = params.now || new Date();
+  const nowMs = now.getTime();
+  const tokenFp = fingerprintTokenForRateLimit(params.token);
+
+  const preBlock = rateLimiter.checkBlocked(params.ip, tokenFp, nowMs);
+  if (preBlock.blocked) {
+    return {
+      httpStatus: 429,
+      headers: { 'Retry-After': String(preBlock.retryAfterSec) },
+      body: {
+        ok: false,
+        valid: false,
+        error: 'Слишком много неверных попыток авторизации. Повторите позже.',
+        retry_after_sec: preBlock.retryAfterSec,
+      },
+    };
+  }
+
+  const requestedHallId = String(params.hallId || '').trim();
+  const requestedSourceId = String(params.sourceId || '').trim();
+  const halls = Array.isArray(db.halls) ? db.halls : [];
+
+  let matchedHall: HallRecord | null = null;
+  if (requestedHallId) {
+    const candidate = isValidContractSlug(requestedHallId)
+      ? halls.find((h) => h.id === requestedHallId) || null
+      : null;
+    if (verifyHallTokenConstantTime(params.token, candidate) && candidate) {
+      matchedHall = candidate;
+    }
+  } else if (halls.length === 0) {
+    verifyHallTokenConstantTime(params.token, null);
+  } else {
+    // Проходим по всем залам без раннего break, чтобы не раскрывать позицию совпадения по времени
+    for (const h of halls) {
+      const ok = verifyHallIngestToken(params.token, h);
+      if (ok && !matchedHall) {
+        matchedHall = h;
+      }
+    }
+  }
+
+  if (!matchedHall) {
+    const failState = rateLimiter.recordFailure(params.ip, tokenFp, nowMs);
+    params.appendLog?.(
+      'warning',
+      'hall',
+      `[Hall Verify] Отказ проверки токена (hall=${requestedHallId || 'auto'}, IP=${params.ip}).`,
+      `sourceId=${requestedSourceId || 'n/a'}, failuresInWindow=${failState.failuresInWindow}, blocked=${failState.blocked}`
+    );
+
+    if (failState.blocked) {
+      return {
+        httpStatus: 429,
+        headers: { 'Retry-After': String(failState.retryAfterSec) },
+        body: {
+          ok: false,
+          valid: false,
+          error: 'Превышен лимит неверных попыток авторизации. Включена экспоненциальная блокировка.',
+          retry_after_sec: failState.retryAfterSec,
+        },
+      };
+    }
+
+    return {
+      httpStatus: 401,
+      body: {
+        ok: false,
+        valid: false,
+        error: 'Неверный или отозванный токен подключения зала.',
+      },
+    };
+  }
+
+  rateLimiter.recordSuccess(params.ip, tokenFp);
+
+  if (!matchedHall.enabled) {
+    return {
+      httpStatus: 403,
+      body: {
+        ok: false,
+        valid: false,
+        hall_id: matchedHall.id,
+        hall_name: matchedHall.name,
+        error: `Зал "${matchedHall.id}" отключён администратором.`,
+      },
+    };
+  }
+
+  let sourceStatus: 'not_specified' | 'registered' | 'will_auto_register' | 'requires_admin_approval' | 'disabled' =
+    'not_specified';
+  if (requestedSourceId) {
+    if (!isValidContractSlug(requestedSourceId)) {
+      return {
+        httpStatus: 400,
+        body: {
+          ok: false,
+          valid: false,
+          error: 'Недопустимый source_id (разрешены только [a-z0-9_-]).',
+        },
+      };
+    }
+    const existingSource = (db.hallSources || []).find(
+      (s) => s.id === requestedSourceId && s.hall_id === matchedHall!.id
+    );
+    if (existingSource) {
+      if (!existingSource.enabled) {
+        return {
+          httpStatus: 403,
+          body: {
+            ok: false,
+            valid: false,
+            hall_id: matchedHall.id,
+            hall_name: matchedHall.name,
+            source_id: requestedSourceId,
+            source_status: 'disabled',
+            error: `Источник "${requestedSourceId}" в зале "${matchedHall.id}" отключён администратором.`,
+          },
+        };
+      }
+      sourceStatus = 'registered';
+    } else {
+      sourceStatus = matchedHall.auto_register_sources
+        ? 'will_auto_register'
+        : 'requires_admin_approval';
+    }
+  }
+
+  const maxSegmentBytes = getHallIngestMaxSegmentBytes(db.config);
+  const maxSegmentMb = Math.max(1, Math.round(maxSegmentBytes / (1024 * 1024)));
+  const heartbeatTimeoutMinutes = Math.max(1, Number(matchedHall.heartbeat_timeout_minutes) || 10);
+  const recommendedHeartbeatSec = Math.max(
+    30,
+    Math.min(180, Math.floor((heartbeatTimeoutMinutes * 60) / 3))
+  );
+
+  return {
+    httpStatus: 200,
+    body: {
+      ok: true,
+      valid: true,
+      hall_id: matchedHall.id,
+      hall_name: matchedHall.name,
+      heartbeat_timeout_minutes: heartbeatTimeoutMinutes,
+      auto_register_sources: Boolean(matchedHall.auto_register_sources),
+      max_segment_mb: maxSegmentMb,
+      segment_seconds: 60,
+      recommended_heartbeat_sec: recommendedHeartbeatSec,
+      ...(requestedSourceId ? { source_id: requestedSourceId } : {}),
+      source_status: sourceStatus,
+    },
+  };
 }
 
 export interface HallIngestS3Adapter {
@@ -285,6 +484,7 @@ export interface ProcessHallIngestParams<T extends HallUnsortedDbSlice> {
   originalFilename?: string;
   declaredSizeBytes?: number;
   declaredSha256?: string;
+  clientManifestInput?: Buffer | string | Record<string, unknown>;
   s3AudioKey?: string;
   timeZone?: string;
   inboxPrefix?: string;
@@ -680,11 +880,144 @@ export async function processHallIngestRequest<T extends HallUnsortedDbSlice>(
     };
   }
 
+  // 5.5. Честная сверка клиентского манифеста / заявленных sha256 и size_bytes с реальным файлом.
+  // При расхождении — сегмент отправляется в карантин `_unsorted/`, а не принимается silently.
+  let validatedClientManifest: ReturnType<typeof validateHallSegmentManifest> extends infer R
+    ? R extends { valid: true; manifest: infer M }
+      ? M | null
+      : null
+    : null = null;
+
+  if (params.fileBuffer) {
+    const actualSha256 = computeAudioSha256(params.fileBuffer);
+    const actualSizeBytes = params.fileBuffer.length;
+    let quarantineReason:
+      | 'invalid_manifest_json'
+      | 'invalid_manifest_fields'
+      | 'manifest_mismatch'
+      | 'manifest_sha256_mismatch'
+      | 'manifest_size_mismatch'
+      | null = null;
+    let quarantineErrors: string[] = [];
+
+    if (params.clientManifestInput !== undefined) {
+      const mRes = validateHallSegmentManifest(params.clientManifestInput, {
+        hallId: hall.id,
+        sourceId: source.id,
+        actualSha256,
+        actualSizeBytes,
+      });
+      if ('manifest' in mRes && mRes.valid) {
+        validatedClientManifest = mRes.manifest;
+      } else if ('reason' in mRes) {
+        quarantineReason = mRes.reason;
+        quarantineErrors = mRes.errors;
+      }
+    }
+
+    if (!quarantineReason && params.declaredSha256) {
+      const normalizedDecl = params.declaredSha256.trim().toLowerCase();
+      if (normalizedDecl && normalizedDecl !== actualSha256) {
+        quarantineReason = 'manifest_sha256_mismatch';
+        quarantineErrors = [
+          `Заявленный sha256 (${normalizedDecl}) не совпадает с фактическим (${actualSha256}).`,
+        ];
+      }
+    }
+
+    if (
+      !quarantineReason &&
+      params.declaredSizeBytes !== undefined &&
+      Number.isFinite(params.declaredSizeBytes) &&
+      params.declaredSizeBytes !== actualSizeBytes
+    ) {
+      quarantineReason = 'manifest_size_mismatch';
+      quarantineErrors = [
+        `Заявленный size_bytes (${params.declaredSizeBytes}) не совпадает с фактическим (${actualSizeBytes}).`,
+      ];
+    }
+
+    if (quarantineReason) {
+      const ext = path.extname(params.originalFilename || '') || '.wav';
+      const origRef =
+        params.originalFilename ||
+        `hall-inbox/${hall.id}/${nowIso.slice(0, 10).replace(/-/g, '')}/${source.id}/bad_manifest_${Date.now()}${ext}`;
+      let unsortedKey = buildHallUnsortedKey({
+        originalKey: origRef,
+        reason: quarantineReason,
+        inboxPrefix: params.inboxPrefix,
+        now,
+      });
+      if (params.s3Adapter) {
+        unsortedKey = await ensureNonOverwritingDestinationKey(unsortedKey, params.s3Adapter);
+        await params.s3Adapter.putObject(unsortedKey, params.fileBuffer, {
+          contentType: params.fileContentType || 'audio/wav',
+          metadata: {
+            'hall-id': hall.id,
+            'source-id': source.id,
+            'quarantine-reason': quarantineReason,
+          },
+        });
+      }
+
+      const unsortedRec: HallUnsortedRecord = {
+        id: `unsorted-${randomUUID()}`,
+        s3_key: unsortedKey,
+        original_s3_key: params.originalFilename || undefined,
+        reason: quarantineReason,
+        reason_details: quarantineErrors.join('; '),
+        detected_hall_id: hall.id,
+        detected_source_id: source.id,
+        size_bytes: actualSizeBytes,
+        sha256: actualSha256,
+        status: 'pending',
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      db.hallUnsorted!.unshift(unsortedRec);
+      if (db.hallUnsorted!.length > DEFAULT_HALL_UNSORTED_LIMIT) {
+        db.hallUnsorted!.length = DEFAULT_HALL_UNSORTED_LIMIT;
+      }
+      const touched = touchHallSourceHeartbeat(db, source.id, hall.id, nowIso, params.persistFn);
+      params.appendLog?.(
+        'warning',
+        'hall',
+        `[Hall Ingest] Расхождение клиентского манифеста для "${source.id}" (${hall.id}): ${quarantineReason}.`,
+        `unsortedKey=${unsortedKey}; ${quarantineErrors.join('; ')}`
+      );
+
+      return {
+        httpStatus: 202,
+        body: {
+          ok: false,
+          accepted: false,
+          quarantined: true,
+          status: 'quarantined_unsorted',
+          reason: quarantineReason,
+          errors: quarantineErrors,
+          hall_id: hall.id,
+          source_id: source.id,
+          unsorted_key: unsortedKey,
+          last_seen_at: touched?.last_seen_at || nowIso,
+        },
+      };
+    }
+  }
+
   // 6. Приём сегмента по контракту S3 + проверка дублей/конфликтов
   const startedAtRaw =
-    typeof params.startedAt === 'string' && Number.isFinite(Date.parse(params.startedAt))
+    (validatedClientManifest?.started_at && Number.isFinite(Date.parse(validatedClientManifest.started_at))
+      ? validatedClientManifest.started_at
+      : undefined) ||
+    (typeof params.startedAt === 'string' && Number.isFinite(Date.parse(params.startedAt))
       ? params.startedAt.trim()
-      : nowIso;
+      : nowIso);
+  const resolvedDurationSec =
+    Number(params.durationSec) > 0
+      ? Number(params.durationSec)
+      : validatedClientManifest && validatedClientManifest.duration_sec > 0
+        ? validatedClientManifest.duration_sec
+        : 60;
   const contractKeys = buildHallContractSegmentKeys({
     hallId: hall.id,
     sourceId: source.id,
@@ -782,16 +1115,23 @@ export async function processHallIngestRequest<T extends HallUnsortedDbSlice>(
       };
     }
 
+    const mergedClientMeta =
+      validatedClientManifest?.client_meta || params.deviceMeta
+        ? { ...(validatedClientManifest?.client_meta || {}), ...(params.deviceMeta || {}) }
+        : undefined;
+
     const manifestObj = buildHallSegmentManifest({
       hallId: hall.id,
       sourceId: source.id,
       startedAt: startedAtRaw,
-      durationSec: Number(params.durationSec) > 0 ? Number(params.durationSec) : 60,
+      durationSec: resolvedDurationSec,
+      sampleRate: validatedClientManifest?.sample_rate,
+      channels: validatedClientManifest?.channels,
       sha256: sha256 || undefined,
       sizeBytes: sizeBytes ?? undefined,
-      sourceKind: source.kind,
-      normalized: false,
-      clientMeta: params.deviceMeta,
+      sourceKind: validatedClientManifest?.source_kind || source.kind,
+      normalized: validatedClientManifest?.normalized ?? false,
+      clientMeta: mergedClientMeta,
     });
 
     await params.s3Adapter.putObject(audioKey, params.fileBuffer, {

@@ -1,0 +1,36 @@
+name: hall_recorder_client
+description: >-
+  Мобильный клиент-источник зала (Шаг 11, Android-first).
+  Фоновая запись 60-сек WAV 16kHz mono сегментов и отправка только через POST /api/hall/ingest.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.2.2
+  http_parser: ^4.1.2
+  crypto: ^3.0.6
+  path: ^1.9.0
+  path_provider: ^2.1.5
+  flutter_secure_storage: ^9.2.2
+  shared_preferences: ^2.3.3
+  flutter_foreground_task: ^8.17.0
+  record: ^5.2.0
+  audio_session: ^0.1.23
+  wakelock_plus: ^1.2.8
+  connectivity_plus: ^6.1.1
+  device_info_plus: ^11.2.0
+  package_info_plus: ^8.1.2
+  permission_handler: ^11.3.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true

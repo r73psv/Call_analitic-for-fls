@@ -560,6 +560,7 @@ export function buildMobileClientProfileJson(input: HallClientTemplateInput): st
     schema_version: '1.0',
     platform,
     ingest_url: `${serverBase}/api/hall/ingest`,
+    verify_url: `${serverBase}/api/hall/ingest/verify`,
     auth: {
       scheme: 'Bearer',
       token_placeholder: '{HALL_TOKEN}',

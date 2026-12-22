@@ -62,6 +62,7 @@ import {
   HallIngestS3Adapter,
   normalizeContentTypeBase,
   processHallIngestRequest,
+  verifyHallIngestTokenRequest,
 } from '../services/hallIngestService.js';
 import type { HallRegistryPersistFn } from '../services/hallRegistry.js';
 
@@ -1928,11 +1929,12 @@ export function createHallRouter(deps: HallRouterDeps): Router {
         storage: multer.memoryStorage(),
         limits: {
           fileSize: maxSegmentBytes,
-          files: 1,
+          files: 2,
         },
       }).fields([
         { name: 'file', maxCount: 1 },
         { name: 'audio', maxCount: 1 },
+        { name: 'manifest', maxCount: 1 },
       ]);
 
       return uploadMiddleware(req, res, (err: any) => {
@@ -1947,7 +1949,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
           if (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE') {
             return res.status(400).json({
               ok: false,
-              error: 'Ожидается один аудиофайл в поле file или audio.',
+              error: 'Ожидается один аудиофайл (file/audio) и опционально один JSON-манифест (manifest).',
             });
           }
           return res.status(400).json({ ok: false, error: `Ошибка загрузки файла: ${err.message}` });
@@ -2006,6 +2008,73 @@ export function createHallRouter(deps: HallRouterDeps): Router {
     });
   };
 
+  /**
+   * GET / POST /api/hall/ingest/verify
+   * Легковесная проверка токена зала перед запуском тонкого/мобильного клиента (без инжеста и без мутаций).
+   */
+  const handleHallIngestVerify = (req: Request, res: Response) => {
+    try {
+      const db = deps.readDb();
+      const token = extractHallIngestToken(req);
+      const qStr = (key: string): string | undefined => {
+        const v = req.query?.[key];
+        return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+      };
+      const bStr = (key: string): string | undefined => {
+        const v = req.body?.[key];
+        return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+      };
+      const hStr = (key: string): string | undefined => {
+        const v = req.headers[key];
+        return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+      };
+
+      const hallId = bStr('hall_id') || qStr('hall_id') || hStr('x-hall-id');
+      const sourceId = bStr('source_id') || qStr('source_id') || hStr('x-source-id');
+
+      const rawClientIp =
+        (typeof req.headers['x-forwarded-for'] === 'string'
+          ? req.headers['x-forwarded-for'].split(',')[0].trim()
+          : '') ||
+        req.ip ||
+        req.socket?.remoteAddress ||
+        'unknown';
+      const clientIp = rawClientIp.replace(/^::ffff:/, '');
+
+      const result = verifyHallIngestTokenRequest({
+        db,
+        ip: clientIp,
+        token,
+        hallId,
+        sourceId,
+        rateLimiter: hallIngestRateLimiter,
+        appendLog: (type, module, message, details) =>
+          deps.appendLog(type, module as LogEntry['module'], message, details),
+      });
+
+      if (result.headers) {
+        for (const [hdrName, hdrVal] of Object.entries(result.headers)) {
+          res.setHeader(hdrName, hdrVal);
+        }
+      }
+      return res.status(result.httpStatus).json(result.body);
+    } catch (err: any) {
+      deps.appendLog(
+        'error',
+        'hall',
+        `[Hall Verify] Необработанная ошибка проверки токена: ${err?.message || err}`
+      );
+      return res.status(500).json({
+        ok: false,
+        valid: false,
+        error: 'Внутренняя ошибка сервера при проверке токена зала.',
+      });
+    }
+  };
+
+  router.get('/ingest/verify', handleHallIngestVerify);
+  router.post('/ingest/verify', handleHallIngestVerify);
+
   router.post('/ingest', parseHallIngestRequest, async (req: Request, res: Response) => {
     try {
       const db = deps.readDb();
@@ -2013,12 +2082,24 @@ export function createHallRouter(deps: HallRouterDeps): Router {
       const multipartFile =
         (Array.isArray(filesMap.file) ? filesMap.file[0] : undefined) ||
         (Array.isArray(filesMap.audio) ? filesMap.audio[0] : undefined);
+      const multipartManifestFile = Array.isArray(filesMap.manifest)
+        ? filesMap.manifest[0]
+        : undefined;
 
       const rawBuffer: Buffer | undefined = multipartFile?.buffer
         ? multipartFile.buffer
         : Buffer.isBuffer((req as any).rawIngestAudioBuffer)
         ? (req as any).rawIngestAudioBuffer
         : undefined;
+
+      const clientManifestInput: Buffer | string | Record<string, unknown> | undefined =
+        multipartManifestFile?.buffer
+          ? multipartManifestFile.buffer
+          : typeof req.body?.manifest === 'string' && req.body.manifest.trim()
+          ? req.body.manifest
+          : req.body?.manifest && typeof req.body.manifest === 'object' && !Array.isArray(req.body.manifest)
+          ? (req.body.manifest as Record<string, unknown>)
+          : undefined;
 
       const fileContentType = multipartFile
         ? multipartFile.mimetype
@@ -2117,6 +2198,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
           headerStr('x-filename'),
         declaredSizeBytes: Number.isFinite(declaredSizeBytes) ? declaredSizeBytes : undefined,
         declaredSha256: bodyStr('sha256') || headerStr('x-sha256'),
+        clientManifestInput,
         s3AudioKey: bodyStr('s3_audio_key') || headerStr('x-s3-audio-key'),
         timeZone: resolveReportTimeZone(),
         inboxPrefix: getHallInboxPrefix(db?.config?.credentials?.hallInboxPrefix),

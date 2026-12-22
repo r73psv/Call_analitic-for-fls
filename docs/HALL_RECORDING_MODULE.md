@@ -71,6 +71,7 @@ hall-inbox/{hall_id}/{YYYYMMDD}/{source_id}/seg_{HHMMSS}_{мс}.json
 
 ### Авторизация и безопасность
 - Заголовок: `Authorization: Bearer {HALL_TOKEN}` (сравнение constant-time через `scrypt` + `timingSafeEqual`; токен не логируется).
+- Легковесная проверка токена до старта записи: `GET/POST /api/hall/ingest/verify` (read-only, разделяет rate-limit с `/api/hall/ingest`, возвращает `hall_id`, `hall_name`, порог heartbeat и лимит сегмента).
 - При неверном токене действует rate-limit с экспоненциальной блокировкой и заголовком `Retry-After`.
 - Plain-токен показывается администратору **один раз** при создании зала или перегенерации в **Админ-панель → Залы и источники**. В скриптах и конфигах токен передаётся только через переменную окружения (`HALL_TOKEN_<HALL_ID>` / `HALL_TOKEN`) или аргумент запуска.
 
@@ -82,7 +83,8 @@ hall-inbox/{hall_id}/{YYYYMMDD}/{source_id}/seg_{HHMMSS}_{мс}.json
 ### Варианты клиентов
 1. **ПК (Windows + `ffmpeg` + USB-донглы):** используйте мастер **«Как подключить»** в подвкладке **«Источники»** или готовый скрипт `scripts/hall-thin-client.ps1` и шаблон `scripts/hall-client.config.example.json`. Скрипт локально собирает пары `seg_{HHMMSS}_{мс}.wav/.json`, считает `sha256`, держит офлайн-очередь с экспоненциальным backoff и отправляет `heartbeat_only: true` в паузах записи.
 2. **Радио-RX (приёмник петлички):** подключается как отдельный DirectShow-вход в `scripts/hall-thin-client.ps1` со своим уникальным `source_id` и `"source_kind": "radio_rx"`.
-3. **Android / iOS:** сегментная запись (WAV 16 kHz mono или AAC/M4A до `hallIngestMaxSegmentMb`, по умолчанию 50 МБ), локальный офлайн-буфер с повторной отправкой и учётом `Retry-After`, удаление файла только после HTTP `2xx`, хранение токена в Android Keystore / iOS Keychain, отправка JSON `{"hall_id":"...","source_id":"...","heartbeat_only":true}` в паузах.
+3. **Android (Шаг 11 — готовый Flutter-клиент `mobile/hall_client/`):** круглосуточный Foreground Service («Идёт запись зала [название]»), 60-сек WAV 16 kHz mono, честный локальный `sha256`/`size_bytes`/`duration_sec`/`started_at`, дисковая офлайн-очередь до 500 сегментов, токен в Android Keystore, PIN-защита от случайной остановки, автозапуск `BOOT_COMPLETED`, `source_kind: "android"` (сервер также принимает алиас `"phone_android"`). См. `mobile/hall_client/README.md` и workflow `.github/workflows/build-hall-client-apk.yml`.
+4. **iOS (2-й этап):** сегментная запись (WAV 16 kHz mono или AAC/M4A до `hallIngestMaxSegmentMb`, по умолчанию 50 МБ), офлайн-буфер, токен в iOS Keychain, `source_kind: "ios"` (алиас `"phone_ios"`), отправка `heartbeat_only: true` в паузах.
 
 ### Статусы мониторинга (`getHallSourceMonitorStatus`)
 - **`online`** — последний контакт (`last_seen_at`) был не позже порога `heartbeat_timeout_minutes` зала (в том числе при паузе записи с `heartbeat_only`).

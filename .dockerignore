@@ -18,4 +18,6 @@ uploads/
 data-store*.json
 temp_call_*.mp3
 .aistudio/
+mobile/
+.github/
 

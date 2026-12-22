@@ -1,0 +1,3 @@
+-keep class ru.fashionlook.hallclient.BootCompletedReceiver { *; }
+-keep class com.pravera.flutter_foreground_task.** { *; }
+-keep class com.google.crypto.tink.** { *; }

@@ -575,11 +575,18 @@ export function validateHallSegmentManifest(
 
   let sourceKind: HallSourceKind | undefined;
   if (rawObj.source_kind !== undefined && rawObj.source_kind !== null && rawObj.source_kind !== '') {
-    const sk = String(rawObj.source_kind).trim() as HallSourceKind;
-    if (!VALID_SOURCE_KINDS.has(sk)) {
-      fieldErrors.push(`Неизвестное значение source_kind: "${sk}".`);
+    const rawSk = String(rawObj.source_kind).trim().toLowerCase();
+    const mappedSk = (
+      rawSk === 'phone_android' || rawSk === 'android_phone' || rawSk === 'mobile_android'
+        ? 'android'
+        : rawSk === 'phone_ios' || rawSk === 'ios_phone' || rawSk === 'mobile_ios'
+          ? 'ios'
+          : rawSk
+    ) as HallSourceKind;
+    if (!VALID_SOURCE_KINDS.has(mappedSk)) {
+      fieldErrors.push(`Неизвестное значение source_kind: "${String(rawObj.source_kind).trim()}".`);
     } else {
-      sourceKind = sk;
+      sourceKind = mappedSk;
     }
   }
 
