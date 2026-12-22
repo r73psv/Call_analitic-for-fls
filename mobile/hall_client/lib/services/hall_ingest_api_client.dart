@@ -26,6 +26,7 @@ class TokenVerifyResult {
   final String? errorMessage;
   final bool isNetworkError;
   final VadConfig? vadConfig;
+  final DialogueWindowConfig? dialogueWindowConfig;
   final DateTime? serverTimeUtc;
   final int? estimatedClockOffsetMs;
   final int? roundTripMs;
@@ -45,6 +46,7 @@ class TokenVerifyResult {
     this.errorMessage,
     this.isNetworkError = false,
     this.vadConfig,
+    this.dialogueWindowConfig,
     this.serverTimeUtc,
     this.estimatedClockOffsetMs,
     this.roundTripMs,
@@ -74,6 +76,7 @@ class IngestCallResult {
   final String? message;
   final String? lastSeenAt;
   final VadConfig? vadConfig;
+  final DialogueWindowConfig? dialogueWindowConfig;
   final DateTime? serverTimeUtc;
   final int? estimatedClockOffsetMs;
   final int? roundTripMs;
@@ -86,6 +89,7 @@ class IngestCallResult {
     this.message,
     this.lastSeenAt,
     this.vadConfig,
+    this.dialogueWindowConfig,
     this.serverTimeUtc,
     this.estimatedClockOffsetMs,
     this.roundTripMs,
@@ -210,6 +214,9 @@ class HallIngestApiClient {
           autoRegisterSources: parsed?['auto_register_sources'] as bool?,
           sourceStatus: parsed?['source_status'] as String?,
           vadConfig: VadConfig.tryFromMap(parsed?['vad_settings']),
+          dialogueWindowConfig: DialogueWindowConfig.tryFromMap(
+            parsed?['dialogue_window_settings'],
+          ),
           serverTimeUtc: serverTimeUtc,
           estimatedClockOffsetMs: clockOffsetMs,
           roundTripMs: rttMs >= 0 ? rttMs : null,
@@ -429,6 +436,9 @@ class HallIngestApiClient {
     final parsed = _tryDecodeJsonMap(response.body);
     final lastSeenAt = parsed?['last_seen_at'] as String?;
     final serverVadConfig = VadConfig.tryFromMap(parsed?['vad_settings']);
+    final serverDialogueWindowConfig = DialogueWindowConfig.tryFromMap(
+      parsed?['dialogue_window_settings'],
+    );
     final serverTimeUtc = _tryParseServerTimeUtc(parsed?['server_time_utc']);
     final rttMs = (requestSentAtUtc != null && responseReceivedAtUtc != null)
         ? responseReceivedAtUtc.difference(requestSentAtUtc).inMilliseconds
@@ -483,6 +493,7 @@ class HallIngestApiClient {
           message: parsed?['error'] as String? ?? 'Сегмент помещён в карантин.',
           lastSeenAt: lastSeenAt,
           vadConfig: serverVadConfig,
+          dialogueWindowConfig: serverDialogueWindowConfig,
           serverTimeUtc: serverTimeUtc,
           estimatedClockOffsetMs: clockOffsetMs,
           roundTripMs: rttMs != null && rttMs >= 0 ? rttMs : null,
@@ -494,6 +505,7 @@ class HallIngestApiClient {
           httpStatus: code,
           lastSeenAt: lastSeenAt,
           vadConfig: serverVadConfig,
+          dialogueWindowConfig: serverDialogueWindowConfig,
           serverTimeUtc: serverTimeUtc,
           estimatedClockOffsetMs: clockOffsetMs,
           roundTripMs: rttMs != null && rttMs >= 0 ? rttMs : null,
@@ -504,6 +516,7 @@ class HallIngestApiClient {
         httpStatus: code,
         lastSeenAt: lastSeenAt,
         vadConfig: serverVadConfig,
+        dialogueWindowConfig: serverDialogueWindowConfig,
         serverTimeUtc: serverTimeUtc,
         estimatedClockOffsetMs: clockOffsetMs,
         roundTripMs: rttMs != null && rttMs >= 0 ? rttMs : null,

@@ -37,7 +37,10 @@ import {
   moveObjectToHallUnsorted,
   verifyS3KeyAbsentBeforeUpload,
 } from './hallUnsortedManager.js';
-import { buildClientVadSettingsWirePayload } from './hallVadWindowConfig.js';
+import {
+  buildClientDialogueWindowSettingsWirePayload,
+  buildClientVadSettingsWirePayload,
+} from './hallVadWindowConfig.js';
 
 export const HALL_INGEST_DEFAULT_MAX_SEGMENT_MB = 50;
 
@@ -438,6 +441,7 @@ export function verifyHallIngestTokenRequest<T extends HallUnsortedDbSlice>(
   );
 
   const vadSettings = buildClientVadSettingsWirePayload(db.config);
+  const dialogueWindowSettings = buildClientDialogueWindowSettingsWirePayload(db.config);
 
   return {
     httpStatus: 200,
@@ -452,6 +456,7 @@ export function verifyHallIngestTokenRequest<T extends HallUnsortedDbSlice>(
       segment_seconds: vadSettings.max_segment_sec,
       recommended_heartbeat_sec: recommendedHeartbeatSec,
       vad_settings: vadSettings,
+      dialogue_window_settings: dialogueWindowSettings,
       server_time_utc: now.toISOString(),
       ...(requestedSourceId ? { source_id: requestedSourceId } : {}),
       source_status: sourceStatus,
@@ -883,6 +888,7 @@ export async function processHallIngestRequest<T extends HallUnsortedDbSlice>(
         last_seen_at: touched?.last_seen_at || nowIso,
         server_time_utc: nowIso,
         vad_settings: buildClientVadSettingsWirePayload(db.config),
+        dialogue_window_settings: buildClientDialogueWindowSettingsWirePayload(db.config),
       },
     };
   }

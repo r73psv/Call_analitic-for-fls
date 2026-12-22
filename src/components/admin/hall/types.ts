@@ -57,10 +57,12 @@ export interface AdminHallContractSettings {
   hallVadSilenceStopSec?: number;
   hallVadPreRollMs?: number;
   hallVadMaxSegmentSec?: number;
+  hallVadMinSegmentSec?: number;
   hallDialogueWindowEnabled?: boolean;
   hallDialogueWindowMaxMin?: number;
   hallDialogueWindowMaxChars?: number;
   hallDialogueGapSplitSec?: number;
+  hallDialogueMinWindowSec?: number;
 }
 
 export interface AdminHallsResponse {

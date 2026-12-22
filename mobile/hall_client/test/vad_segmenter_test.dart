@@ -258,6 +258,7 @@ void main() {
           silenceStopSec: 3.0,
           preRollMs: 1000,
           maxSegmentSec: 60,
+          minSegmentSec: 0.0,
         ),
       );
 
@@ -303,7 +304,160 @@ void main() {
       expect(emitted.single.speechDurationSec, closeTo(4.0, 0.3));
     });
 
-    test('HallIngestApiClient parses server vad_settings from verify and heartbeat responses', () async {
+    test('captures quiet hushed speech without noise floor sticking and keeps calm conversation as one segment', () {
+      final segmenter = AdaptiveVadSegmenter(config: const VadConfig());
+
+      final t0 = DateTime.utc(2026, 12, 22, 13, 30, 0);
+      final emitted = <CompletedVadSegment>[];
+      var elapsedSec = 0;
+
+      // 5 с тихого фона зала (амплитуда 0.0028 -> RMS ~0.0020)
+      for (int s = 0; s < 5; s++) {
+        elapsedSec += 1;
+        emitted.addAll(
+          segmenter.addPcmChunk(
+            _generateSinePcm16(durationSec: 1.0, amplitude: 0.0028, freqHz: 110),
+            chunkEndedAtUtc: t0.add(Duration(seconds: elapsedSec)),
+          ),
+        );
+      }
+      expect(emitted, isEmpty);
+      expect(segmenter.noiseFloorRms, closeTo(0.0020, 0.0005));
+
+      // Тихая речь вполголоса: амплитуда 0.0092 -> RMS ~0.0065
+      // (ниже основной ступени minRms=0.008, но выше чувствительной ступени ~0.0048!)
+      for (int s = 0; s < 4; s++) {
+        elapsedSec += 1;
+        emitted.addAll(
+          segmenter.addPcmChunk(
+            _generateSinePcm16(durationSec: 1.0, amplitude: 0.0092, freqHz: 350),
+            chunkEndedAtUtc: t0.add(Duration(seconds: elapsedSec)),
+          ),
+        );
+      }
+      expect(segmenter.isSpeechActive, isTrue);
+      // Адаптивный фон НЕ прилип к тихой речи!
+      expect(segmenter.noiseFloorRms, lessThan(0.0030));
+
+      // Спокойная пауза 5 с (< silenceStopSec 8 с) — сегмент НЕ разрывается
+      for (int s = 0; s < 5; s++) {
+        elapsedSec += 1;
+        emitted.addAll(
+          segmenter.addPcmChunk(
+            _generateSinePcm16(durationSec: 1.0, amplitude: 0.0028, freqHz: 110),
+            chunkEndedAtUtc: t0.add(Duration(seconds: elapsedSec)),
+          ),
+        );
+      }
+      expect(emitted, isEmpty);
+      expect(segmenter.isSpeechActive, isTrue);
+
+      // Продолжение тихой речи 5 с
+      for (int s = 0; s < 5; s++) {
+        elapsedSec += 1;
+        emitted.addAll(
+          segmenter.addPcmChunk(
+            _generateSinePcm16(durationSec: 1.0, amplitude: 0.0092, freqHz: 420),
+            chunkEndedAtUtc: t0.add(Duration(seconds: elapsedSec)),
+          ),
+        );
+      }
+
+      // Окончание разговора: 9 с фона (>= 8 с) -> закрывается ОДИН цельный сегмент
+      for (int s = 0; s < 9; s++) {
+        elapsedSec += 1;
+        emitted.addAll(
+          segmenter.addPcmChunk(
+            _generateSinePcm16(durationSec: 1.0, amplitude: 0.0028, freqHz: 110),
+            chunkEndedAtUtc: t0.add(Duration(seconds: elapsedSec)),
+          ),
+        );
+      }
+
+      expect(emitted.length, equals(1));
+      // 1.5 с пре-ролл + 4 с реплика1 + 5 с пауза + 5 с реплика2 + 0.6 с хвост = ~16.1 с
+      expect(emitted.single.durationSec, closeTo(16.1, 0.5));
+      expect(segmenter.noiseFloorRms, lessThan(0.0030));
+    });
+
+    test('coalesces neighboring short speech bursts before queue into one segment', () {
+      final segmenter = AdaptiveVadSegmenter(config: const VadConfig());
+
+      final t0 = DateTime.utc(2026, 12, 22, 14, 0, 0);
+      final emitted = <CompletedVadSegment>[];
+      var elapsedSec = 0;
+
+      void pushSeconds(Uint8List Function(double) gen, int seconds) {
+        for (int s = 0; s < seconds; s++) {
+          elapsedSec += 1;
+          emitted.addAll(
+            segmenter.addPcmChunk(
+              gen(1.0),
+              chunkEndedAtUtc: t0.add(Duration(seconds: elapsedSec)),
+            ),
+          );
+        }
+      }
+
+      // 5 с тишины + 3 с короткой реплики + 8 с тишины -> сегмент (~5.1 с < 6 с) НЕ уходит в очередь, а удерживается!
+      pushSeconds(_generateSilencePcm16, 5);
+      pushSeconds((d) => _generateSinePcm16(durationSec: d, amplitude: 0.20), 3);
+      pushSeconds(_generateSilencePcm16, 8);
+
+      expect(emitted, isEmpty);
+      expect(segmenter.hasHeldShortSegment, isTrue);
+
+      // Ещё 2 с тишины (итого 10 с между репликами, в пределах mergeGapSec = 15 с) + 4 с продолжения + 9 с тишины
+      pushSeconds(_generateSilencePcm16, 2);
+      pushSeconds((d) => _generateSinePcm16(durationSec: d, amplitude: 0.20, freqHz: 520), 4);
+      pushSeconds(_generateSilencePcm16, 9);
+
+      // Обе короткие реплики склеились локально в ОДИН сегмент до попадания в очередь!
+      expect(emitted.length, equals(1));
+      expect(segmenter.hasHeldShortSegment, isFalse);
+      expect(emitted.single.durationSec, greaterThanOrEqualTo(9.5));
+      expect(emitted.single.speechDurationSec, closeTo(7.0, 0.4));
+    });
+
+    test('discards isolated short burst when no neighboring speech arrives within mergeGapSec', () {
+      final segmenter = AdaptiveVadSegmenter(config: const VadConfig());
+
+      final t0 = DateTime.utc(2026, 12, 22, 14, 30, 0);
+      final emitted = <CompletedVadSegment>[];
+      var elapsedMs = 0;
+
+      void pushHalfSec(Uint8List pcm) {
+        elapsedMs += 500;
+        emitted.addAll(
+          segmenter.addPcmChunk(
+            pcm,
+            chunkEndedAtUtc: t0.add(Duration(milliseconds: elapsedMs)),
+          ),
+        );
+      }
+
+      // 5 с тишины + 2.5 с одиночного всплеска + 26 с тишины (> silenceStopSec 8 с + mergeGapSec 15 с)
+      for (int i = 0; i < 10; i++) {
+        pushHalfSec(_generateSilencePcm16(0.5));
+      }
+      for (int i = 0; i < 5; i++) {
+        pushHalfSec(_generateSinePcm16(durationSec: 0.5, amplitude: 0.22));
+      }
+      for (int i = 0; i < 52; i++) {
+        pushHalfSec(_generateSilencePcm16(0.5));
+      }
+
+      expect(emitted, isEmpty);
+      expect(segmenter.hasHeldShortSegment, isFalse);
+
+      final stats = segmenter.hourlyTracker.snapshot(
+        t0.add(Duration(milliseconds: elapsedMs)),
+      );
+      expect(stats.emittedSegmentsLastHour, equals(0));
+      expect(stats.discardedShortBurstsLastHour, equals(1));
+    });
+
+    test('HallIngestApiClient parses server vad_settings and dialogue_window_settings from verify and heartbeat responses', () async {
       final mockHttp = MockClient((req) async {
         final payload = req.url.path.endsWith('/verify')
             ? {
@@ -314,11 +468,20 @@ void main() {
                 'segment_seconds': 55,
                 'vad_settings': {
                   'enabled': true,
-                  'min_rms': 0.02,
-                  'adaptive_margin_db': 10.5,
-                  'silence_stop_sec': 3.5,
+                  'min_rms': 0.01,
+                  'adaptive_margin_db': 6.5,
+                  'silence_stop_sec': 8.5,
                   'pre_roll_ms': 1800,
                   'max_segment_sec': 55,
+                  'min_segment_sec': 7.0,
+                  'merge_gap_sec': 17.0,
+                },
+                'dialogue_window_settings': {
+                  'enabled': true,
+                  'max_window_min': 12,
+                  'max_window_chars': 15000,
+                  'gap_split_sec': 150,
+                  'min_window_sec': 12,
                 },
               }
             : {
@@ -327,11 +490,20 @@ void main() {
                 'last_seen_at': '2026-12-22T12:00:00.000Z',
                 'vad_settings': {
                   'enabled': true,
-                  'min_rms': 0.018,
-                  'adaptive_margin_db': 8.5,
-                  'silence_stop_sec': 4.5,
+                  'min_rms': 0.008,
+                  'adaptive_margin_db': 6.0,
+                  'silence_stop_sec': 9.0,
                   'pre_roll_ms': 1400,
                   'max_segment_sec': 60,
+                  'min_segment_sec': 6.5,
+                  'merge_gap_sec': 18.0,
+                },
+                'dialogue_window_settings': {
+                  'enabled': true,
+                  'max_window_min': 10,
+                  'max_window_chars': 12000,
+                  'gap_split_sec': 120,
+                  'min_window_sec': 10,
                 },
               };
 
@@ -349,18 +521,33 @@ void main() {
       );
       expect(verifyRes.valid, isTrue);
       expect(verifyRes.vadConfig, isNotNull);
-      expect(verifyRes.vadConfig!.minRms, closeTo(0.02, 0.0001));
-      expect(verifyRes.vadConfig!.silenceStopSec, closeTo(3.5, 0.01));
+      expect(verifyRes.vadConfig!.minRms, closeTo(0.01, 0.0001));
+      expect(verifyRes.vadConfig!.silenceStopSec, closeTo(8.5, 0.01));
       expect(verifyRes.vadConfig!.preRollMs, equals(1800));
       expect(verifyRes.vadConfig!.maxSegmentSec, equals(55));
+      expect(verifyRes.vadConfig!.minSegmentSec, closeTo(7.0, 0.01));
+      expect(verifyRes.vadConfig!.mergeGapSec, closeTo(17.0, 0.01));
+      expect(verifyRes.dialogueWindowConfig, isNotNull);
+      expect(verifyRes.dialogueWindowConfig!.gapSplitSec, equals(150));
+      expect(verifyRes.dialogueWindowConfig!.minWindowSec, equals(12));
+      expect(verifyRes.dialogueWindowConfig!.maxWindowMin, equals(12));
+      expect(verifyRes.dialogueWindowConfig!.maxWindowChars, equals(15000));
 
-      const cfg = HallClientConfig(
+      final cfg = HallClientConfig(
         serverBaseUrl: 'https://server.local',
         hallId: 'hall1',
         hallName: 'Зал 1',
         sourceId: 'android_hall1_01',
         sourceName: 'Телефон Зал 1',
+        vadConfig: verifyRes.vadConfig!,
+        dialogueWindowConfig: verifyRes.dialogueWindowConfig!,
+        serverSettingsSyncedAtIso: '2026-12-22T12:00:00.000Z',
       );
+      final restored = HallClientConfig.tryParseJson(cfg.toJsonString());
+      expect(restored, isNotNull);
+      expect(restored!.dialogueWindowConfig.gapSplitSec, equals(150));
+      expect(restored.serverSettingsSyncedAtIso, equals('2026-12-22T12:00:00.000Z'));
+
       final hbRes = await client.sendHeartbeat(
         config: cfg,
         token: 'htok_valid',
@@ -368,10 +555,15 @@ void main() {
       );
       expect(hbRes.isSuccess, isTrue);
       expect(hbRes.vadConfig, isNotNull);
-      expect(hbRes.vadConfig!.minRms, closeTo(0.018, 0.0001));
-      expect(hbRes.vadConfig!.adaptiveMarginDb, closeTo(8.5, 0.01));
-      expect(hbRes.vadConfig!.silenceStopSec, closeTo(4.5, 0.01));
+      expect(hbRes.vadConfig!.minRms, closeTo(0.008, 0.0001));
+      expect(hbRes.vadConfig!.adaptiveMarginDb, closeTo(6.0, 0.01));
+      expect(hbRes.vadConfig!.silenceStopSec, closeTo(9.0, 0.01));
       expect(hbRes.vadConfig!.preRollMs, equals(1400));
+      expect(hbRes.vadConfig!.minSegmentSec, closeTo(6.5, 0.01));
+      expect(hbRes.vadConfig!.mergeGapSec, closeTo(18.0, 0.01));
+      expect(hbRes.dialogueWindowConfig, isNotNull);
+      expect(hbRes.dialogueWindowConfig!.gapSplitSec, equals(120));
+      expect(hbRes.dialogueWindowConfig!.minWindowSec, equals(10));
     });
 
     test('HallIngestApiClient estimates server clock offset using RTT midpoint and rejects high-RTT outliers', () async {

@@ -222,6 +222,15 @@ class StatusScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: 12),
 
+                // Текущие настройки VAD и диалоговых окон (только чтение, получено с сервера)
+                _ServerSettingsReadOnlyCard(
+                  vadConfig: cfg?.vadConfig ?? const VadConfig(),
+                  dialogueWindowConfig:
+                      cfg?.dialogueWindowConfig ?? const DialogueWindowConfig(),
+                  syncedAtIso: cfg?.serverSettingsSyncedAtIso,
+                ),
+                const SizedBox(height: 12),
+
                 // Паспорт подключения (без токена и без S3!)
                 Card(
                   child: Padding(
@@ -598,7 +607,8 @@ class _VadHourlyCard extends StatelessWidget {
             ),
             const SizedBox(height: 6),
             Text(
-              'Сегментов речи за час: ${stats.emittedSegmentsLastHour} • '
+              'Сегментов речи за час: ${stats.emittedSegmentsLastHour}'
+              '${stats.discardedShortBurstsLastHour > 0 ? ' (отсеяно коротких: ${stats.discardedShortBurstsLastHour})' : ''} • '
               'Уровень: ${stats.currentRmsDb.toStringAsFixed(0)} dBFS '
               '(порог ${stats.effectiveThresholdDb.toStringAsFixed(0)} dBFS)',
               style: Theme.of(context).textTheme.labelSmall?.copyWith(
@@ -609,6 +619,7 @@ class _VadHourlyCard extends StatelessWidget {
             Text(
               vadConfig.enabled
                   ? 'VAD: пауза ${vadConfig.silenceStopSec.toStringAsFixed(1)} с • '
+                      'мин. ${vadConfig.minSegmentSec.toStringAsFixed(0)} с • '
                       'пре-ролл ${(vadConfig.preRollMs / 1000).toStringAsFixed(1)} с • '
                       'макс. ${vadConfig.maxSegmentSec} с'
                   : 'VAD отключён администратором (запись по таймеру ${vadConfig.maxSegmentSec} с)',
@@ -616,6 +627,151 @@ class _VadHourlyCard extends StatelessWidget {
                     color: Colors.grey.shade600,
                   ),
             ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ServerSettingsReadOnlyCard extends StatelessWidget {
+  final VadConfig vadConfig;
+  final DialogueWindowConfig dialogueWindowConfig;
+  final String? syncedAtIso;
+
+  const _ServerSettingsReadOnlyCard({
+    required this.vadConfig,
+    required this.dialogueWindowConfig,
+    required this.syncedAtIso,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final isSynced = syncedAtIso != null && syncedAtIso!.trim().isNotEmpty;
+    final badgeText = isSynced ? 'получено с сервера' : 'по умолчанию';
+    final badgeColor =
+        isSynced ? Colors.teal.shade800 : Colors.blueGrey.shade700;
+    final badgeBg = isSynced ? Colors.teal.shade50 : Colors.blueGrey.shade50;
+    final minRmsDb = rmsToDbfs(vadConfig.minRms).toStringAsFixed(1);
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.tune,
+                  size: 20,
+                  color: Theme.of(context).colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Настройки VAD и диалоговых окон',
+                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                  ),
+                ),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: badgeBg,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    badgeText,
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: badgeColor,
+                          fontWeight: FontWeight.w600,
+                        ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Только чтение • редактирование выполняется в админ-панели',
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: Colors.grey.shade600,
+                  ),
+            ),
+            const Divider(height: 18),
+            Text(
+              'Детектор речи (VAD)',
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: Colors.grey.shade800,
+                  ),
+            ),
+            const SizedBox(height: 4),
+            _InfoRow(
+              'Режим VAD',
+              vadConfig.enabled ? 'Включён' : 'Выключен (таймер)',
+            ),
+            _InfoRow(
+              'Порог тишины',
+              '${vadConfig.minRms.toStringAsFixed(3)} RMS ($minRmsDb dBFS) • '
+                  '+${vadConfig.adaptiveMarginDb.toStringAsFixed(1)} дБ к фону',
+            ),
+            _InfoRow(
+              'Пауза закрытия',
+              '${vadConfig.silenceStopSec.toStringAsFixed(1)} с',
+            ),
+            _InfoRow(
+              'Пре-ролл',
+              '${vadConfig.preRollMs} мс (${(vadConfig.preRollMs / 1000).toStringAsFixed(1)} с)',
+            ),
+            _InfoRow(
+              'Мин. сегмент',
+              '${vadConfig.minSegmentSec.toStringAsFixed(1)} с '
+                  '(склейка пауз до ${vadConfig.mergeGapSec.toStringAsFixed(0)} с)',
+            ),
+            _InfoRow(
+              'Макс. сегмент',
+              '${vadConfig.maxSegmentSec} с',
+            ),
+            const Divider(height: 18),
+            Text(
+              'Диалоговые окна (сервер)',
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: Colors.grey.shade800,
+                  ),
+            ),
+            const SizedBox(height: 4),
+            _InfoRow(
+              'Склейка окон',
+              dialogueWindowConfig.enabled
+                  ? 'Включена'
+                  : 'Выключена (посегментно)',
+            ),
+            _InfoRow(
+              'Разрыв окна',
+              '${dialogueWindowConfig.gapSplitSec} с тишины',
+            ),
+            _InfoRow(
+              'Мин. окно ASR',
+              '${dialogueWindowConfig.minWindowSec} с',
+            ),
+            _InfoRow(
+              'Макс. окно',
+              '${dialogueWindowConfig.maxWindowMin} мин • '
+                  'до ${dialogueWindowConfig.maxWindowChars} симв.',
+            ),
+            if (isSynced) ...[
+              const SizedBox(height: 4),
+              Text(
+                'Синхронизировано: $syncedAtIso',
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: Colors.grey.shade600,
+                    ),
+              ),
+            ],
           ],
         ),
       ),

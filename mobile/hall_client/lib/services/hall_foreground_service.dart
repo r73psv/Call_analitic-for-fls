@@ -404,6 +404,13 @@ class HallRecorderController extends ChangeNotifier {
     final resolvedVad = result.vadConfig ??
         _config?.vadConfig ??
         const VadConfig();
+    final resolvedDialogueWindow = result.dialogueWindowConfig ??
+        _config?.dialogueWindowConfig ??
+        const DialogueWindowConfig();
+    final syncedAtIso =
+        (result.vadConfig != null || result.dialogueWindowConfig != null)
+            ? DateTime.now().toUtc().toIso8601String()
+            : _config?.serverSettingsSyncedAtIso;
     final initialClockOffsetMs =
         result.estimatedClockOffsetMs ?? _config?.serverClockOffsetMs ?? 0;
     final initialClockSyncAtIso = result.estimatedClockOffsetMs != null
@@ -429,6 +436,8 @@ class HallRecorderController extends ChangeNotifier {
       autoStartOnBoot: autoStartOnBoot,
       recordingDesired: true,
       vadConfig: resolvedVad,
+      dialogueWindowConfig: resolvedDialogueWindow,
+      serverSettingsSyncedAtIso: syncedAtIso,
       serverClockOffsetMs: initialClockOffsetMs,
       lastClockSyncAtIso: initialClockSyncAtIso,
     );
@@ -478,8 +487,12 @@ class HallRecorderController extends ChangeNotifier {
           );
           return;
         }
-        if (check.valid && check.vadConfig != null) {
-          await _applyServerVadConfigIfChanged(check.vadConfig);
+        if (check.valid &&
+            (check.vadConfig != null || check.dialogueWindowConfig != null)) {
+          await _applyServerHallSettingsIfChanged(
+            nextVad: check.vadConfig,
+            nextDialogueWindow: check.dialogueWindowConfig,
+          );
         }
         if (check.valid && check.estimatedClockOffsetMs != null) {
           await _applyServerClockOffsetIfAvailable(check.estimatedClockOffsetMs);
@@ -717,25 +730,49 @@ class HallRecorderController extends ChangeNotifier {
     );
   }
 
-  Future<void> _applyServerVadConfigIfChanged(VadConfig? nextVad) async {
+  Future<void> _applyServerHallSettingsIfChanged({
+    VadConfig? nextVad,
+    DialogueWindowConfig? nextDialogueWindow,
+  }) async {
     final cfg = _config;
-    if (nextVad == null || cfg == null) return;
-    if (nextVad == cfg.vadConfig) return;
+    if (cfg == null) return;
+    if (nextVad == null && nextDialogueWindow == null) return;
 
-    _vadSegmenter.updateConfig(nextVad);
+    final effectiveVad = nextVad ?? cfg.vadConfig;
+    final effectiveWindow = nextDialogueWindow ?? cfg.dialogueWindowConfig;
+    final vadChanged = nextVad != null && nextVad != cfg.vadConfig;
+    final windowChanged =
+        nextDialogueWindow != null && nextDialogueWindow != cfg.dialogueWindowConfig;
+    final firstServerSync = cfg.serverSettingsSyncedAtIso == null;
+
+    if (!vadChanged && !windowChanged && !firstServerSync) return;
+
+    if (vadChanged) {
+      _vadSegmenter.updateConfig(effectiveVad);
+    }
+
+    final syncedAtIso = DateTime.now().toUtc().toIso8601String();
     final updated = cfg.copyWith(
-      vadConfig: nextVad,
-      segmentSeconds: nextVad.maxSegmentSec,
+      vadConfig: effectiveVad,
+      dialogueWindowConfig: effectiveWindow,
+      serverSettingsSyncedAtIso: syncedAtIso,
+      segmentSeconds: effectiveVad.maxSegmentSec,
     );
     _config = updated;
     await _configStorage.saveConfig(updated);
-    await _logger.info(
-      'vad_config_synced',
-      'Обновлены параметры VAD с сервера: enabled=${nextVad.enabled}, '
-          'minRms=${nextVad.minRms}, margin=${nextVad.adaptiveMarginDb}dB, '
-          'pause=${nextVad.silenceStopSec}s, preRoll=${nextVad.preRollMs}ms, '
-          'maxSeg=${nextVad.maxSegmentSec}s.',
-    );
+
+    if (vadChanged || windowChanged) {
+      await _logger.info(
+        'vad_config_synced',
+        'Обновлены настройки с сервера: VAD=${effectiveVad.enabled ? 'вкл' : 'выкл'} '
+            '(minRms=${effectiveVad.minRms}, margin=${effectiveVad.adaptiveMarginDb} dB, '
+            'pause=${effectiveVad.silenceStopSec} с, preRoll=${effectiveVad.preRollMs} мс, '
+            'minSeg=${effectiveVad.minSegmentSec} с, maxSeg=${effectiveVad.maxSegmentSec} с), '
+            'окно=${effectiveWindow.enabled ? 'вкл' : 'выкл'} '
+            '(gap=${effectiveWindow.gapSplitSec} с, minWin=${effectiveWindow.minWindowSec} с, '
+            'maxWin=${effectiveWindow.maxWindowMin} мин).',
+      );
+    }
     notifyListeners();
   }
 
@@ -1142,8 +1179,11 @@ class HallRecorderController extends ChangeNotifier {
       _lastHeartbeatAtIso =
           res.lastSeenAt ?? _lastSuccessfulContactUtc!.toIso8601String();
       await _configStorage.saveLastHeartbeatAt(_lastHeartbeatAtIso!);
-      if (res.vadConfig != null) {
-        await _applyServerVadConfigIfChanged(res.vadConfig);
+      if (res.vadConfig != null || res.dialogueWindowConfig != null) {
+        await _applyServerHallSettingsIfChanged(
+          nextVad: res.vadConfig,
+          nextDialogueWindow: res.dialogueWindowConfig,
+        );
       }
       if (res.estimatedClockOffsetMs != null) {
         await _applyServerClockOffsetIfAvailable(res.estimatedClockOffsetMs);

@@ -110,6 +110,7 @@ export interface HallInboxPollFileOutcome {
     | 'failed'
     | 'contract_normalized'
     | 'dialogue_window_buffered'
+    | 'dialogue_window_skipped_short'
     | 'waiting_manifest_pair'
     | 'unsorted';
   callId?: string;
@@ -132,6 +133,7 @@ export interface HallInboxPollResult {
   contractWaitingPairsCount?: number;
   dialogueWindowsFlushedCount?: number;
   dialogueSegmentsBufferedCount?: number;
+  dialogueShortWindowsSkippedCount?: number;
   unsortedMovedCount?: number;
   orphansMovedCount?: number;
   waitingPairCount?: number;
@@ -487,6 +489,8 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
     awaitingConfirmationCount: 0,
     duplicateCount: 0,
     failedCount: 0,
+    dialogueWindowsFlushedCount: 0,
+    dialogueShortWindowsSkippedCount: 0,
     outcomes: [],
   };
 
@@ -1232,6 +1236,53 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
 
         for (const win of windowsToFlush) {
           const windowFilename = buildDialogueWindowFilename(win);
+          const firstSeg = win.segments[0];
+          const segmentIds = win.segments.map((s) => s.segment_id);
+          const archiveKeys = win.segments.map((s) => s.archive_s3_key);
+
+          // Изолированные короткие окна (< minWindowSec, без соседей в пределах gapSplitSec)
+          // НЕ отправляем на ASR и GigaChat — экономим вызовы LLM и не создаём пустые карточки.
+          // Исходные зашифрованные сегменты при этом уже сохранены в S3-архиве (152-ФЗ).
+          if (
+            dialogueSettings.minWindowSec > 0 &&
+            win.total_speech_sec < dialogueSettings.minWindowSec
+          ) {
+            if (Array.isArray(effectiveContractDb.hallSegments)) {
+              const segIdSet = new Set(segmentIds);
+              for (const segRecord of effectiveContractDb.hallSegments) {
+                if (segIdSet.has(segRecord.id)) {
+                  segRecord.status = 'skipped_short';
+                  segRecord.call_id = null;
+                }
+              }
+            }
+            for (const seg of win.segments) {
+              inMemoryNormalizedBuffers.delete(seg.processing_s3_key);
+              await adapter.deleteObject(seg.processing_s3_key).catch(() => {});
+            }
+            if (deps.persistDb) {
+              await deps.persistDb(effectiveContractDb);
+            }
+            result.dialogueShortWindowsSkippedCount =
+              (result.dialogueShortWindowsSkippedCount || 0) + 1;
+            deps.appendLog(
+              'info',
+              'hall',
+              `[S3 Inbox] Пропущено изолированное короткое окно "${windowFilename}" (${win.total_speech_sec.toFixed(1)} с < ${dialogueSettings.minWindowSec} с, ${win.segments.length} сегм.) — ASR и GigaChat не вызывались.`,
+              `hallId=${win.hall_id}, sourceId=${win.source_id}, windowId=${win.window_id}, archives=${archiveKeys.length}`
+            );
+            result.outcomes.push({
+              key: firstSeg.s3_audio_key,
+              filename: windowFilename,
+              status: 'dialogue_window_skipped_short',
+              processingKey: firstSeg.processing_s3_key,
+              archiveKey: firstSeg.archive_s3_key,
+              dialogueWindowId: win.window_id,
+              stitchedSegmentCount: win.segments.length,
+            });
+            continue;
+          }
+
           try {
             const wavInputs = [];
             for (const seg of win.segments) {
@@ -1248,7 +1299,6 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
             }
 
             const stitched = stitchNormalizedMono16kWavBuffers(wavInputs);
-            const firstSeg = win.segments[0];
             const lastSeg = win.segments[win.segments.length - 1];
             const existingCalls = deps.getExistingCalls();
             const windowValidation = validateHallAudioFile({
@@ -1264,9 +1314,6 @@ export async function runHallInboxPollCycle(deps: HallInboxPollerDeps): Promise<
                 windowValidation.errorMessage || 'Склеенное диалоговое окно не прошло валидацию аудио.'
               );
             }
-
-            const segmentIds = win.segments.map((s) => s.segment_id);
-            const archiveKeys = win.segments.map((s) => s.archive_s3_key);
 
             const ingested = await deps.ingestValidatedFile({
               buffer: stitched.wavBuffer,

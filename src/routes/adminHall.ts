@@ -297,10 +297,12 @@ function buildEffectiveHallSettingsPayload(store: AppDatabase, inboxPrefix: stri
     hallVadSilenceStopSec: vad.silenceStopSec,
     hallVadPreRollMs: vad.preRollMs,
     hallVadMaxSegmentSec: vad.maxSegmentSec,
+    hallVadMinSegmentSec: vad.minSegmentSec,
     hallDialogueWindowEnabled: dialogue.enabled,
     hallDialogueWindowMaxMin: dialogue.maxWindowMin,
     hallDialogueWindowMaxChars: dialogue.maxWindowChars,
     hallDialogueGapSplitSec: dialogue.gapSplitSec,
+    hallDialogueMinWindowSec: dialogue.minWindowSec,
   };
 }
 
@@ -1225,6 +1227,21 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
         changes.push(`hallVadMaxSegmentSec=${val}`);
       }
 
+      if (body.hallVadMinSegmentSec !== undefined) {
+        const val = Number(body.hallVadMinSegmentSec);
+        if (
+          !Number.isFinite(val) ||
+          val < HALL_VAD_BOUNDS.minSegmentSec.min ||
+          val > HALL_VAD_BOUNDS.minSegmentSec.max
+        ) {
+          return res.status(400).json({
+            error: `Поле hallVadMinSegmentSec должно быть числом в диапазоне ${HALL_VAD_BOUNDS.minSegmentSec.min}..${HALL_VAD_BOUNDS.minSegmentSec.max} сек.`,
+          });
+        }
+        store.config.hallVadMinSegmentSec = Number(val.toFixed(1));
+        changes.push(`hallVadMinSegmentSec=${store.config.hallVadMinSegmentSec}`);
+      }
+
       if (body.hallDialogueWindowEnabled !== undefined) {
         if (typeof body.hallDialogueWindowEnabled !== 'boolean') {
           return res.status(400).json({
@@ -1281,6 +1298,22 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
         }
         store.config.hallDialogueGapSplitSec = val;
         changes.push(`hallDialogueGapSplitSec=${val}`);
+      }
+
+      if (body.hallDialogueMinWindowSec !== undefined) {
+        const val = Number(body.hallDialogueMinWindowSec);
+        if (
+          !Number.isFinite(val) ||
+          !Number.isInteger(val) ||
+          val < HALL_DIALOGUE_WINDOW_BOUNDS.minWindowSec.min ||
+          val > HALL_DIALOGUE_WINDOW_BOUNDS.minWindowSec.max
+        ) {
+          return res.status(400).json({
+            error: `Поле hallDialogueMinWindowSec должно быть целым числом в диапазоне ${HALL_DIALOGUE_WINDOW_BOUNDS.minWindowSec.min}..${HALL_DIALOGUE_WINDOW_BOUNDS.minWindowSec.max} сек.`,
+          });
+        }
+        store.config.hallDialogueMinWindowSec = val;
+        changes.push(`hallDialogueMinWindowSec=${val}`);
       }
 
       if (changes.length === 0) {

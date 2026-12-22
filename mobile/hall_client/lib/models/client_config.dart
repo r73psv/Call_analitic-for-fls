@@ -30,6 +30,89 @@ enum ClientRuntimeState {
   stopped,
 }
 
+/// Серверные параметры склейки диалоговых окон (только чтение на клиенте,
+/// синхронизируются с сервером через `/api/hall/ingest/verify` и `heartbeat_only`).
+class DialogueWindowConfig {
+  static const bool defaultEnabled = true;
+  static const int defaultMaxWindowMin = 10;
+  static const int defaultMaxWindowChars = 12000;
+  static const int defaultGapSplitSec = 120;
+  static const int defaultMinWindowSec = 10;
+
+  final bool enabled;
+  final int maxWindowMin;
+  final int maxWindowChars;
+  final int gapSplitSec;
+  final int minWindowSec;
+
+  const DialogueWindowConfig({
+    this.enabled = defaultEnabled,
+    this.maxWindowMin = defaultMaxWindowMin,
+    this.maxWindowChars = defaultMaxWindowChars,
+    this.gapSplitSec = defaultGapSplitSec,
+    this.minWindowSec = defaultMinWindowSec,
+  });
+
+  DialogueWindowConfig clamped() {
+    return DialogueWindowConfig(
+      enabled: enabled,
+      maxWindowMin: maxWindowMin.clamp(2, 30),
+      maxWindowChars: maxWindowChars.clamp(2000, 100000),
+      gapSplitSec: gapSplitSec.clamp(60, 1800),
+      minWindowSec: minWindowSec.clamp(0, 60),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'enabled': enabled,
+        'maxWindowMin': maxWindowMin,
+        'maxWindowChars': maxWindowChars,
+        'gapSplitSec': gapSplitSec,
+        'minWindowSec': minWindowSec,
+      };
+
+  static DialogueWindowConfig? tryFromMap(Object? raw) {
+    if (raw is! Map) return null;
+    final map = Map<String, dynamic>.from(raw);
+    return DialogueWindowConfig(
+      enabled: map['enabled'] as bool? ?? defaultEnabled,
+      maxWindowMin:
+          ((map['max_window_min'] ?? map['maxWindowMin']) as num?)?.toInt() ??
+              defaultMaxWindowMin,
+      maxWindowChars:
+          ((map['max_window_chars'] ?? map['maxWindowChars']) as num?)
+                  ?.toInt() ??
+              defaultMaxWindowChars,
+      gapSplitSec:
+          ((map['gap_split_sec'] ?? map['gapSplitSec']) as num?)?.toInt() ??
+              defaultGapSplitSec,
+      minWindowSec:
+          ((map['min_window_sec'] ?? map['minWindowSec']) as num?)?.toInt() ??
+              defaultMinWindowSec,
+    ).clamped();
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is DialogueWindowConfig &&
+        other.enabled == enabled &&
+        other.maxWindowMin == maxWindowMin &&
+        other.maxWindowChars == maxWindowChars &&
+        other.gapSplitSec == gapSplitSec &&
+        other.minWindowSec == minWindowSec;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        enabled,
+        maxWindowMin,
+        maxWindowChars,
+        gapSplitSec,
+        minWindowSec,
+      );
+}
+
 /// Несекретная конфигурация клиента (хранится в SharedPreferences).
 /// Токен зала и хэш PIN НИКОГДА не попадают в этот объект — они хранятся
 /// исключительно в Android Keystore через `SecureCredentialsStore`.
@@ -62,6 +145,8 @@ class HallClientConfig {
   final bool autoStartOnBoot;
   final bool recordingDesired;
   final VadConfig vadConfig;
+  final DialogueWindowConfig dialogueWindowConfig;
+  final String? serverSettingsSyncedAtIso;
   final int serverClockOffsetMs;
   final String? lastClockSyncAtIso;
 
@@ -80,6 +165,8 @@ class HallClientConfig {
     this.autoStartOnBoot = true,
     this.recordingDesired = false,
     this.vadConfig = const VadConfig(),
+    this.dialogueWindowConfig = const DialogueWindowConfig(),
+    this.serverSettingsSyncedAtIso,
     this.serverClockOffsetMs = 0,
     this.lastClockSyncAtIso,
   });
@@ -110,6 +197,8 @@ class HallClientConfig {
     bool? autoStartOnBoot,
     bool? recordingDesired,
     VadConfig? vadConfig,
+    DialogueWindowConfig? dialogueWindowConfig,
+    String? serverSettingsSyncedAtIso,
     int? serverClockOffsetMs,
     String? lastClockSyncAtIso,
   }) {
@@ -129,6 +218,9 @@ class HallClientConfig {
       autoStartOnBoot: autoStartOnBoot ?? this.autoStartOnBoot,
       recordingDesired: recordingDesired ?? this.recordingDesired,
       vadConfig: vadConfig ?? this.vadConfig,
+      dialogueWindowConfig: dialogueWindowConfig ?? this.dialogueWindowConfig,
+      serverSettingsSyncedAtIso:
+          serverSettingsSyncedAtIso ?? this.serverSettingsSyncedAtIso,
       serverClockOffsetMs: serverClockOffsetMs ?? this.serverClockOffsetMs,
       lastClockSyncAtIso: lastClockSyncAtIso ?? this.lastClockSyncAtIso,
     );
@@ -149,6 +241,9 @@ class HallClientConfig {
         'autoStartOnBoot': autoStartOnBoot,
         'recordingDesired': recordingDesired,
         'vadConfig': vadConfig.toJson(),
+        'dialogueWindowConfig': dialogueWindowConfig.toJson(),
+        if (serverSettingsSyncedAtIso != null)
+          'serverSettingsSyncedAtIso': serverSettingsSyncedAtIso,
         'serverClockOffsetMs': serverClockOffsetMs,
         if (lastClockSyncAtIso != null) 'lastClockSyncAtIso': lastClockSyncAtIso,
       };
@@ -177,6 +272,10 @@ class HallClientConfig {
       autoStartOnBoot: json['autoStartOnBoot'] as bool? ?? true,
       recordingDesired: json['recordingDesired'] as bool? ?? false,
       vadConfig: VadConfig.tryFromMap(json['vadConfig']) ?? const VadConfig(),
+      dialogueWindowConfig:
+          DialogueWindowConfig.tryFromMap(json['dialogueWindowConfig']) ??
+              const DialogueWindowConfig(),
+      serverSettingsSyncedAtIso: json['serverSettingsSyncedAtIso'] as String?,
       serverClockOffsetMs: (json['serverClockOffsetMs'] as num?)?.toInt() ?? 0,
       lastClockSyncAtIso: json['lastClockSyncAtIso'] as String?,
     );

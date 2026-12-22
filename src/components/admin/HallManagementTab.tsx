@@ -102,15 +102,17 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
   const [graceSecDraft, setGraceSecDraft] = useState<string>('120');
   const [maxMbDraft, setMaxMbDraft] = useState<string>('50');
   const [vadEnabledDraft, setVadEnabledDraft] = useState<boolean>(true);
-  const [vadMinRmsDraft, setVadMinRmsDraft] = useState<string>('0.015');
-  const [vadAdaptiveMarginDbDraft, setVadAdaptiveMarginDbDraft] = useState<string>('9');
-  const [vadSilenceStopSecDraft, setVadSilenceStopSecDraft] = useState<string>('4');
+  const [vadMinRmsDraft, setVadMinRmsDraft] = useState<string>('0.008');
+  const [vadAdaptiveMarginDbDraft, setVadAdaptiveMarginDbDraft] = useState<string>('6');
+  const [vadSilenceStopSecDraft, setVadSilenceStopSecDraft] = useState<string>('8');
   const [vadPreRollMsDraft, setVadPreRollMsDraft] = useState<string>('1500');
   const [vadMaxSegmentSecDraft, setVadMaxSegmentSecDraft] = useState<string>('60');
+  const [vadMinSegmentSecDraft, setVadMinSegmentSecDraft] = useState<string>('6');
   const [dialogueWindowEnabledDraft, setDialogueWindowEnabledDraft] = useState<boolean>(true);
   const [dialogueWindowMaxMinDraft, setDialogueWindowMaxMinDraft] = useState<string>('10');
   const [dialogueWindowMaxCharsDraft, setDialogueWindowMaxCharsDraft] = useState<string>('12000');
-  const [dialogueGapSplitSecDraft, setDialogueGapSplitSecDraft] = useState<string>('90');
+  const [dialogueGapSplitSecDraft, setDialogueGapSplitSecDraft] = useState<string>('120');
+  const [dialogueMinWindowSecDraft, setDialogueMinWindowSecDraft] = useState<string>('10');
   const [savingSettings, setSavingSettings] = useState<boolean>(false);
 
   // Модальные окна
@@ -215,15 +217,17 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
           setGraceSecDraft(String(Math.max(1, Math.round(typedSettings.settings.hallOrphanGraceMs / 1000))));
           setMaxMbDraft(String(typedSettings.settings.hallIngestMaxSegmentMb));
           setVadEnabledDraft(typedSettings.settings.hallVadEnabled ?? true);
-          setVadMinRmsDraft(String(typedSettings.settings.hallVadMinRms ?? 0.015));
-          setVadAdaptiveMarginDbDraft(String(typedSettings.settings.hallVadAdaptiveMarginDb ?? 9));
-          setVadSilenceStopSecDraft(String(typedSettings.settings.hallVadSilenceStopSec ?? 4));
+          setVadMinRmsDraft(String(typedSettings.settings.hallVadMinRms ?? 0.008));
+          setVadAdaptiveMarginDbDraft(String(typedSettings.settings.hallVadAdaptiveMarginDb ?? 6));
+          setVadSilenceStopSecDraft(String(typedSettings.settings.hallVadSilenceStopSec ?? 8));
           setVadPreRollMsDraft(String(typedSettings.settings.hallVadPreRollMs ?? 1500));
           setVadMaxSegmentSecDraft(String(typedSettings.settings.hallVadMaxSegmentSec ?? 60));
+          setVadMinSegmentSecDraft(String(typedSettings.settings.hallVadMinSegmentSec ?? 6));
           setDialogueWindowEnabledDraft(typedSettings.settings.hallDialogueWindowEnabled ?? true);
           setDialogueWindowMaxMinDraft(String(typedSettings.settings.hallDialogueWindowMaxMin ?? 10));
           setDialogueWindowMaxCharsDraft(String(typedSettings.settings.hallDialogueWindowMaxChars ?? 12000));
-          setDialogueGapSplitSecDraft(String(typedSettings.settings.hallDialogueGapSplitSec ?? 90));
+          setDialogueGapSplitSecDraft(String(typedSettings.settings.hallDialogueGapSplitSec ?? 120));
+          setDialogueMinWindowSecDraft(String(typedSettings.settings.hallDialogueMinWindowSec ?? 10));
         }
         setRecentSegmentsCount(typedSettings.recentSegmentsCount || 0);
         setDailyStats(Array.isArray(typedSettings.dailyStats) ? typedSettings.dailyStats : []);
@@ -601,9 +605,11 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
       const vadSilenceStopSec = Number.parseFloat(vadSilenceStopSecDraft);
       const vadPreRollMs = Number.parseInt(vadPreRollMsDraft, 10);
       const vadMaxSegmentSec = Number.parseInt(vadMaxSegmentSecDraft, 10);
+      const vadMinSegmentSec = Number.parseFloat(vadMinSegmentSecDraft);
       const dialogueWindowMaxMin = Number.parseInt(dialogueWindowMaxMinDraft, 10);
       const dialogueWindowMaxChars = Number.parseInt(dialogueWindowMaxCharsDraft, 10);
       const dialogueGapSplitSec = Number.parseInt(dialogueGapSplitSecDraft, 10);
+      const dialogueMinWindowSec = Number.parseInt(dialogueMinWindowSecDraft, 10);
 
       if (!Number.isInteger(graceSec) || graceSec < 1 || graceSec > 3600) {
         throw new Error('Буфер ожидания пары должен быть целым числом от 1 до 3600 секунд.');
@@ -617,8 +623,8 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
       if (!Number.isFinite(vadAdaptiveMarginDb) || vadAdaptiveMarginDb < 3 || vadAdaptiveMarginDb > 24) {
         throw new Error('Адаптивный запас VAD над фоном должен быть от 3 до 24 дБ.');
       }
-      if (!Number.isFinite(vadSilenceStopSec) || vadSilenceStopSec < 2 || vadSilenceStopSec > 15) {
-        throw new Error('Пауза тишины после речи должна быть от 2 до 15 секунд.');
+      if (!Number.isFinite(vadSilenceStopSec) || vadSilenceStopSec < 2 || vadSilenceStopSec > 30) {
+        throw new Error('Пауза тишины после речи должна быть от 2 до 30 секунд.');
       }
       if (!Number.isInteger(vadPreRollMs) || vadPreRollMs < 500 || vadPreRollMs > 3000) {
         throw new Error('Пре-ролл буфер до начала речи должен быть от 500 до 3000 мс.');
@@ -626,14 +632,20 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
       if (!Number.isInteger(vadMaxSegmentSec) || vadMaxSegmentSec < 15 || vadMaxSegmentSec > 60) {
         throw new Error('Макс. длина непрерывного сегмента должна быть от 15 до 60 секунд.');
       }
+      if (!Number.isFinite(vadMinSegmentSec) || vadMinSegmentSec < 0 || vadMinSegmentSec > 20) {
+        throw new Error('Мин. длительность отправляемого сегмента должна быть от 0 до 20 секунд.');
+      }
       if (!Number.isInteger(dialogueWindowMaxMin) || dialogueWindowMaxMin < 2 || dialogueWindowMaxMin > 30) {
         throw new Error('Макс. длительность диалогового окна должна быть от 2 до 30 минут.');
       }
       if (!Number.isInteger(dialogueWindowMaxChars) || dialogueWindowMaxChars < 2000 || dialogueWindowMaxChars > 100000) {
         throw new Error('Лимит текста на диалоговое окно должен быть от 2000 до 100000 символов.');
       }
-      if (!Number.isInteger(dialogueGapSplitSec) || dialogueGapSplitSec < 15 || dialogueGapSplitSec > 1800) {
-        throw new Error('Порог тишины для разрыва диалогового окна должен быть от 15 до 1800 секунд.');
+      if (!Number.isInteger(dialogueGapSplitSec) || dialogueGapSplitSec < 60 || dialogueGapSplitSec > 1800) {
+        throw new Error('Порог тишины для разрыва диалогового окна должен быть от 60 до 1800 секунд.');
+      }
+      if (!Number.isInteger(dialogueMinWindowSec) || dialogueMinWindowSec < 0 || dialogueMinWindowSec > 60) {
+        throw new Error('Мин. длительность окна для отправки в ASR/GigaChat должна быть от 0 до 60 секунд.');
       }
 
       const res = await fetch('/api/admin/hall-settings', {
@@ -649,10 +661,12 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
           hallVadSilenceStopSec: vadSilenceStopSec,
           hallVadPreRollMs: vadPreRollMs,
           hallVadMaxSegmentSec: vadMaxSegmentSec,
+          hallVadMinSegmentSec: vadMinSegmentSec,
           hallDialogueWindowEnabled: dialogueWindowEnabledDraft,
           hallDialogueWindowMaxMin: dialogueWindowMaxMin,
           hallDialogueWindowMaxChars: dialogueWindowMaxChars,
           hallDialogueGapSplitSec: dialogueGapSplitSec,
+          hallDialogueMinWindowSec: dialogueMinWindowSec,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -684,15 +698,17 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
         Number.parseInt(graceSecDraft, 10) * 1000 !== contractSettings.hallOrphanGraceMs ||
         Number.parseInt(maxMbDraft, 10) !== contractSettings.hallIngestMaxSegmentMb ||
         vadEnabledDraft !== (contractSettings.hallVadEnabled ?? true) ||
-        Math.abs((Number.parseFloat(vadMinRmsDraft) || 0) - (contractSettings.hallVadMinRms ?? 0.015)) > 0.00005 ||
-        Math.abs((Number.parseFloat(vadAdaptiveMarginDbDraft) || 0) - (contractSettings.hallVadAdaptiveMarginDb ?? 9)) > 0.05 ||
-        Math.abs((Number.parseFloat(vadSilenceStopSecDraft) || 0) - (contractSettings.hallVadSilenceStopSec ?? 4)) > 0.05 ||
+        Math.abs((Number.parseFloat(vadMinRmsDraft) || 0) - (contractSettings.hallVadMinRms ?? 0.008)) > 0.00005 ||
+        Math.abs((Number.parseFloat(vadAdaptiveMarginDbDraft) || 0) - (contractSettings.hallVadAdaptiveMarginDb ?? 6)) > 0.05 ||
+        Math.abs((Number.parseFloat(vadSilenceStopSecDraft) || 0) - (contractSettings.hallVadSilenceStopSec ?? 8)) > 0.05 ||
         Number.parseInt(vadPreRollMsDraft, 10) !== (contractSettings.hallVadPreRollMs ?? 1500) ||
         Number.parseInt(vadMaxSegmentSecDraft, 10) !== (contractSettings.hallVadMaxSegmentSec ?? 60) ||
+        Math.abs((Number.parseFloat(vadMinSegmentSecDraft) || 0) - (contractSettings.hallVadMinSegmentSec ?? 6)) > 0.05 ||
         dialogueWindowEnabledDraft !== (contractSettings.hallDialogueWindowEnabled ?? true) ||
         Number.parseInt(dialogueWindowMaxMinDraft, 10) !== (contractSettings.hallDialogueWindowMaxMin ?? 10) ||
         Number.parseInt(dialogueWindowMaxCharsDraft, 10) !== (contractSettings.hallDialogueWindowMaxChars ?? 12000) ||
-        Number.parseInt(dialogueGapSplitSecDraft, 10) !== (contractSettings.hallDialogueGapSplitSec ?? 90))
+        Number.parseInt(dialogueGapSplitSecDraft, 10) !== (contractSettings.hallDialogueGapSplitSec ?? 120) ||
+        Number.parseInt(dialogueMinWindowSecDraft, 10) !== (contractSettings.hallDialogueMinWindowSec ?? 10))
   );
 
   return (
@@ -1775,7 +1791,7 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
                         </span>
                       </div>
                       <p className="mt-1 text-[11px] text-slate-500">
-                        Нижний порог речи (0.002–0.25, по умолчанию 0.015).
+                        Нижний порог речи (0.002–0.25, по умолчанию 0.008 для речи вполголоса).
                       </p>
                     </div>
 
@@ -1799,7 +1815,7 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
                         <span className="text-[11px] text-slate-500">дБ (3–24)</span>
                       </div>
                       <p className="mt-1 text-[11px] text-slate-500">
-                        Превышение над адаптивным уровнем шума зала.
+                        Превышение над квантильным уровнем шума зала (по умолчанию 6 дБ).
                       </p>
                     </div>
 
@@ -1812,7 +1828,7 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
                           id="hall-vad-silence-stop"
                           type="number"
                           min={2}
-                          max={15}
+                          max={30}
                           step={0.5}
                           value={vadSilenceStopSecDraft}
                           onChange={(e) => setVadSilenceStopSecDraft(e.target.value)}
@@ -1820,10 +1836,34 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
                           className="w-28 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
                           required
                         />
-                        <span className="text-[11px] text-slate-500">сек (2–15)</span>
+                        <span className="text-[11px] text-slate-500">сек (2–30)</span>
                       </div>
                       <p className="mt-1 text-[11px] text-slate-500">
-                        Тишина после речи, закрывающая сегмент (по умолчанию 4 с).
+                        Тишина после речи, закрывающая сегмент (по умолчанию 8 с).
+                      </p>
+                    </div>
+
+                    <div>
+                      <label htmlFor="hall-vad-min-segment" className="block text-xs font-medium text-slate-800">
+                        Мин. длительность сегмента (сек)
+                      </label>
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <input
+                          id="hall-vad-min-segment"
+                          type="number"
+                          min={0}
+                          max={20}
+                          step={0.5}
+                          value={vadMinSegmentSecDraft}
+                          onChange={(e) => setVadMinSegmentSecDraft(e.target.value)}
+                          disabled={savingSettings}
+                          className="w-28 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+                          required
+                        />
+                        <span className="text-[11px] text-slate-500">сек (0–20)</span>
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-500">
+                        Короткие фрагменты склеиваются с соседом или отсеиваются до очереди (6 с).
                       </p>
                     </div>
 
@@ -1890,7 +1930,8 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
                       <p className="mt-1 text-xs text-slate-600 leading-relaxed">
                         Объединяет подряд идущие речевые сегменты одного источника в единое
                         диалоговое окно перед расшифровкой и оценкой, сохраняя контекст разговора.
-                        Исходные сегменты по-прежнему шифруются и хранятся в S3-архиве (152-ФЗ).
+                        Изолированные короткие фрагменты без соседей не тратят вызовы ASR/GigaChat;
+                        исходные сегменты по-прежнему шифруются и хранятся в S3-архиве (152-ФЗ).
                       </p>
                     </div>
                     <label className="inline-flex items-center gap-2.5 shrink-0 cursor-pointer pt-0.5">
@@ -1908,7 +1949,7 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
                     </label>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
                     <div>
                       <label htmlFor="hall-window-max-min" className="block text-xs font-medium text-slate-800">
                         Макс. длительность окна (мин)
@@ -1941,7 +1982,7 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
                         <input
                           id="hall-window-gap-sec"
                           type="number"
-                          min={15}
+                          min={60}
                           max={1800}
                           step={5}
                           value={dialogueGapSplitSecDraft}
@@ -1950,10 +1991,34 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
                           className="w-28 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
                           required
                         />
-                        <span className="text-[11px] text-slate-500">сек (15–1800)</span>
+                        <span className="text-[11px] text-slate-500">сек (60–1800)</span>
                       </div>
                       <p className="mt-1 text-[11px] text-slate-500">
-                        Пауза без речи, закрывающая диалог и отправляющая его на ASR.
+                        Большая пауза тишины, закрывающая диалог (по умолчанию 120 с).
+                      </p>
+                    </div>
+
+                    <div>
+                      <label htmlFor="hall-window-min-sec" className="block text-xs font-medium text-slate-800">
+                        Мин. окно для ASR/GigaChat (сек)
+                      </label>
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <input
+                          id="hall-window-min-sec"
+                          type="number"
+                          min={0}
+                          max={60}
+                          step={1}
+                          value={dialogueMinWindowSecDraft}
+                          onChange={(e) => setDialogueMinWindowSecDraft(e.target.value)}
+                          disabled={savingSettings}
+                          className="w-28 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+                          required
+                        />
+                        <span className="text-[11px] text-slate-500">сек (0–60)</span>
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-500">
+                        Изолированные окна короче порога не отправляются в ASR/GigaChat (10 с).
                       </p>
                     </div>
 
