@@ -18,6 +18,28 @@ class HallEventLogger {
 
   List<String> get recentEntries => List<String>.unmodifiable(_ring);
 
+  /// Подгружает хвост локального файла журнала при старте приложения,
+  /// чтобы записи нативного `BootCompletedReceiver` (до запуска Flutter)
+  /// были видны в UI-разделе «Журнал событий».
+  Future<void> loadRecentFromFile() async {
+    final file = _logFile;
+    if (file == null) return;
+    try {
+      if (!await file.exists()) return;
+      final lines = await file.readAsLines();
+      final nonEmpty = lines.where((line) => line.trim().isNotEmpty).toList();
+      final start = nonEmpty.length > maxMemoryEntries
+          ? nonEmpty.length - maxMemoryEntries
+          : 0;
+      _ring.clear();
+      for (var i = start; i < nonEmpty.length; i++) {
+        _ring.addLast(sanitize(nonEmpty[i]));
+      }
+    } catch (_) {
+      // Ошибка чтения лога при старте не должна блокировать запуск клиента
+    }
+  }
+
   /// Маскирует любые токены в произвольной строке до записи в память/файл.
   static String sanitize(String raw) {
     return raw

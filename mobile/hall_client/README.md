@@ -53,13 +53,36 @@ Flutter-приложение для круглосуточной фоновой 
 
 ---
 
-## 4. Сборка APK и установка в обход стора
+## 4. Автоматическое возобновление после перезагрузки (Android 13, 14, 15)
+
+Восстановление после ребута реализовано через нативный `BootCompletedReceiver.kt` (принимает `BOOT_COMPLETED`, `QUICKBOOT_POWERON`, `MY_PACKAGE_REPLACED`) и foreground-контроллер `MainActivity.kt` + `HallRecorderController`. Встроенные фоновые ресиверы плагина `flutter_foreground_task` (`BootReceiver` / `RestartReceiver`) намеренно удалены (`tools:node="remove"`, `autoRunOnBoot: false`, `allowAutoRestart: false`), чтобы исключить краш-луп.
+
+### Матрица поведения по версиям Android
+
+| Версия Android | Ограничение ОС для `microphone` FGS из `BOOT_COMPLETED` | С разрешением **«Поверх других окон»** (`SYSTEM_ALERT_WINDOW`) | Без `SYSTEM_ALERT_WINDOW` (по умолчанию) |
+| --- | --- | --- | --- |
+| **Android 13 (API 33)** | Захват микрофона из фона ограничен политикой while-in-use (Android 11+), а запуск `MainActivity` из `BroadcastReceiver` — политикой BAL (Android 10+). Обязательно разрешение `POST_NOTIFICATIONS`. | **Полный автостарт** (если экран без блокировки PIN/графического ключа): ресивер законно открывает `MainActivity` в foreground (`TOP`) → `HallRecorderController` сразу запускает `microphone`-FGS и запись. При заблокированном экране дополнительно показывается high-priority уведомление (исчезает сразу после входа в foreground). | **Одно касание**: публикуется high-priority уведомление «Запустить запись зала …»; нажатие открывает `MainActivity` в пользовательском foreground-контексте и мгновенно запускает запись. |
+| **Android 14 (API 34)** | Политика while-in-use жёстко запрещает прямой старт `FOREGROUND_SERVICE_TYPE_MICROPHONE` из фонового `BroadcastReceiver` (`SecurityException`). | **Полный автостарт** (при разблокированном экране): `SYSTEM_ALERT_WINDOW` даёт официальное исключение на вывод `MainActivity` в `TOP`, после чего `microphone`-FGS стартует легально из foreground. При заблокированном экране дублируется уведомление «в одно касание». | **Одно касание**: прямой фоновый старт не выполняется (без крашей); публикуется high-priority уведомление «Запустить запись зала …», нажатие запускает FGS и запись из foreground. |
+| **Android 15 (API 35+)** | ОС **прямо запрещает** запуск `microphone` FGS из `BOOT_COMPLETED` (`ForegroundServiceStartNotAllowedException` / `SecurityException`). | **Полный автостарт** (при разблокированном экране): через `SYSTEM_ALERT_WINDOW` запускается `MainActivity`, и запись стартует из активного foreground-состояния, а не из `BOOT_COMPLETED`. При заблокированном экране дублируется уведомление «в одно касание». | **Одно касание**: публикуется high-priority уведомление «Запустить запись зала …»; одно нажатие запускает `microphone`-FGS и запись. |
+
+### Проверки состояния, разрешений и отказоустойчивость
+
+1. **Состояние до перезагрузки:** `BootCompletedReceiver` проверяет сохранённые в `SharedPreferences` флаги `hall_client_source_configured_v1`, `hall_client_recording_desired_v1` и `hall_client_auto_start_boot_v1`. Если оператор **остановил запись вручную по PIN** (`recordingDesired = false`) или источник не настроен — автозапуск гарантированно **не срабатывает** (`[boot_skipped_manual_stop]` / `[boot_skipped_unconfigured]`).
+2. **Обязательная проверка разрешений до старта:**
+   - **Android 13+ (`POST_NOTIFICATIONS`):** проверяется первым. При отсутствии разрешения FGS не запускается, в `hall_client.log` пишется `[boot_notification_permission_missing]`.
+   - **Микрофон (`RECORD_AUDIO`):** проверяется до старта Activity / уведомления о запуске. При отсутствии разрешения запись не запускается, пишется `[boot_mic_permission_missing]`, и публикуется high-priority уведомление с причиной и кнопкой **«Открыть настройки»** (`ACTION_APPLICATION_DETAILS_SETTINGS`).
+3. **Защита от краш-лупа:** если запуск `microphone`-FGS после перезагрузки завершается `ServiceRequestFailure`, клиент увеличивает счётчик `hall_client_boot_fgs_failures_v1` (`[boot_fgs_failure_recorded]`) и не повторяет старт в цикле. При `>= 2` сбоях подряд `BootCompletedReceiver` автоматически переключается на уведомление «в одно касание» (`[boot_crash_guard_fallback]`). Успешный запуск записи или ручной стоп сбрасывает счётчик в `0`.
+4. **Единый журнал событий:** все события `BootCompletedReceiver` пишутся в тот же файл `hall_client.log` в формате `[ISO_UTC] [LEVEL] [event_code] ...` (без токенов) и автоматически подгружаются в UI-раздел **«Журнал событий»** при открытии приложения.
+
+---
+
+## 5. Сборка APK и установка в обход стора
 
 ### Требования и стек сборки
 - **Flutter SDK:** `>= 3.44` (актуальный канал `stable`, проверено на `3.50+`), **Dart:** `>= 3.12`, **JDK 17**, **Android SDK 34+**.
 - **Зависимости и Gradle:** `material_ui: ^1.0.0`, `flutter_foreground_task: ^9.2.1` (явная иконка `@drawable/ic_stat_hall_mic`, `ForegroundServiceTypes.microphone`, `allowAutoRestart: false`), `record: ^7.2.0` (согласованное семейство `record_platform_interface 2.2.0` / `record_linux 2.1.2` / `record_android 2.x`), AGP `9.3.1`, Kotlin `2.4.20`.
 - **Настройки памяти Gradle (`android/gradle.properties`):** `org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g`, `android.enableJetifier=false` (все плагины на AndroidX); флаги `android.builtInKotlin=false` и `android.newDsl=false` оставлены как временное ограничение совместимости с плагинами под AGP 9.
-- **Юнит-тесты (`test/`):** 6 наборов (`manifest_test.dart`, `offline_queue_test.dart`, `backoff_policy_test.dart`, `ingest_client_isolation_test.dart`, `foreground_service_contract_test.dart`, `vad_segmenter_test.dart`).
+- **Юнит-тесты (`test/`):** 7 наборов (`manifest_test.dart`, `offline_queue_test.dart`, `backoff_policy_test.dart`, `ingest_client_isolation_test.dart`, `foreground_service_contract_test.dart`, `boot_resume_contract_test.dart`, `vad_segmenter_test.dart`).
 
 ### Локальная сборка
 ```bash
@@ -78,12 +101,12 @@ Workflow `.github/workflows/build-hall-client-apk.yml` выполняет `flutt
 ### Подготовка телефона в зале
 1. Разрешите установку APK из неизвестных источников и установите `hall-client-android-v1.0.0.apk`.
 2. Выдайте разрешения: **Микрофон (Всегда)** и **Уведомления**.
-3. В приложении нажмите **«Отключить оптимизацию батареи Android»** (и в настройках MIUI/Samsung/Realme добавьте приложение в «Автозапуск» / «Без ограничений»). Для полностью автоматического открытия приложения после перезагрузки на Android 10–16 дополнительно выдайте разрешение **«Поверх других окон»** (`SYSTEM_ALERT_WINDOW`); без него после ребута появится уведомление для запуска записи в одно касание (без фоновых крашей).
+3. В приложении нажмите **«Отключить оптимизацию батареи Android»** (и в настройках MIUI/Samsung/Realme добавьте приложение в «Автозапуск» / «Без ограничений»). Для полностью автоматического открытия приложения после перезагрузки на Android 13–15 дополнительно выдайте разрешение **«Поверх других окон»** (`SYSTEM_ALERT_WINDOW`) и убедитесь, что телефон в зале работает без PIN-блокировки экрана; без этого разрешения после ребута появится high-priority уведомление для запуска записи в одно касание (без фоновых крашей).
 4. Введите адрес сервера, одноразовый токен зала из админки, `source_id` и 4–8-значный PIN остановки.
 
 ---
 
-## 5. Чек-лист приёмки на реальном устройстве (ТЗ разд. 7)
+## 6. Чек-лист приёмки на реальном устройстве (ТЗ разд. 7)
 
 - [ ] **1. Настройка с нуля → online:** ввод URL + токена + `source_id` + PIN → проверка токена успешна → источник `online` в админке в пределах `heartbeat_timeout_minutes`.
 - [ ] **2. Цикл «старт → стоп по PIN → повторный старт»:** уведомление отображается с иконкой микрофона, остановка по PIN корректно останавливает FGS без отложенного рестарта, повторный старт запускает запись без падений.
@@ -92,6 +115,6 @@ Workflow `.github/workflows/build-hall-client-apk.yml` выполняет `flutt
 - [ ] **5. Офлайн > 500 сегментов:** подтверждено вытеснение старейших, в журнале есть `[queue_overflow_evicted]`, запись продолжается.
 - [ ] **6. Сценарий 401:** перегенерация токена в админке → клиент останавливается с экраном «Токен отозван»; ввод нового токена возобновляет запись и досылает очередь.
 - [ ] **7. Сценарий 429:** при rate-limit пауза строго не меньше `Retry-After` (подтверждается таймкодами `[http_429_retry_after]`).
-- [ ] **8. Перезагрузка устройства (Android 14+):** после ребута отсутствует краш-луп; при выданном «Поверх других окон» открывается `MainActivity` и запись стартует в foreground, без него — появляется уведомление для возобновления в одно касание.
+- [ ] **8. Перезагрузка устройства (Android 13 / 14 / 15):** при активной записи до ребута отсутствует краш-луп; с выданным «Поверх других окон» открывается `MainActivity` и запись стартует в foreground, без него — появляется high-priority уведомление «в одно касание»; если запись была остановлена вручную по PIN до ребута — после перезагрузки она **не стартует** (`[boot_skipped_manual_stop]` в журнале событий).
 - [ ] **9. Конкурирующее аудио:** входящий звонок → `[audio_focus_pause]`, корректный короткий сегмент до звонка, heartbeat во время звонка, `[audio_focus_resume]` и валидный новый сегмент после звонка; подсказка навигатора (duck) не прерывает запись.
 - [ ] **10. Изоляция:** анализ трафика/логов подтверждает обращения только к `/api/hall/ingest/verify` и `/api/hall/ingest`, без S3 и телефонных маршрутов.

@@ -5,6 +5,7 @@ import 'package:audio_session/audio_session.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
@@ -107,6 +108,8 @@ class HallClientStatusSnapshot {
 class HallRecorderController extends ChangeNotifier {
   static const String notificationIconMetaDataName =
       'ru.fashionlook.hallclient.notification_icon';
+  static const String bootChannelName = 'ru.fashionlook.hallclient/boot';
+  static const MethodChannel _bootChannel = MethodChannel(bootChannelName);
   static const NotificationIcon _notificationIcon = NotificationIcon(
     metaDataName: notificationIconMetaDataName,
   );
@@ -212,9 +215,13 @@ class HallRecorderController extends ChangeNotifier {
     final queueDir = Directory(p.join(appSupportDir.path, 'hall_queue'));
 
     _logger = HallEventLogger(logFile: logFile);
+    await _logger.loadRecentFromFile();
+    await _configStorage.saveLogFilePath(logFile.path);
     _config = await _configStorage.loadConfig();
     if (_config != null) {
       _vadSegmenter.updateConfig(_config!.vadConfig);
+      // Синхронизируем явные флаги состояния для нативного BootCompletedReceiver.kt
+      await _configStorage.saveConfig(_config!);
     }
     _sentSegmentsCount = await _configStorage.loadSentCount();
     _lastHeartbeatAtIso = await _configStorage.loadLastHeartbeatAt();
@@ -228,6 +235,7 @@ class HallRecorderController extends ChangeNotifier {
     await _queue.initialize();
     _deviceMeta = await _collectDeviceMeta();
     _initForegroundTaskConfig();
+    _bindBootChannel();
     _bindConnectivityListener();
 
     _initialized = true;
@@ -254,6 +262,25 @@ class HallRecorderController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _bindBootChannel() {
+    _bootChannel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == 'onBootResumeRequested') {
+        final args = call.arguments;
+        final oneTap = args is Map && args['oneTap'] == true;
+        unawaited(handleBootNotificationResume(oneTap: oneTap));
+      }
+    });
+  }
+
+  Future<bool> _consumeLaunchedFromBoot() async {
+    try {
+      final launched = await _bootChannel.invokeMethod<bool>('consumeBootLaunch');
+      return launched ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Вызывается из `HallRecorderApp`, когда Activity гарантированно в foreground (`TOP`).
   Future<void> resumeIfPendingInForeground() async {
     if (!_initialized || !_pendingAutoResume || _isStarting || _isStoppingService) {
@@ -263,12 +290,39 @@ class HallRecorderController extends ChangeNotifier {
     final cfg = _config;
     if (cfg == null || !cfg.isConfigured || !cfg.recordingDesired) return;
 
+    final fromBoot = await _consumeLaunchedFromBoot();
     await _logger.info(
       'app_boot_autoresume',
       'Автовосстановление записи зала "${cfg.displayHallTitle}" в foreground '
-          '(очередь=${_queue.pendingCount}).',
+          '(fromBoot=$fromBoot, очередь=${_queue.pendingCount}).',
     );
-    await startRecordingLoop(verifyFirst: false);
+    await startRecordingLoop(verifyFirst: false, fromBootAutoResume: fromBoot);
+  }
+
+  /// Обрабатывает нажатие на high-priority уведомление «запустить в одно касание»,
+  /// когда `MainActivity` уже находится в памяти (`singleTop` -> `onNewIntent`).
+  Future<void> handleBootNotificationResume({bool oneTap = true}) async {
+    if (!_initialized || _isStarting || _isStoppingService) return;
+    final cfg = _config;
+    if (cfg == null || !cfg.isConfigured || !cfg.recordingDesired) {
+      await _logger.info(
+        'boot_resume_ignored_stopped',
+        'Запрос возобновления после перезагрузки проигнорирован: запись остановлена вручную или источник не настроен.',
+      );
+      return;
+    }
+    if (_state == ClientRuntimeState.recording ||
+        _state == ClientRuntimeState.offlineQueueing ||
+        _state == ClientRuntimeState.rateLimited) {
+      return;
+    }
+
+    await _logger.info(
+      'boot_one_tap_resume',
+      'Возобновление записи зала "${cfg.displayHallTitle}" по уведомлению после перезагрузки '
+          '(oneTap=$oneTap, очередь=${_queue.pendingCount}).',
+    );
+    await startRecordingLoop(verifyFirst: false, fromBootAutoResume: !oneTap);
   }
 
   void _initForegroundTaskConfig() {
@@ -458,7 +512,10 @@ class HallRecorderController extends ChangeNotifier {
   }
 
   /// Запуск круглосуточной записи, foreground-сервиса, аудиофокуса, досылки и heartbeat.
-  Future<void> startRecordingLoop({bool verifyFirst = true}) async {
+  Future<void> startRecordingLoop({
+    bool verifyFirst = true,
+    bool fromBootAutoResume = false,
+  }) async {
     if (_isStarting || _isStoppingService) return;
     _isStarting = true;
     _pendingAutoResume = false;
@@ -560,6 +617,14 @@ class HallRecorderController extends ChangeNotifier {
       final serviceResult = await _startForegroundNotification(updatedCfg);
       if (serviceResult is ServiceRequestFailure) {
         await WakelockPlus.disable();
+        if (fromBootAutoResume) {
+          final failures = await _configStorage.incrementBootFgsFailureCount();
+          await _logger.warn(
+            'boot_fgs_failure_recorded',
+            'Сбой старта microphone-FGS после перезагрузки (попытка #$failures): '
+                '${serviceResult.error}',
+          );
+        }
         await _logger.error(
           'fgs_start_failed',
           'Не удалось запустить Foreground Service: ${serviceResult.error}',
@@ -570,6 +635,8 @@ class HallRecorderController extends ChangeNotifier {
         notifyListeners();
         return;
       }
+
+      await _configStorage.resetBootFgsFailureCount();
 
       await _configureAudioSession();
 
@@ -1257,6 +1324,7 @@ class HallRecorderController extends ChangeNotifier {
       if (clearRecordingDesired && _config != null) {
         _config = _config!.copyWith(recordingDesired: false);
         await _configStorage.saveConfig(_config!);
+        await _configStorage.resetBootFgsFailureCount();
       }
 
       notifyListeners();
@@ -1291,6 +1359,7 @@ class HallRecorderController extends ChangeNotifier {
     _pcmStreamSub?.cancel();
     _interruptionSub?.cancel();
     _connectivitySub?.cancel();
+    _bootChannel.setMethodCallHandler(null);
     FlutterForegroundTask.removeTaskDataCallback(_onForegroundTaskMessage);
     _apiClient.close();
     unawaited(_recorder.dispose());
