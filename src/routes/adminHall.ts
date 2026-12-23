@@ -9,6 +9,7 @@ import type {
   AccessLogEntry,
   HallAudioSource,
   HallRecord,
+  HallS3VersioningMode,
   HallSourceKind,
   HallSourceRecord,
   HallUnsortedRecord,
@@ -59,6 +60,18 @@ import {
   HALL_DIALOGUE_WINDOW_BOUNDS,
   HALL_VAD_BOUNDS,
 } from '../services/hallVadWindowConfig.js';
+import {
+  executeManagedS3VersionCleanup,
+  getHallS3VersionCleanupSettings,
+  HALL_S3_VERSION_CLEANUP_BOUNDS,
+  HALL_S3_VERSIONING_MODES,
+  parseHallS3VersioningMode,
+  type S3VersionCleanupResult,
+} from '../services/s3VersionCleanup.js';
+import {
+  getArchiveS3Client,
+  probeAndConfigureHallBucketProtection,
+} from '../services/s3-archive.js';
 import { getEnvValue } from '../services/serverEnv.js';
 import { resolveReportTimeZone } from '../services/vkDailyReport.js';
 
@@ -149,6 +162,18 @@ export interface AdminHallRouterDeps {
   ) => Promise<void>;
   createS3Adapter?: () => HallS3InboxAdapter | null;
   triggerPoll?: () => Promise<HallInboxPollResult | null>;
+  runS3VersionCleanup?: (opts: {
+    retentionHours?: number;
+  }) => Promise<S3VersionCleanupResult & { skippedBusy?: boolean; skippedDisabled?: boolean }>;
+  applyBucketVersioningMode?: (
+    mode: HallS3VersioningMode,
+    inboxPrefix: string
+  ) => Promise<{
+    s3Configured: boolean;
+    versioningStatus: string;
+    versioningChangedByApp: boolean;
+    error?: string;
+  }>;
   now?: () => Date;
   getInboxPrefix?: (store: AppDatabase) => string;
 }
@@ -285,6 +310,7 @@ function getEffectiveMaxSegmentMb(store: AppDatabase): number {
 function buildEffectiveHallSettingsPayload(store: AppDatabase, inboxPrefix: string) {
   const vad = getHallClientVadSettings(store.config);
   const dialogue = getHallDialogueWindowSettings(store.config);
+  const s3Versions = getHallS3VersionCleanupSettings(store.config);
   return {
     hallStrictContractEnabled: Boolean(store.config?.hallStrictContractEnabled),
     hallStrictContractEnvForced: process.env.HALL_STRICT_CONTRACT_ENABLED === 'true',
@@ -303,6 +329,12 @@ function buildEffectiveHallSettingsPayload(store: AppDatabase, inboxPrefix: stri
     hallDialogueWindowMaxChars: dialogue.maxWindowChars,
     hallDialogueGapSplitSec: dialogue.gapSplitSec,
     hallDialogueMinWindowSec: dialogue.minWindowSec,
+    hallS3VersioningMode: s3Versions.versioningMode,
+    hallS3VersioningModeEnvForced: s3Versions.versioningModeEnvForced,
+    hallS3VersionCleanupEnabled: s3Versions.cleanupEnabled,
+    hallS3VersionRetentionHours: s3Versions.retentionHours,
+    hallS3VersionCleanupIntervalHours: s3Versions.intervalHours,
+    hallS3VersionCleanupLastRun: store.config?.hallS3VersionCleanupLastRun ?? null,
   };
 }
 
@@ -1316,6 +1348,64 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
         changes.push(`hallDialogueMinWindowSec=${val}`);
       }
 
+      let requestedVersioningModeToApply: HallS3VersioningMode | null = null;
+      if (body.hallS3VersioningMode !== undefined) {
+        const parsedMode = parseHallS3VersioningMode(body.hallS3VersioningMode);
+        if (!parsedMode) {
+          return res.status(400).json({
+            error: `Поле hallS3VersioningMode должно быть одним из значений: ${HALL_S3_VERSIONING_MODES.join(', ')}.`,
+          });
+        }
+        const prevMode = store.config.hallS3VersioningMode;
+        store.config.hallS3VersioningMode = parsedMode;
+        changes.push(`hallS3VersioningMode=${parsedMode}`);
+        if (parsedMode !== prevMode && (parsedMode === 'suspended' || parsedMode === 'enabled')) {
+          requestedVersioningModeToApply = parsedMode;
+        }
+      }
+
+      if (body.hallS3VersionCleanupEnabled !== undefined) {
+        if (typeof body.hallS3VersionCleanupEnabled !== 'boolean') {
+          return res.status(400).json({
+            error: 'Поле hallS3VersionCleanupEnabled должно быть булевым значением (true/false).',
+          });
+        }
+        store.config.hallS3VersionCleanupEnabled = body.hallS3VersionCleanupEnabled;
+        changes.push(`hallS3VersionCleanupEnabled=${body.hallS3VersionCleanupEnabled}`);
+      }
+
+      if (body.hallS3VersionRetentionHours !== undefined) {
+        const val = Number(body.hallS3VersionRetentionHours);
+        if (
+          !Number.isFinite(val) ||
+          !Number.isInteger(val) ||
+          val < HALL_S3_VERSION_CLEANUP_BOUNDS.retentionHours.min ||
+          val > HALL_S3_VERSION_CLEANUP_BOUNDS.retentionHours.max
+        ) {
+          return res.status(400).json({
+            error: `Поле hallS3VersionRetentionHours должно быть целым числом в диапазоне ${HALL_S3_VERSION_CLEANUP_BOUNDS.retentionHours.min}..${HALL_S3_VERSION_CLEANUP_BOUNDS.retentionHours.max} ч.`,
+          });
+        }
+        store.config.hallS3VersionRetentionHours = val;
+        changes.push(`hallS3VersionRetentionHours=${val}`);
+      }
+
+      if (body.hallS3VersionCleanupIntervalHours !== undefined) {
+        const val = Number(body.hallS3VersionCleanupIntervalHours);
+        if (
+          !Number.isFinite(val) ||
+          !Number.isInteger(val) ||
+          val < HALL_S3_VERSION_CLEANUP_BOUNDS.intervalHours.min ||
+          val > HALL_S3_VERSION_CLEANUP_BOUNDS.intervalHours.max
+        ) {
+          return res.status(400).json({
+            error: `Поле hallS3VersionCleanupIntervalHours должно быть целым числом в диапазоне ${HALL_S3_VERSION_CLEANUP_BOUNDS.intervalHours.min}..${HALL_S3_VERSION_CLEANUP_BOUNDS.intervalHours.max} ч.`,
+          });
+        }
+        store.config.hallS3VersionCleanupIntervalHours = val;
+        changes.push(`hallS3VersionCleanupIntervalHours=${val}`);
+      }
+
       if (changes.length === 0) {
         return res.status(400).json({
           error:
@@ -1332,6 +1422,45 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
 
       await saveStore(store);
 
+      // Если администратор явно переключил политику версионирования на suspended/enabled
+      // и она не зафиксирована переменной окружения — сразу применяем к S3-бакету (best-effort)
+      let s3VersioningApplyResult: {
+        s3Configured: boolean;
+        versioningStatus: string;
+        versioningChangedByApp: boolean;
+        error?: string;
+      } | null = null;
+      const effectiveS3Settings = getHallS3VersionCleanupSettings(store.config);
+      if (requestedVersioningModeToApply && !effectiveS3Settings.versioningModeEnvForced) {
+        const inboxPrefix = resolveInboxPrefix(store);
+        try {
+          if (deps.applyBucketVersioningMode) {
+            s3VersioningApplyResult = await deps.applyBucketVersioningMode(
+              requestedVersioningModeToApply,
+              inboxPrefix
+            );
+          } else if (getArchiveS3Client()) {
+            const probe = await probeAndConfigureHallBucketProtection({
+              inboxPrefix,
+              desiredVersioningMode: requestedVersioningModeToApply,
+            });
+            s3VersioningApplyResult = {
+              s3Configured: probe.s3Configured,
+              versioningStatus: probe.versioningStatus,
+              versioningChangedByApp: probe.versioningChangedByApp,
+              error: probe.error,
+            };
+          }
+        } catch (verErr: any) {
+          s3VersioningApplyResult = {
+            s3Configured: true,
+            versioningStatus: 'Unsupported',
+            versioningChangedByApp: false,
+            error: verErr?.message || String(verErr),
+          };
+        }
+      }
+
       await recordAudit(req, 'write', 'Обновлены настройки контракта зальной записи', {
         category: 'settings',
         details: changes.join(', '),
@@ -1340,9 +1469,90 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
       return res.json({
         ok: true,
         settings: buildEffectiveHallSettingsPayload(store, resolveInboxPrefix(store)),
+        ...(s3VersioningApplyResult ? { s3VersioningApplyResult } : {}),
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Ошибка сохранения настроек зального контракта.' });
+    }
+  });
+
+  /**
+   * POST /api/admin/hall-s3-versions/cleanup
+   * Ручной запуск очистки неактуальных версий (`IsLatest !== true`) и delete markers в бакете S3
+   * старше порога `retentionHours` (по умолчанию берётся из настроек `hallS3VersionRetentionHours`).
+   * Актуальные версии (`IsLatest === true`) и зашифрованный архив 152-ФЗ не затрагиваются.
+   */
+  router.post('/hall-s3-versions/cleanup', async (req: Request, res: Response) => {
+    try {
+      const body = req.body || {};
+      let retentionHoursOverride: number | undefined;
+      if (body.retentionHours !== undefined && body.retentionHours !== null && body.retentionHours !== '') {
+        const val = Number(body.retentionHours);
+        if (
+          !Number.isFinite(val) ||
+          !Number.isInteger(val) ||
+          val < HALL_S3_VERSION_CLEANUP_BOUNDS.retentionHours.min ||
+          val > HALL_S3_VERSION_CLEANUP_BOUNDS.retentionHours.max
+        ) {
+          return res.status(400).json({
+            error: `Поле retentionHours должно быть целым числом в диапазоне ${HALL_S3_VERSION_CLEANUP_BOUNDS.retentionHours.min}..${HALL_S3_VERSION_CLEANUP_BOUNDS.retentionHours.max} ч.`,
+          });
+        }
+        retentionHoursOverride = val;
+      }
+
+      const pendingLogs: LogEntry[] = [];
+      const result = deps.runS3VersionCleanup
+        ? await deps.runS3VersionCleanup({ retentionHours: retentionHoursOverride })
+        : await executeManagedS3VersionCleanup(
+            {
+              readStore: loadStore,
+              writeStore: saveStore,
+              appendLog: (type, module, message, details) => {
+                pendingLogs.push({
+                  id: `log-s3-ver-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  timestamp: new Date().toISOString(),
+                  type,
+                  module,
+                  message,
+                  details,
+                });
+              },
+            },
+            { retentionHours: retentionHoursOverride, force: true }
+          );
+
+      const freshStore = await loadStore();
+      if (pendingLogs.length > 0) {
+        if (!Array.isArray(freshStore.logs)) freshStore.logs = [];
+        for (const entry of pendingLogs) {
+          freshStore.logs.unshift(entry);
+        }
+        if (freshStore.logs.length > 500) {
+          freshStore.logs = freshStore.logs.slice(0, 500);
+        }
+        await saveStore(freshStore);
+      }
+
+      await recordAudit(
+        req,
+        'delete',
+        'Ручная очистка неактуальных версий S3',
+        {
+          category: 'cleanup',
+          details: `deletedVersions=${result.deletedVersions}, deletedMarkers=${result.deletedMarkers}, freedBytes=${result.freedBytes}, retentionHours=${result.retentionHours}, keptCurrent=${result.skippedCurrentVersions}, errors=${result.errors.length}`,
+        }
+      );
+
+      return res.json({
+        ok: result.ok,
+        result,
+        settings: buildEffectiveHallSettingsPayload(freshStore, resolveInboxPrefix(freshStore)),
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        error: err?.message || 'Ошибка при очистке неактуальных версий S3.',
+      });
     }
   });
 

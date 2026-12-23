@@ -920,6 +920,31 @@ export interface SystemConfig {
   hallDialogueGapSplitSec?: number;
   /** Минимальная длительность закрытого диалогового окна для отправки в ASR/GigaChat (сек, 0..60, по умолчанию 10) */
   hallDialogueMinWindowSec?: number;
+  /** Политика версионирования бакета S3 при деплое/проверке (по умолчанию preserve — не перезаписывает консоль) */
+  hallS3VersioningMode?: HallS3VersioningMode;
+  /** Включена ли периодическая серверная очистка неактуальных версий S3 */
+  hallS3VersionCleanupEnabled?: boolean;
+  /** Порог возраста неактуальных версий и delete markers в часах (0..720, по умолчанию 24) */
+  hallS3VersionRetentionHours?: number;
+  /** Интервал запуска периодической очистки версий S3 в часах (1..24, по умолчанию 6) */
+  hallS3VersionCleanupIntervalHours?: number;
+  /** Сводка последнего запуска серверной очистки неактуальных версий S3 */
+  hallS3VersionCleanupLastRun?: HallS3VersionCleanupLastRun;
+}
+
+export type HallS3VersioningMode = 'preserve' | 'suspended' | 'enabled';
+
+export interface HallS3VersionCleanupLastRun {
+  ranAt: string;
+  deletedVersions: number;
+  deletedMarkers: number;
+  freedBytes: number;
+  scannedVersions: number;
+  scannedMarkers: number;
+  skippedCurrentVersions: number;
+  retentionHours: number;
+  versioningStatus?: string;
+  error?: string | null;
 }
 
 export interface LogEntry {

@@ -5,6 +5,8 @@
 
 import type {
   HallDailyStatsRecord,
+  HallS3VersionCleanupLastRun,
+  HallS3VersioningMode,
   HallSourceKind,
   HallSourceRecord,
   HallUnsortedRecord,
@@ -63,6 +65,12 @@ export interface AdminHallContractSettings {
   hallDialogueWindowMaxChars?: number;
   hallDialogueGapSplitSec?: number;
   hallDialogueMinWindowSec?: number;
+  hallS3VersioningMode?: HallS3VersioningMode;
+  hallS3VersioningModeEnvForced?: boolean;
+  hallS3VersionCleanupEnabled?: boolean;
+  hallS3VersionRetentionHours?: number;
+  hallS3VersionCleanupIntervalHours?: number;
+  hallS3VersionCleanupLastRun?: HallS3VersionCleanupLastRun | null;
 }
 
 export interface AdminHallsResponse {

@@ -48,6 +48,10 @@ import {
   getArchiveS3Client,
   probeAndConfigureHallBucketProtection,
 } from './src/services/s3-archive.js';
+import {
+  getHallS3VersionCleanupSettings,
+  initS3VersionCleanupScheduler,
+} from './src/services/s3VersionCleanup.js';
 import { analyzeWithRetry, getGigaChatQueueStatus, extractEssenceDetails, formatSummaryWithEssence, generateNextStepsWithAI, isMasterNameValid, clarifyCallContextWithGigaChat, extractStructuredCallSummary, extractCallEvaluation, harmonizeMistakesAndEvaluation, filterOutdatedReminderMistakes, reconcileMistakesWithCriteria, generateLocalFallbackAnalysis, generateLocalHallFallbackAnalysis, clearCrmMastersCache } from './src/services/gigachat.js';
 import { clearYclientsCache, fetchYclientsMasters, isYclientsDailySyncDue, normalizeYclientsSyncTime, getYclientsMastersSyncStatus, getEffectiveYclientsConfig, getPersistedYclientsMasterNames } from './src/services/yclients.js';
 import { matchMasterToYclientsList } from './src/services/masterMatcher.js';
@@ -8687,11 +8691,13 @@ function runPostStartupMaintenance() {
     console.error('[Hall S3 Inbox] Ошибка запуска планировщика:', hallPollErr?.message || hallPollErr);
   }
 
-  // Verify/enable Timeweb S3 bucket versioning and If-None-Match: * overwrite protection at startup when configured
+  // Verify Timeweb S3 If-None-Match: * protection and bucket versioning according to unified config (default: preserve — never overwrites console settings on deploy)
   try {
     if (getArchiveS3Client()) {
+      const s3VersionSettings = getHallS3VersionCleanupSettings(readDb().config);
       probeAndConfigureHallBucketProtection({
         inboxPrefix: getHallInboxPrefix(),
+        desiredVersioningMode: s3VersionSettings.versioningMode,
         appendLog: (type, module, message, details) => appendLog(type, module as any, message, details),
       }).catch((err: any) => {
         console.warn('[S3 Protection] Фоновая проверка версионирования/If-None-Match завершилась ошибкой:', err?.message || err);
@@ -8699,6 +8705,19 @@ function runPostStartupMaintenance() {
     }
   } catch {
     // Non-fatal startup check
+  }
+
+  // Initialize periodic S3 noncurrent versions & delete markers cleanup scheduler (never touches current IsLatest=true versions)
+  try {
+    initS3VersionCleanupScheduler({
+      readStore: () => readDb(),
+      writeStore: (nextDb) => {
+        writeDb(nextDb);
+      },
+      appendLog: (type, module, message, details) => appendLog(type, module as any, message, details),
+    });
+  } catch (s3CleanupErr: any) {
+    console.error('[S3 Versions Cleanup] Ошибка запуска планировщика:', s3CleanupErr?.message || s3CleanupErr);
   }
 
   // 152-ФЗ: Синхронизация реестра согласий со всеми звонками в базе

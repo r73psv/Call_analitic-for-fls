@@ -506,7 +506,7 @@ export function HallRecorderKeyTab({ authToken, onConfigUpdated }: HallRecorderK
         <div className="pt-3 border-t border-slate-100 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px] text-slate-500">
-              Защита от перезаписи: шаблон <span className="font-mono text-slate-700">hall-inbox/{'${device_id}'}/YYYYMMDD_HHMMSS_{'${uuid}'}&lt;ext&gt;</span>, <span className="font-mono text-slate-700">If-None-Match: *</span> (412) и версионирование бакета.
+              Защита от перезаписи: шаблон <span className="font-mono text-slate-700">hall-inbox/{'${device_id}'}/YYYYMMDD_HHMMSS_{'${uuid}'}&lt;ext&gt;</span> и <span className="font-mono text-slate-700">If-None-Match: *</span> (412). Проверка читает статус версионирования по политике из «Настройки зального модуля» (не включает его принудительно).
             </span>
             <button
               type="button"

@@ -24,6 +24,7 @@ import {
   listS3Archives,
   probeAndConfigureHallBucketProtection,
 } from '../services/s3-archive.js';
+import { getHallS3VersionCleanupSettings } from '../services/s3VersionCleanup.js';
 import { testTbankVoiceKitConnection, isTbankVoiceKitConfigured } from '../services/tbank-voicekit.js';
 import { testGigaAmConnection, getGigaAmConfig, isGigaAmConfigured, normalizeGigaamVariant, normalizeGigaAmEndpointUrl } from '../services/gigaam-asr.js';
 import { resolveActiveSttProvider, normalizeSttProvider } from '../services/transcriptionService.js';
@@ -1648,8 +1649,8 @@ adminRouter.post('/hall-recorder-key/save-s3', async (req: Request, res: Respons
 
 /**
  * POST /api/admin/hall-recorder-key/verify-s3-protection
- * Проверяет поддержку условной записи (If-None-Match: * -> 412) и бакетного версионирования
- * в Timeweb S3, при поддержке включает версионирование бакета и фиксирует результат в SystemLogs.
+ * Проверяет поддержку условной записи (If-None-Match: * -> 412) и статус версионирования
+ * бакета Timeweb S3 в соответствии с единой политикой (`hallS3VersioningMode`, по умолчанию `preserve` — read-only).
  */
 adminRouter.post('/hall-recorder-key/verify-s3-protection', async (req: Request, res: Response) => {
   try {
@@ -1659,10 +1660,12 @@ adminRouter.post('/hall-recorder-key/verify-s3-protection', async (req: Request,
     const inboxPrefix = getHallInboxPrefix(
       getEnvValue('HALL_INBOX_PREFIX') || creds.hallInboxPrefix || store.config.hallRecorderAuth?.prefix
     );
+    const s3VersionSettings = getHallS3VersionCleanupSettings(store.config);
 
     const pendingLogs: LogEntry[] = [];
     const probeResult = await probeAndConfigureHallBucketProtection({
       inboxPrefix,
+      desiredVersioningMode: s3VersionSettings.versioningMode,
       appendLog: (type, module, message, details) => {
         pendingLogs.push({
           id: `log-s3-prot-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,

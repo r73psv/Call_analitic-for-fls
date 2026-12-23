@@ -9,7 +9,6 @@ import { NextFunction, Request, Response, Router } from 'express';
 import multer from 'multer';
 import {
   CopyObjectCommand,
-  DeleteObjectCommand,
   HeadObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
@@ -19,6 +18,7 @@ import { readStore, writeStore } from '../store/store.js';
 import { computeHallSttBillingStats } from '../services/callUtils.js';
 import { getCurrentUser, logAccess, requireRole, resolveInstanceSalonId } from './auth.js';
 import {
+  deleteS3KeyPermanently,
   getArchiveS3Client,
   uploadEncryptedAudioOriginalToS3,
   downloadEncryptedAudioOriginalFromS3,
@@ -210,12 +210,7 @@ function createHallIngestS3AdapterFromClient(s3ClientInfo: {
       );
     },
     deleteObject: async (key) => {
-      await s3.send(
-        new DeleteObjectCommand({
-          Bucket: bucket,
-          Key: key,
-        })
-      );
+      await deleteS3KeyPermanently(s3, bucket, key);
     },
     objectExists: async (key) => {
       try {

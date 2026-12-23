@@ -18,7 +18,12 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { HallDailyStatsRecord, HallSourceKind, HallUnsortedStatus } from '../../types.js';
+import type {
+  HallDailyStatsRecord,
+  HallS3VersioningMode,
+  HallSourceKind,
+  HallUnsortedStatus,
+} from '../../types.js';
 import {
   getHallSourceMonitorStatus,
   summarizeHallMonitoring,
@@ -113,6 +118,11 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
   const [dialogueWindowMaxCharsDraft, setDialogueWindowMaxCharsDraft] = useState<string>('12000');
   const [dialogueGapSplitSecDraft, setDialogueGapSplitSecDraft] = useState<string>('120');
   const [dialogueMinWindowSecDraft, setDialogueMinWindowSecDraft] = useState<string>('10');
+  const [s3VersioningModeDraft, setS3VersioningModeDraft] = useState<HallS3VersioningMode>('preserve');
+  const [s3VersionCleanupEnabledDraft, setS3VersionCleanupEnabledDraft] = useState<boolean>(true);
+  const [s3VersionRetentionHoursDraft, setS3VersionRetentionHoursDraft] = useState<string>('24');
+  const [s3VersionCleanupIntervalHoursDraft, setS3VersionCleanupIntervalHoursDraft] = useState<string>('6');
+  const [runningS3VersionCleanup, setRunningS3VersionCleanup] = useState<boolean>(false);
   const [savingSettings, setSavingSettings] = useState<boolean>(false);
 
   // Модальные окна
@@ -228,6 +238,10 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
           setDialogueWindowMaxCharsDraft(String(typedSettings.settings.hallDialogueWindowMaxChars ?? 12000));
           setDialogueGapSplitSecDraft(String(typedSettings.settings.hallDialogueGapSplitSec ?? 120));
           setDialogueMinWindowSecDraft(String(typedSettings.settings.hallDialogueMinWindowSec ?? 10));
+          setS3VersioningModeDraft(typedSettings.settings.hallS3VersioningMode ?? 'preserve');
+          setS3VersionCleanupEnabledDraft(typedSettings.settings.hallS3VersionCleanupEnabled ?? true);
+          setS3VersionRetentionHoursDraft(String(typedSettings.settings.hallS3VersionRetentionHours ?? 24));
+          setS3VersionCleanupIntervalHoursDraft(String(typedSettings.settings.hallS3VersionCleanupIntervalHours ?? 6));
         }
         setRecentSegmentsCount(typedSettings.recentSegmentsCount || 0);
         setDailyStats(Array.isArray(typedSettings.dailyStats) ? typedSettings.dailyStats : []);
@@ -610,6 +624,8 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
       const dialogueWindowMaxChars = Number.parseInt(dialogueWindowMaxCharsDraft, 10);
       const dialogueGapSplitSec = Number.parseInt(dialogueGapSplitSecDraft, 10);
       const dialogueMinWindowSec = Number.parseInt(dialogueMinWindowSecDraft, 10);
+      const s3VersionRetentionHours = Number.parseInt(s3VersionRetentionHoursDraft, 10);
+      const s3VersionCleanupIntervalHours = Number.parseInt(s3VersionCleanupIntervalHoursDraft, 10);
 
       if (!Number.isInteger(graceSec) || graceSec < 1 || graceSec > 3600) {
         throw new Error('Буфер ожидания пары должен быть целым числом от 1 до 3600 секунд.');
@@ -647,6 +663,16 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
       if (!Number.isInteger(dialogueMinWindowSec) || dialogueMinWindowSec < 0 || dialogueMinWindowSec > 60) {
         throw new Error('Мин. длительность окна для отправки в ASR/GigaChat должна быть от 0 до 60 секунд.');
       }
+      if (!Number.isInteger(s3VersionRetentionHours) || s3VersionRetentionHours < 0 || s3VersionRetentionHours > 720) {
+        throw new Error('Порог хранения неактуальных версий S3 должен быть целым числом от 0 до 720 часов.');
+      }
+      if (
+        !Number.isInteger(s3VersionCleanupIntervalHours) ||
+        s3VersionCleanupIntervalHours < 1 ||
+        s3VersionCleanupIntervalHours > 24
+      ) {
+        throw new Error('Интервал очистки неактуальных версий S3 должен быть целым числом от 1 до 24 часов.');
+      }
 
       const res = await fetch('/api/admin/hall-settings', {
         method: 'PATCH',
@@ -667,6 +693,10 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
           hallDialogueWindowMaxChars: dialogueWindowMaxChars,
           hallDialogueGapSplitSec: dialogueGapSplitSec,
           hallDialogueMinWindowSec: dialogueMinWindowSec,
+          hallS3VersioningMode: s3VersioningModeDraft,
+          hallS3VersionCleanupEnabled: s3VersionCleanupEnabledDraft,
+          hallS3VersionRetentionHours: s3VersionRetentionHours,
+          hallS3VersionCleanupIntervalHours: s3VersionCleanupIntervalHours,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -676,11 +706,55 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
 
       await loadAllData({ silent: true });
       onConfigUpdated?.();
-      showNotice('Настройки контракта, VAD и склейки диалоговых окон сохранены.');
+      const verSuffix = data?.s3VersioningApplyResult?.versioningChangedByApp
+        ? ` Статус версионирования бакета S3 обновлён: ${data.s3VersioningApplyResult.versioningStatus}.`
+        : '';
+      showNotice(`Настройки контракта, VAD, окон и очистки версий S3 сохранены.${verSuffix}`);
     } catch (err: any) {
       setError(err?.message || 'Ошибка сохранения настроек зального модуля.');
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  const handleRunS3VersionCleanupNow = async () => {
+    setRunningS3VersionCleanup(true);
+    setError(null);
+    try {
+      const retentionHours = Number.parseInt(s3VersionRetentionHoursDraft, 10);
+      if (!Number.isInteger(retentionHours) || retentionHours < 0 || retentionHours > 720) {
+        throw new Error('Порог хранения неактуальных версий S3 должен быть целым числом от 0 до 720 часов.');
+      }
+
+      const res = await fetch('/api/admin/hall-s3-versions/cleanup', {
+        method: 'POST',
+        headers: buildAdminHeaders(authToken, true),
+        body: JSON.stringify({ retentionHours }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || `Ошибка очистки неактуальных версий S3 (${res.status})`);
+      }
+
+      await loadAllData({ silent: true });
+      const r = data?.result;
+      if (r?.skippedBusy) {
+        showNotice('Очистка неактуальных версий S3 уже выполняется в фоне.');
+      } else if (r && !r.s3Configured) {
+        showNotice('S3 хранилище не настроено — очистка версий пропущена.');
+      } else if (r) {
+        showNotice(
+          `Очистка версий S3 завершена: удалено версий ${r.deletedVersions}, delete markers ${r.deletedMarkers}, освобождено ${formatBytesRu(
+            r.freedBytes
+          )} (актуальные версии сохранены: ${r.skippedCurrentVersions}).`
+        );
+      } else {
+        showNotice('Очистка неактуальных версий S3 завершена.');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Не удалось выполнить очистку неактуальных версий S3.');
+    } finally {
+      setRunningS3VersionCleanup(false);
     }
   };
 
@@ -708,7 +782,12 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
         Number.parseInt(dialogueWindowMaxMinDraft, 10) !== (contractSettings.hallDialogueWindowMaxMin ?? 10) ||
         Number.parseInt(dialogueWindowMaxCharsDraft, 10) !== (contractSettings.hallDialogueWindowMaxChars ?? 12000) ||
         Number.parseInt(dialogueGapSplitSecDraft, 10) !== (contractSettings.hallDialogueGapSplitSec ?? 120) ||
-        Number.parseInt(dialogueMinWindowSecDraft, 10) !== (contractSettings.hallDialogueMinWindowSec ?? 10))
+        Number.parseInt(dialogueMinWindowSecDraft, 10) !== (contractSettings.hallDialogueMinWindowSec ?? 10) ||
+        s3VersioningModeDraft !== (contractSettings.hallS3VersioningMode ?? 'preserve') ||
+        s3VersionCleanupEnabledDraft !== (contractSettings.hallS3VersionCleanupEnabled ?? true) ||
+        Number.parseInt(s3VersionRetentionHoursDraft, 10) !== (contractSettings.hallS3VersionRetentionHours ?? 24) ||
+        Number.parseInt(s3VersionCleanupIntervalHoursDraft, 10) !==
+          (contractSettings.hallS3VersionCleanupIntervalHours ?? 6))
   );
 
   return (
@@ -2045,6 +2124,175 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
                         Расчётный предел объёма диалога (от 2 000 до 100 000).
                       </p>
                     </div>
+                  </div>
+                </div>
+
+                {/* 6. Версионирование S3 и серверная очистка неактуальных версий */}
+                <div className="space-y-4 pb-6 border-b border-slate-100">
+                  <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
+                    <div className="max-w-2xl">
+                      <label
+                        htmlFor="hall-s3-version-cleanup-toggle"
+                        className="text-sm font-medium text-slate-900 cursor-pointer"
+                      >
+                        Хранилище S3: версионирование бакета и очистка старых версий
+                      </label>
+                      <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+                        Управляет политикой версионирования бакета при старте сервера (по умолчанию{' '}
+                        <span className="font-mono text-slate-800">preserve</span> — ручные настройки в
+                        консоли S3 не перезаписываются деплоем) и периодически удаляет неактуальные
+                        версии (<span className="font-mono">IsLatest=false</span>) и{' '}
+                        <span className="font-mono">delete markers</span> через S3 API. Актуальные
+                        версии и зашифрованные аудиоархивы 152-ФЗ никогда не затрагиваются.
+                      </p>
+                    </div>
+                    <label className="inline-flex items-center gap-2.5 shrink-0 cursor-pointer pt-0.5">
+                      <input
+                        id="hall-s3-version-cleanup-toggle"
+                        type="checkbox"
+                        checked={s3VersionCleanupEnabledDraft}
+                        onChange={(e) => setS3VersionCleanupEnabledDraft(e.target.checked)}
+                        disabled={savingSettings}
+                        className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                      />
+                      <span className="text-xs font-medium text-slate-800 whitespace-nowrap">
+                        {s3VersionCleanupEnabledDraft ? 'Автоочистка включена' : 'Автоочистка выключена'}
+                      </span>
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                    <div>
+                      <label htmlFor="hall-s3-versioning-mode" className="block text-xs font-medium text-slate-800">
+                        Политика версионирования при деплое
+                      </label>
+                      <select
+                        id="hall-s3-versioning-mode"
+                        value={s3VersioningModeDraft}
+                        onChange={(e) => setS3VersioningModeDraft(e.target.value as HallS3VersioningMode)}
+                        disabled={savingSettings || Boolean(contractSettings?.hallS3VersioningModeEnvForced)}
+                        className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none disabled:bg-slate-50 disabled:text-slate-500"
+                      >
+                        <option value="preserve">Не изменять (preserve — как в консоли S3)</option>
+                        <option value="suspended">Приостановить (suspended — без новых версий)</option>
+                        <option value="enabled">Включено (enabled — вместе с очисткой)</option>
+                      </select>
+                      <p className="mt-1 text-[11px] text-slate-500">
+                        Единый источник конфигурации: ручные действия в консоли Timeweb больше не перетираются.
+                      </p>
+                      {contractSettings?.hallS3VersioningModeEnvForced && (
+                        <p className="mt-1 text-[11px] font-medium text-amber-700">
+                          Зафиксировано переменной окружения S3_BUCKET_VERSIONING_MODE.
+                        </p>
+                      )}
+                    </div>
+
+                    <div>
+                      <label htmlFor="hall-s3-retention-hours" className="block text-xs font-medium text-slate-800">
+                        Порог удаления неактуальных версий (часов)
+                      </label>
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <input
+                          id="hall-s3-retention-hours"
+                          type="number"
+                          min={0}
+                          max={720}
+                          step={1}
+                          value={s3VersionRetentionHoursDraft}
+                          onChange={(e) => setS3VersionRetentionHoursDraft(e.target.value)}
+                          disabled={savingSettings}
+                          className="w-28 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+                          required
+                        />
+                        <span className="text-[11px] text-slate-500">ч (0–720)</span>
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-500">
+                        Версии старше порога удаляются (по умолчанию 24 ч; 0 ч — удалить все неактуальные сразу).
+                      </p>
+                    </div>
+
+                    <div>
+                      <label htmlFor="hall-s3-interval-hours" className="block text-xs font-medium text-slate-800">
+                        Интервал фоновой очистки (часов)
+                      </label>
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <input
+                          id="hall-s3-interval-hours"
+                          type="number"
+                          min={1}
+                          max={24}
+                          step={1}
+                          value={s3VersionCleanupIntervalHoursDraft}
+                          onChange={(e) => setS3VersionCleanupIntervalHoursDraft(e.target.value)}
+                          disabled={savingSettings}
+                          className="w-28 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+                          required
+                        />
+                        <span className="text-[11px] text-slate-500">ч (1–24)</span>
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-500">
+                        Периодичность запуска планировщика (по умолчанию каждые 6 ч). Lifecycle-правило на 1 день в S3 рекомендуется оставить как страховку.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3">
+                    <div className="text-xs text-slate-600 space-y-0.5 tabular-nums">
+                      {contractSettings?.hallS3VersionCleanupLastRun ? (
+                        <>
+                          <div>
+                            <span className="font-medium text-slate-800">Последняя очистка версий S3:</span>{' '}
+                            {formatDateTimeRu(contractSettings.hallS3VersionCleanupLastRun.ranAt)}
+                            {contractSettings.hallS3VersionCleanupLastRun.versioningStatus && (
+                              <>
+                                {' · '}бакет:{' '}
+                                <span className="font-mono text-slate-800">
+                                  {contractSettings.hallS3VersionCleanupLastRun.versioningStatus}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            Удалено версий:{' '}
+                            <span className="font-mono text-slate-700">
+                              {contractSettings.hallS3VersionCleanupLastRun.deletedVersions}
+                            </span>
+                            {' · '}delete markers:{' '}
+                            <span className="font-mono text-slate-700">
+                              {contractSettings.hallS3VersionCleanupLastRun.deletedMarkers}
+                            </span>
+                            {' · '}освобождено:{' '}
+                            <span className="font-mono text-slate-700">
+                              {formatBytesRu(contractSettings.hallS3VersionCleanupLastRun.freedBytes)}
+                            </span>
+                            {' · '}актуальных сохранено:{' '}
+                            <span className="font-mono text-slate-700">
+                              {contractSettings.hallS3VersionCleanupLastRun.skippedCurrentVersions}
+                            </span>
+                          </div>
+                          {contractSettings.hallS3VersionCleanupLastRun.error && (
+                            <div className="text-[11px] text-red-700">
+                              Предупреждение: {contractSettings.hallS3VersionCleanupLastRun.error}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <div>
+                          Фоновая очистка неактуальных версий ещё не запускалась. Можно запустить вручную прямо сейчас.
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      id="hall-s3-version-cleanup-now-btn"
+                      onClick={() => void handleRunS3VersionCleanupNow()}
+                      disabled={runningS3VersionCleanup || savingSettings}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {runningS3VersionCleanup ? 'Очистка версий...' : 'Очистить старые версии сейчас'}
+                    </button>
                   </div>
                 </div>
 

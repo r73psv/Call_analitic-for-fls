@@ -6,14 +6,18 @@
 import path from 'path';
 import {
   CopyObjectCommand,
-  DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
 } from '@aws-sdk/client-s3';
 import { CallRecord, HallAudioSource, HallSourceKind, HallSourceRecord, LogEntry } from '../types.js';
-import { encryptAudioBufferPayload, ensureEncryptedS3Key, getArchiveS3Client } from './s3-archive.js';
+import {
+  deleteS3KeyPermanently,
+  encryptAudioBufferPayload,
+  ensureEncryptedS3Key,
+  getArchiveS3Client,
+} from './s3-archive.js';
 import {
   buildHallArchiveS3Key,
   computeAudioSha256,
@@ -378,12 +382,7 @@ export function createS3InboxAdapterFromArchiveClient(): HallS3InboxAdapter | nu
       );
     },
     async deleteObject(key: string): Promise<void> {
-      await info.s3.send(
-        new DeleteObjectCommand({
-          Bucket: info.bucket,
-          Key: key,
-        })
-      );
+      await deleteS3KeyPermanently(info.s3, info.bucket, key);
     },
   };
 }

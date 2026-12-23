@@ -10,14 +10,16 @@ import {
   GetObjectCommand,
   PutObjectCommand,
   HeadBucketCommand,
+  HeadObjectCommand,
   DeleteObjectCommand,
+  ListObjectVersionsCommand,
   GetBucketVersioningCommand,
   PutBucketVersioningCommand,
 } from '@aws-sdk/client-s3';
 import { NodeHttpHandler } from '@smithy/node-http-handler';
 import { encrypt, decrypt } from '../store/crypto-store.js';
 import { readStore, writeStore, readStoreSync } from '../store/store.js';
-import { CallRecord, LogEntry, S3ArchiveBatch, S3ArchiveStatus } from '../types.js';
+import { CallRecord, HallS3VersioningMode, LogEntry, S3ArchiveBatch, S3ArchiveStatus } from '../types.js';
 
 export interface S3ClientArchiveInfo {
   s3: S3Client;
@@ -585,7 +587,156 @@ export async function downloadEncryptedAudioOriginalFromS3(
 }
 
 /**
- * Удаляет объект из Timeweb S3 по ключу (используется при регламентной очистке TTL_AUDIO_DAYS).
+ * Безвозвратно удаляет S3-ключ вместе со всеми его версиями и delete markers (по `VersionId`).
+ *
+ * На версионированном бакете обычный `DeleteObjectCommand({ Bucket, Key })` без `VersionId`
+ * не освобождает место — он создаёт DeleteMarker и оставляет сам объект как неактуальную версию.
+ * Функция сначала перечисляет версии строго для точного ключа `Key === key` (не затрагивая
+ * соседние ключи с общим префиксом), удаляет сначала объектные версии с `VersionId`, затем
+ * delete markers с `VersionId`. Если `ListObjectVersions` не поддерживается провайдером,
+ * пытается получить `VersionId` через `HeadObject`, а при его отсутствии — выполняет обычный
+ * `DeleteObjectCommand({ Bucket, Key })`.
+ */
+export async function deleteS3KeyPermanently(
+  s3: Pick<S3Client, 'send'>,
+  bucket: string,
+  key: string
+): Promise<{ deletedVersions: number; deletedMarkers: number; usedBareDelete: boolean }> {
+  const versionIds: string[] = [];
+  const markerIds: string[] = [];
+  let hasUnversionedEntry = false;
+  let listedSuccessfully = false;
+
+  try {
+    let keyMarker: string | undefined;
+    let versionIdMarker: string | undefined;
+    let pages = 0;
+
+    while (pages < 50) {
+      pages += 1;
+      const page = await s3.send(
+        new ListObjectVersionsCommand({
+          Bucket: bucket,
+          Prefix: key,
+          ...(keyMarker ? { KeyMarker: keyMarker } : {}),
+          ...(versionIdMarker ? { VersionIdMarker: versionIdMarker } : {}),
+          MaxKeys: 1000,
+        })
+      );
+      listedSuccessfully = true;
+
+      for (const v of page.Versions || []) {
+        if (v.Key !== key) continue;
+        if (typeof v.VersionId === 'string' && v.VersionId.length > 0) {
+          versionIds.push(v.VersionId);
+        } else {
+          hasUnversionedEntry = true;
+        }
+      }
+
+      for (const dm of page.DeleteMarkers || []) {
+        if (dm.Key !== key) continue;
+        if (typeof dm.VersionId === 'string' && dm.VersionId.length > 0) {
+          markerIds.push(dm.VersionId);
+        }
+      }
+
+      if (!page.IsTruncated) break;
+      const nextKey = page.NextKeyMarker;
+      const nextVer = page.NextVersionIdMarker;
+      if (!nextKey && !nextVer) break;
+      // Ключи возвращаются в лексикографическом порядке — если маркер уже больше точного ключа, дальше совпадений нет
+      if (nextKey && nextKey > key) break;
+      if (nextKey === keyMarker && nextVer === versionIdMarker) break;
+      keyMarker = nextKey;
+      versionIdMarker = nextVer;
+    }
+  } catch {
+    listedSuccessfully = false;
+  }
+
+  let deletedVersions = 0;
+  let deletedMarkers = 0;
+  let usedBareDelete = false;
+
+  if (listedSuccessfully) {
+    // 1. Сначала удаляем все объектные версии по точному VersionId
+    for (const vid of versionIds) {
+      try {
+        await s3.send(
+          new DeleteObjectCommand({
+            Bucket: bucket,
+            Key: key,
+            VersionId: vid,
+          })
+        );
+        deletedVersions += 1;
+      } catch (err: any) {
+        // На некоторых неверсионированных S3-провайдерах VersionId='null' не принимается -> fallback на обычный DeleteObject
+        if (vid === 'null') {
+          await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+          deletedVersions += 1;
+          usedBareDelete = true;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    // 2. Затем удаляем все delete markers по точному VersionId
+    for (const mid of markerIds) {
+      await s3.send(
+        new DeleteObjectCommand({
+          Bucket: bucket,
+          Key: key,
+          VersionId: mid,
+        })
+      );
+      deletedMarkers += 1;
+    }
+
+    if (hasUnversionedEntry && deletedVersions === 0) {
+      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+      deletedVersions += 1;
+      usedBareDelete = true;
+    }
+
+    return { deletedVersions, deletedMarkers, usedBareDelete };
+  }
+
+  // Fallback если ListObjectVersions недоступен (например, ограниченная IAM-политика):
+  // пробуем получить VersionId через HeadObject, иначе удаляем обычным DeleteObject.
+  let headVersionId: string | undefined;
+  try {
+    const head = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+    if (typeof head?.VersionId === 'string' && head.VersionId.length > 0) {
+      headVersionId = head.VersionId;
+    }
+  } catch {
+    // 404 или HeadObject не поддерживается
+  }
+
+  if (headVersionId) {
+    try {
+      await s3.send(
+        new DeleteObjectCommand({
+          Bucket: bucket,
+          Key: key,
+          VersionId: headVersionId,
+        })
+      );
+      return { deletedVersions: 1, deletedMarkers: 0, usedBareDelete: false };
+    } catch (err: any) {
+      if (headVersionId !== 'null') throw err;
+    }
+  }
+
+  await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+  return { deletedVersions: 1, deletedMarkers: 0, usedBareDelete: true };
+}
+
+/**
+ * Безвозвратно удаляет объект из Timeweb S3 по ключу со всеми его версиями (используется при регламентной очистке TTL_AUDIO_DAYS).
  */
 export async function deleteS3ObjectByKey(s3Key: string): Promise<boolean> {
   if (!s3Key) return false;
@@ -593,12 +744,7 @@ export async function deleteS3ObjectByKey(s3Key: string): Promise<boolean> {
   if (!clientInfo) return false;
 
   try {
-    await clientInfo.s3.send(
-      new DeleteObjectCommand({
-        Bucket: clientInfo.bucket,
-        Key: s3Key,
-      })
-    );
+    await deleteS3KeyPermanently(clientInfo.s3, clientInfo.bucket, s3Key);
     return true;
   } catch (err: any) {
     console.warn(`[S3 Delete Error] Не удалось удалить объект ${s3Key}:`, err?.message || err);
@@ -783,23 +929,43 @@ export interface HallBucketProtectionProbeResult {
   conditionalWriteStatusCode?: number | null;
   versioningSupported: boolean | null;
   versioningStatus: 'Enabled' | 'Suspended' | 'Disabled' | 'Unsupported' | 'NotConfigured';
+  /** Применённая политика управления версионированием (единый источник конфигурации) */
+  versioningModeApplied: HallS3VersioningMode;
+  /** Была ли изменена конфигурация версионирования бакета в этом вызове */
+  versioningChangedByApp: boolean;
+  /** Обратная совместимость: true, если в этом вызове приложение включило версионирование */
   versioningEnabledByApp: boolean;
   protectionSummary: string;
   error?: string;
 }
 
+function resolveDefaultBucketVersioningMode(): HallS3VersioningMode {
+  const raw = (process.env.S3_BUCKET_VERSIONING_MODE || '').trim().toLowerCase();
+  if (raw === 'preserve' || raw === 'suspended' || raw === 'enabled') {
+    return raw;
+  }
+  return 'preserve';
+}
+
 /**
  * Проверяет поддержку условной записи (`If-None-Match: *` → 412 PreconditionFailed)
- * и бакетного версионирования в Timeweb S3. При поддержке версионирования автоматически
- * включает его (`Status: Enabled`) для бакета с зальными записями; если версионирование
- * или условная запись не поддерживаются, фиксирует это в SystemLogs с указанием защиты
- * шаблоном ключа `hall-inbox/${device_id}/YYYYMMDD_HHMMSS_${uuid}<ext>`.
+ * и статус бакетного версионирования в Timeweb S3.
+ *
+ * Политика версионирования (`desiredVersioningMode`) управляется из единого источника конфигурации:
+ * - `'preserve'` (по умолчанию): ТОЛЬКО чтение (`GetBucketVersioning`), ручные настройки в консоли
+ *   S3 никогда не перезаписываются при деплое или перезапуске сервера;
+ * - `'suspended'`: переводит `Enabled` → `Suspended` (останавливает накопление новых версий);
+ * - `'enabled'`: включает версионирование (`Status: Enabled`) только при явном выборе администратора.
+ *
+ * Временный `_probe`-объект удаляется с явным `VersionId` (если бакет версионирован),
+ * чтобы сама проверка не оставляла неактуальных версий и delete markers.
  */
 export async function probeAndConfigureHallBucketProtection(options?: {
   s3Client?: Pick<S3Client, 'send'>;
   bucket?: string;
   endpoint?: string;
   inboxPrefix?: string;
+  desiredVersioningMode?: HallS3VersioningMode;
   appendLog?: (
     type: LogEntry['type'],
     module: LogEntry['module'],
@@ -808,6 +974,8 @@ export async function probeAndConfigureHallBucketProtection(options?: {
   ) => void;
 }): Promise<HallBucketProtectionProbeResult> {
   const checkedAt = new Date().toISOString();
+  const desiredMode: HallS3VersioningMode =
+    options?.desiredVersioningMode ?? resolveDefaultBucketVersioningMode();
   const clientInfo = options?.s3Client && options?.bucket
     ? {
         s3: options.s3Client,
@@ -830,6 +998,8 @@ export async function probeAndConfigureHallBucketProtection(options?: {
       conditionalWriteStatusCode: null,
       versioningSupported: null,
       versioningStatus: 'NotConfigured',
+      versioningModeApplied: desiredMode,
+      versioningChangedByApp: false,
       versioningEnabledByApp: false,
       protectionSummary: summary,
     };
@@ -837,6 +1007,7 @@ export async function probeAndConfigureHallBucketProtection(options?: {
 
   let versioningSupported: boolean | null = null;
   let versioningStatus: HallBucketProtectionProbeResult['versioningStatus'] = 'Disabled';
+  let versioningChangedByApp = false;
   let versioningEnabledByApp = false;
   let versioningDetail = '';
 
@@ -844,21 +1015,49 @@ export async function probeAndConfigureHallBucketProtection(options?: {
     const curVer = await clientInfo.s3.send(
       new GetBucketVersioningCommand({ Bucket: clientInfo.bucket })
     );
-    if (curVer.Status === 'Enabled') {
-      versioningSupported = true;
-      versioningStatus = 'Enabled';
-      versioningDetail = 'Версионирование бакета уже включено (Status=Enabled).';
+    const currentStatus: 'Enabled' | 'Suspended' | 'Disabled' =
+      curVer.Status === 'Enabled'
+        ? 'Enabled'
+        : curVer.Status === 'Suspended'
+        ? 'Suspended'
+        : 'Disabled';
+    versioningSupported = true;
+    versioningStatus = currentStatus;
+
+    if (desiredMode === 'preserve') {
+      versioningDetail = `Версионирование бакета: Status=${currentStatus} (политика preserve — ручные настройки в консоли S3 не изменяются).`;
+    } else if (desiredMode === 'suspended') {
+      if (currentStatus === 'Enabled') {
+        await clientInfo.s3.send(
+          new PutBucketVersioningCommand({
+            Bucket: clientInfo.bucket,
+            VersioningConfiguration: { Status: 'Suspended' },
+          })
+        );
+        versioningStatus = 'Suspended';
+        versioningChangedByApp = true;
+        versioningDetail =
+          'Версионирование бакета приостановлено согласно политике suspended (Status=Suspended).';
+      } else {
+        versioningDetail = `Версионирование бакета не активно (Status=${currentStatus}, соответствует политике suspended).`;
+      }
     } else {
-      await clientInfo.s3.send(
-        new PutBucketVersioningCommand({
-          Bucket: clientInfo.bucket,
-          VersioningConfiguration: { Status: 'Enabled' },
-        })
-      );
-      versioningSupported = true;
-      versioningStatus = 'Enabled';
-      versioningEnabledByApp = true;
-      versioningDetail = 'Версионирование бакета поддерживается Timeweb S3 и успешно включено (Status=Enabled).';
+      // desiredMode === 'enabled'
+      if (currentStatus === 'Enabled') {
+        versioningDetail = 'Версионирование бакета уже включено (Status=Enabled, политика enabled).';
+      } else {
+        await clientInfo.s3.send(
+          new PutBucketVersioningCommand({
+            Bucket: clientInfo.bucket,
+            VersioningConfiguration: { Status: 'Enabled' },
+          })
+        );
+        versioningStatus = 'Enabled';
+        versioningChangedByApp = true;
+        versioningEnabledByApp = true;
+        versioningDetail =
+          'Версионирование бакета включено согласно политике enabled (Status=Enabled).';
+      }
     }
   } catch (verErr: any) {
     versioningSupported = false;
@@ -873,9 +1072,11 @@ export async function probeAndConfigureHallBucketProtection(options?: {
   let conditionalWriteSupported: boolean | null = null;
   let conditionalWriteStatusCode: number | null = null;
   let conditionalDetail = '';
+  const probeVersionIdsToDelete: string[] = [];
+  let probePutSucceeded = false;
 
   try {
-    await clientInfo.s3.send(
+    const firstPutRes = await clientInfo.s3.send(
       new PutObjectCommand({
         Bucket: clientInfo.bucket,
         Key: probeKey,
@@ -884,9 +1085,13 @@ export async function probeAndConfigureHallBucketProtection(options?: {
         IfNoneMatch: '*',
       })
     );
+    probePutSucceeded = true;
+    if (firstPutRes?.VersionId) {
+      probeVersionIdsToDelete.push(firstPutRes.VersionId);
+    }
 
     try {
-      await clientInfo.s3.send(
+      const secondPutRes = await clientInfo.s3.send(
         new PutObjectCommand({
           Bucket: clientInfo.bucket,
           Key: probeKey,
@@ -895,6 +1100,9 @@ export async function probeAndConfigureHallBucketProtection(options?: {
           IfNoneMatch: '*',
         })
       );
+      if (secondPutRes?.VersionId) {
+        probeVersionIdsToDelete.push(secondPutRes.VersionId);
+      }
       // Повторный PutObject без 412 — провайдер проигнорировал If-None-Match: *
       conditionalWriteSupported = false;
       conditionalWriteStatusCode = 200;
@@ -917,19 +1125,33 @@ export async function probeAndConfigureHallBucketProtection(options?: {
     conditionalWriteStatusCode = initProbeErr?.$metadata?.httpStatusCode || null;
     conditionalDetail = `Не удалось выполнить пробный PutObject с If-None-Match: * (${initProbeErr?.message || initProbeErr}).`;
   } finally {
-    await clientInfo.s3
-      .send(new DeleteObjectCommand({ Bucket: clientInfo.bucket, Key: probeKey }))
-      .catch(() => {});
+    if (probeVersionIdsToDelete.length > 0) {
+      for (const vid of probeVersionIdsToDelete) {
+        await clientInfo.s3
+          .send(
+            new DeleteObjectCommand({
+              Bucket: clientInfo.bucket,
+              Key: probeKey,
+              VersionId: vid,
+            })
+          )
+          .catch(() => {});
+      }
+    } else if (probePutSucceeded) {
+      await clientInfo.s3
+        .send(new DeleteObjectCommand({ Bucket: clientInfo.bucket, Key: probeKey }))
+        .catch(() => {});
+    }
   }
 
   const protectionSummary = `${conditionalDetail} ${versioningDetail}`.trim();
   const logType: LogEntry['type'] =
-    conditionalWriteSupported && versioningSupported ? 'success' : 'warning';
+    conditionalWriteSupported && versioningSupported !== false ? 'success' : 'warning';
   logFn?.(
     logType,
     'hall',
     `[S3 Protection] Бакет "${clientInfo.bucket}": ${protectionSummary}`,
-    `conditionalWriteSupported=${String(conditionalWriteSupported)} (HTTP=${String(conditionalWriteStatusCode)}), versioningStatus=${versioningStatus}`
+    `conditionalWriteSupported=${String(conditionalWriteSupported)} (HTTP=${String(conditionalWriteStatusCode)}), versioningStatus=${versioningStatus}, policy=${desiredMode}`
   );
 
   return {
@@ -941,6 +1163,8 @@ export async function probeAndConfigureHallBucketProtection(options?: {
     conditionalWriteStatusCode,
     versioningSupported,
     versioningStatus,
+    versioningModeApplied: desiredMode,
+    versioningChangedByApp,
     versioningEnabledByApp,
     protectionSummary,
   };

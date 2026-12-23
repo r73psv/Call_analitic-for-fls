@@ -882,10 +882,12 @@ test('hallInbox S3 key template & IAM policy: hall-inbox/${device_id}/YYYYMMDD_H
   ]);
 });
 
-test('probeAndConfigureHallBucketProtection: enables versioning + confirms 412 If-None-Match and falls back cleanly when unsupported', async () => {
-  // Case 1: Provider supports Get/PutBucketVersioning and If-None-Match: * -> 412 PreconditionFailed
-  const objects1 = new Map<string, Buffer>();
-  let versioningStatus1: 'Enabled' | undefined;
+test('probeAndConfigureHallBucketProtection: defaults to preserve (never re-enables versioning on deploy), supports suspended/enabled modes, deletes probe by VersionId, and falls back cleanly when unsupported', async () => {
+  // Case 1a: Default preserve mode — bucket is Suspended -> NEVER calls PutBucketVersioningCommand
+  const objects1 = new Map<string, { body: Buffer; versionId: string }>();
+  const deletedProbeVersionIds: Array<string | undefined> = [];
+  let versioningStatus1: 'Enabled' | 'Suspended' | undefined = 'Suspended';
+  let putVersioningCalls = 0;
   const logs1: LogEntry[] = [];
 
   const supportedS3 = {
@@ -895,6 +897,7 @@ test('probeAndConfigureHallBucketProtection: enables versioning + confirms 412 I
         return { Status: versioningStatus1 };
       }
       if (name === 'PutBucketVersioningCommand') {
+        putVersioningCalls += 1;
         versioningStatus1 = cmd.input.VersioningConfiguration.Status;
         return {};
       }
@@ -907,10 +910,12 @@ test('probeAndConfigureHallBucketProtection: enables versioning + confirms 412 I
           err.$metadata = { httpStatusCode: 412 };
           throw err;
         }
-        objects1.set(key, Buffer.from(cmd.input.Body));
-        return {};
+        const versionId = `v-probe-${objects1.size + 1}`;
+        objects1.set(key, { body: Buffer.from(cmd.input.Body), versionId });
+        return { VersionId: versionId };
       }
       if (name === 'DeleteObjectCommand') {
+        deletedProbeVersionIds.push(cmd.input.VersionId);
         objects1.delete(cmd.input.Key);
         return {};
       }
@@ -918,33 +923,79 @@ test('probeAndConfigureHallBucketProtection: enables versioning + confirms 412 I
     },
   };
 
-  const resSupported = await probeAndConfigureHallBucketProtection({
-    s3Client: supportedS3 as any,
-    bucket: 'salon-hall-bucket',
-    endpoint: 'https://s3.timeweb.cloud',
-    inboxPrefix: 'hall-inbox/',
-    appendLog: (type, module, message, details) => {
-      logs1.push({
-        id: `log-${logs1.length}`,
-        timestamp: new Date().toISOString(),
-        type,
-        module,
-        message,
-        details,
-      });
-    },
-  });
+  const prevEnvMode = process.env.S3_BUCKET_VERSIONING_MODE;
+  delete process.env.S3_BUCKET_VERSIONING_MODE;
 
-  assert.equal(resSupported.s3Configured, true);
-  assert.equal(resSupported.conditionalWriteSupported, true);
-  assert.equal(resSupported.conditionalWriteStatusCode, 412);
-  assert.equal(resSupported.versioningSupported, true);
-  assert.equal(resSupported.versioningStatus, 'Enabled');
-  assert.equal(resSupported.versioningEnabledByApp, true);
-  assert.equal(versioningStatus1, 'Enabled');
-  assert.equal(objects1.size, 0); // Probe object cleaned up
-  assert.equal(logs1.length, 1);
-  assert.equal(logs1[0].type, 'success');
+  try {
+    const resPreserve = await probeAndConfigureHallBucketProtection({
+      s3Client: supportedS3 as any,
+      bucket: 'salon-hall-bucket',
+      endpoint: 'https://s3.timeweb.cloud',
+      inboxPrefix: 'hall-inbox/',
+      appendLog: (type, module, message, details) => {
+        logs1.push({
+          id: `log-${logs1.length}`,
+          timestamp: new Date().toISOString(),
+          type,
+          module,
+          message,
+          details,
+        });
+      },
+    });
+
+    assert.equal(resPreserve.s3Configured, true);
+    assert.equal(resPreserve.conditionalWriteSupported, true);
+    assert.equal(resPreserve.conditionalWriteStatusCode, 412);
+    assert.equal(resPreserve.versioningSupported, true);
+    assert.equal(resPreserve.versioningStatus, 'Suspended');
+    assert.equal(resPreserve.versioningModeApplied, 'preserve');
+    assert.equal(resPreserve.versioningChangedByApp, false);
+    assert.equal(resPreserve.versioningEnabledByApp, false);
+    assert.equal(putVersioningCalls, 0); // Manual console setting preserved!
+    assert.equal(versioningStatus1, 'Suspended');
+    assert.equal(objects1.size, 0);
+    assert.equal(deletedProbeVersionIds.length, 1);
+    assert.equal(deletedProbeVersionIds[0], 'v-probe-1'); // Probe deleted by exact VersionId
+    assert.equal(logs1.length, 1);
+    assert.equal(logs1[0].type, 'success');
+
+    // Case 1b: Explicit desiredVersioningMode: 'enabled' -> calls PutBucketVersioning(Enabled)
+    const resEnabled = await probeAndConfigureHallBucketProtection({
+      s3Client: supportedS3 as any,
+      bucket: 'salon-hall-bucket',
+      endpoint: 'https://s3.timeweb.cloud',
+      inboxPrefix: 'hall-inbox/',
+      desiredVersioningMode: 'enabled',
+    });
+    assert.equal(resEnabled.versioningStatus, 'Enabled');
+    assert.equal(resEnabled.versioningModeApplied, 'enabled');
+    assert.equal(resEnabled.versioningChangedByApp, true);
+    assert.equal(resEnabled.versioningEnabledByApp, true);
+    assert.equal(versioningStatus1, 'Enabled');
+    assert.equal(putVersioningCalls, 1);
+
+    // Case 1c: Explicit desiredVersioningMode: 'suspended' -> calls PutBucketVersioning(Suspended)
+    const resSuspended = await probeAndConfigureHallBucketProtection({
+      s3Client: supportedS3 as any,
+      bucket: 'salon-hall-bucket',
+      endpoint: 'https://s3.timeweb.cloud',
+      inboxPrefix: 'hall-inbox/',
+      desiredVersioningMode: 'suspended',
+    });
+    assert.equal(resSuspended.versioningStatus, 'Suspended');
+    assert.equal(resSuspended.versioningModeApplied, 'suspended');
+    assert.equal(resSuspended.versioningChangedByApp, true);
+    assert.equal(resSuspended.versioningEnabledByApp, false);
+    assert.equal(versioningStatus1, 'Suspended');
+    assert.equal(putVersioningCalls, 2);
+  } finally {
+    if (prevEnvMode === undefined) {
+      delete process.env.S3_BUCKET_VERSIONING_MODE;
+    } else {
+      process.env.S3_BUCKET_VERSIONING_MODE = prevEnvMode;
+    }
+  }
 
   // Case 2: Provider rejects versioning & ignores If-None-Match: *
   const objects2 = new Map<string, Buffer>();
