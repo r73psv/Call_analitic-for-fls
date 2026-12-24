@@ -2775,7 +2775,6 @@ async function downloadAudioAsBase64(url: string, token?: string, callId?: strin
     if (callUuid && authCtx.apiVersion !== 'rest_wcgp') {
       urlsToTry.push(`https://vats.cp.megafon.ru/api/v1.0/records?uuid=${callUuid}`);
       urlsToTry.push(`https://data-api.cp.megafon.ru/v2.0/records/${callUuid}`);
-      urlsToTry.push(`https://simple-api.cp.megafon.ru/records/${callUuid}`);
     }
 
     const uniqueUrls = Array.from(new Set(urlsToTry));
@@ -2953,8 +2952,9 @@ function parseDurationToSeconds(durationStr: string | number): number {
   return isNaN(parsed) ? 0 : parsed;
 }
 
-// Helper to query Megafon APIs with fallback URLs (data-api / simple-api)
+// Helper to query Megafon JSON-RPC 2.0 API (strictly https://data-api.cp.megafon.ru/v2.0)
 async function fetchMegafon(method: string, params: any, token: string): Promise<any> {
+  const url = 'https://data-api.cp.megafon.ru/v2.0';
   const mergedParams = {
     access_token: token,
     ...params
@@ -2967,16 +2967,12 @@ async function fetchMegafon(method: string, params: any, token: string): Promise
     params: mergedParams
   };
 
-  const urls = [
-    'https://data-api.cp.megafon.ru/v2.0',
-    'https://simple-api.cp.megafon.ru'
-  ];
-
+  const maxAttempts = 2;
   let lastError: Error | null = null;
 
-  for (const url of urls) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      appendLog('info', 'megafon', `Отправка JSON-RPC запроса ${method} на ${url}...`);
+      appendLog('info', 'megafon', `Отправка JSON-RPC запроса ${method} на ${url}${attempt > 1 ? ` (повтор #${attempt})` : ''}...`);
       const response = await fetch(url, {
         method: 'POST',
         headers: {
@@ -2984,61 +2980,119 @@ async function fetchMegafon(method: string, params: any, token: string): Promise
           'Authorization': token
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(15000)
+        signal: AbortSignal.timeout(30000)
       });
 
       const text = await response.text();
       let json: any = null;
       try {
         json = text && text.trim() ? JSON.parse(text) : null;
-      } catch (parseErr) {
-        throw new Error(`Ответ сервера Мегафон (${url}) не является JSON (HTTP ${response.status}): ${text ? text.slice(0, 150) : 'пустое тело'}`);
-      }
-
-      if (response.status === 404) {
-        throw new Error(`404 Not Found`);
+      } catch {
+        const parseErr: any = new Error(
+          `Ответ сервера Мегафон (${url}) не является JSON (HTTP ${response.status}): ${text ? text.slice(0, 150) : 'пустое тело'}`
+        );
+        parseErr.retryable = response.status >= 500 || response.status === 429;
+        throw parseErr;
       }
 
       if (!response.ok) {
         const errMsg = json?.error?.message || json?.message || json?.error || `HTTP status ${response.status} ${response.statusText}`;
-        throw new Error(`Ошибка АТС Мегафон: ${errMsg}`);
+        const httpErr: any = new Error(`Ошибка АТС Мегафон (${url}, HTTP ${response.status}): ${errMsg}`);
+        httpErr.retryable = response.status >= 500 || response.status === 429;
+        throw httpErr;
       }
 
       if (!json) {
-        throw new Error(`Сервер Мегафон вернул пустой ответ (HTTP ${response.status})`);
+        const emptyErr: any = new Error(`Сервер Мегафон (${url}) вернул пустой ответ (HTTP ${response.status})`);
+        emptyErr.retryable = true;
+        throw emptyErr;
       }
 
       if (json.error) {
-        throw new Error(`Megafon API error: ${json.error.message || JSON.stringify(json.error)}`);
+        const rpcCode = json.error.code;
+        const rpcMessage = json.error.message || JSON.stringify(json.error);
+        const rpcMnemonic = json.error.data?.mnemonic ? String(json.error.data.mnemonic) : '';
+        const rpcField = json.error.data?.field ? String(json.error.data.field) : '';
+
+        const isAuthError =
+          rpcCode === -32001 ||
+          rpcMnemonic === 'access_token_invalid' ||
+          /access token/i.test(String(rpcMessage));
+
+        const formattedMsg = isAuthError
+          ? `Токен АТС Мегафон (JSON-RPC 2.0 / ${url}) недействителен или истёк (code ${rpcCode}: ${rpcMessage}). Проверьте MEGAFON_TOKEN в разделе «Токены и ключи» либо переключите версию API на «Версия 2: REST CRM API (WCGP)», если используется токен megapbx.ru.`
+          : `Megafon JSON-RPC ошибка (${method}, code ${rpcCode ?? '?'}): ${rpcMessage}${rpcMnemonic ? ` [${rpcMnemonic}]` : ''}${rpcField ? ` (поле: ${rpcField})` : ''}`;
+
+        const rpcErr: any = new Error(formattedMsg);
+        rpcErr.isAuthError = isAuthError;
+        rpcErr.rpcCode = rpcCode;
+        rpcErr.rpcMnemonic = rpcMnemonic;
+        rpcErr.rpcField = rpcField;
+        rpcErr.retryable = false;
+        throw rpcErr;
       }
 
       return json;
     } catch (err: any) {
-      appendLog('warning', 'megafon', `Запрос ${method} на ${url} не удался: ${err.message || err}`);
       lastError = err;
+      const isTimeoutOrNetwork =
+        err?.name === 'TimeoutError' ||
+        err?.name === 'AbortError' ||
+        err?.code === 'ECONNRESET' ||
+        err?.code === 'ETIMEDOUT' ||
+        err?.retryable === true;
+
+      appendLog('warning', 'megafon', `Запрос ${method} на ${url} не удался: ${err.message || err}`);
+
+      if (isTimeoutOrNetwork && attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        continue;
+      }
+      throw err;
     }
   }
 
-  throw lastError || new Error(`Все эндпоинты Мегафон вернули ошибку`);
+  throw lastError || new Error(`Запрос к ${url} завершился с ошибкой`);
 }
 
 // Fetch report list dynamically from Megafon to find report ID of type 'mgf_calls'
 async function getMegafonReportId(token: string): Promise<number> {
   try {
     const json = await fetchMegafon('get.reports_list', {}, token);
-    if (json.result && json.result.data) {
-      // Find report with type 'mgf_calls' or name containing 'История'
-      const mgfCallsReport = json.result.data.find((r: any) => r.type === 'mgf_calls' || r.name?.includes('История'));
-      if (mgfCallsReport) {
+    if (json.result && Array.isArray(json.result.data)) {
+      // Find report with type 'mgf_calls' or name containing 'История'/'Звонки'
+      const mgfCallsReport = json.result.data.find(
+        (r: any) =>
+          r.type === 'mgf_calls' ||
+          /истори|звонк/i.test(String(r.name || ''))
+      );
+      if (mgfCallsReport && mgfCallsReport.id) {
         appendLog('info', 'megafon', `Найден динамический ID отчета истории звонков: ${mgfCallsReport.id}`);
-        return mgfCallsReport.id;
+        return Number(mgfCallsReport.id);
       }
     }
   } catch (err: any) {
+    if (err?.isAuthError) {
+      throw err;
+    }
     appendLog('warning', 'megafon', `Не удалось динамически получить ID отчета Мегафон: ${err.message || err}. Будет использован ID по умолчанию (133186).`);
   }
   return 133186;
 }
+
+const MEGAFON_CORE_CALL_FIELDS = [
+  'communication_id',
+  'call_start_date_time',
+  'call_start_date',
+  'call_start_time',
+  'contact_phone_number',
+  'call_direction',
+  'call_status',
+  'call_total_duration',
+  'call_talk_duration',
+  'employees',
+  'call_records',
+];
 
 // Query the real Megafon Cloud Platform VATS CRM API (backing JSON-RPC get.mgf_calls)
 async function getRealMegafonCalls(fromDate: Date, toDate: Date, token: string): Promise<any[]> {
@@ -3056,43 +3110,69 @@ async function getRealMegafonCalls(fromDate: Date, toDate: Date, token: string):
   try {
     const reportId = await getMegafonReportId(cleanToken);
 
-    const json = await fetchMegafon('get.mgf_calls', {
-      report_id: reportId,
-      date_from: dateFromStr,
-      date_till: dateToStr,
-      limit: 1000,
-      fields: [
-        "communication_id",
-        "call_start_date",
-        "call_start_time",
-        "contact_phone_number",
-        "call_direction",
-        "call_status",
-        "call_type",
-        "virtual_phone_number",
-        "employees",
-        "call_total_duration",
-        "call_await_talk_duration",
-        "call_talk_duration",
-        "call_is_internal",
-        "call_finish_reason",
-        "employee_rating",
-        "call_records",
-        "communication_comment",
-        "communication_comment_author",
-        "received_call",
-        "first_employee_for_internal_call",
-        "second_employee_for_internal_call",
-        "call_finish_date_time",
-        "coaches",
-        "is_coach_handled_call",
-        "virtual_number_comment",
-        "is_blacklisted_phone",
-        "call_start_date_time",
-        "tags",
-        "call_processed_mark_duration"
-      ]
-    }, cleanToken);
+    const fullFields = [
+      'communication_id',
+      'call_start_date',
+      'call_start_time',
+      'contact_phone_number',
+      'call_direction',
+      'call_status',
+      'call_type',
+      'virtual_phone_number',
+      'employees',
+      'call_total_duration',
+      'call_await_talk_duration',
+      'call_talk_duration',
+      'call_is_internal',
+      'call_finish_reason',
+      'employee_rating',
+      'call_records',
+      'communication_comment',
+      'communication_comment_author',
+      'received_call',
+      'first_employee_for_internal_call',
+      'second_employee_for_internal_call',
+      'call_finish_date_time',
+      'coaches',
+      'is_coach_handled_call',
+      'virtual_number_comment',
+      'is_blacklisted_phone',
+      'call_start_date_time',
+      'tags',
+      'call_processed_mark_duration',
+    ];
+
+    let json: any;
+    try {
+      json = await fetchMegafon('get.mgf_calls', {
+        report_id: reportId,
+        date_from: dateFromStr,
+        date_till: dateToStr,
+        limit: 1000,
+        fields: fullFields,
+      }, cleanToken);
+    } catch (callsErr: any) {
+      const isFieldError =
+        !callsErr?.isAuthError &&
+        (callsErr?.rpcField === 'fields' ||
+          /field/i.test(String(callsErr?.rpcMnemonic || '')) ||
+          /field/i.test(String(callsErr?.message || '')));
+      if (!isFieldError) {
+        throw callsErr;
+      }
+      appendLog(
+        'warning',
+        'megafon',
+        `Расширенный список полей get.mgf_calls отклонен АТС (${callsErr.message}); повтор с базовым набором полей.`
+      );
+      json = await fetchMegafon('get.mgf_calls', {
+        report_id: reportId,
+        date_from: dateFromStr,
+        date_till: dateToStr,
+        limit: 1000,
+        fields: MEGAFON_CORE_CALL_FIELDS,
+      }, cleanToken);
+    }
 
     const data = json.result?.data || [];
     appendLog('success', 'megafon', `Успешно получено ${data.length} звонков из АТС Мегафон.`);
