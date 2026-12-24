@@ -259,11 +259,10 @@ authRouter.post('/login', async (req: Request, res: Response) => {
 
     sessionCache.set(token, session);
 
-    // Update user's lastLoginAt
+    // Update user's lastLoginAt in memory; persisted asynchronously via logAccess without blocking login response
     user.lastLoginAt = new Date().toISOString();
-    await writeStore(store);
 
-    await logAccess(
+    void logAccess(
       user.name,
       'read',
       `Вход в систему (роль: ${user.role})`,
@@ -439,16 +438,17 @@ authRouter.post('/verify-admin-password', async (req: Request, res: Response) =>
       return res.status(401).json({ error: 'Неверный пароль администратора' });
     }
 
-    await logAccess(
+    // Do not block the HTTP response on full encrypted store rewrite queue
+    void logAccess(
       adminUser.name,
       'read',
       'Успешный вход в защищенную админ-панель',
       req.ip || '127.0.0.1'
     );
 
-    res.json({ success: true, message: 'Пароль подтвержден' });
+    return res.json({ success: true, message: 'Пароль подтвержден' });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: err?.message || 'Внутренняя ошибка проверки пароля' });
   }
 });
 

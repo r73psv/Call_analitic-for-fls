@@ -7,6 +7,7 @@ import React, { useState } from 'react';
 import { Lock, User, KeyRound, ShieldCheck, AlertCircle, LogIn, Eye, EyeOff, Clock } from 'lucide-react';
 import { UserRole } from '../types.js';
 import { DEFAULT_SALON_NAME, LOGIN_FORM_TITLE, SalonThemeId, detectSalonTheme } from '../services/salonBranding.js';
+import { fetchJsonSafe } from '../services/safeFetchJson.js';
 
 interface LoginModalProps {
   onLoginSuccess: (user: { id: string; username: string; name: string; role: UserRole; salon_id?: string }, token: string) => void;
@@ -43,15 +44,25 @@ export function LoginModal({
     setError(null);
 
     try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password }),
-      });
+      const { res, data } = await fetchJsonSafe<{
+        token: string;
+        user: { id: string; username: string; name: string; role: UserRole; salon_id?: string };
+        error?: string;
+      }>(
+        '/api/auth/login',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password }),
+        },
+        {
+          retryOnTransientEmptyOrGateway: true,
+          fallbackError: 'Ошибка авторизации',
+        }
+      );
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Ошибка авторизации');
+      if (!res.ok || !data?.token || !data?.user) {
+        throw new Error(data?.error || 'Ошибка авторизации');
       }
 
       localStorage.setItem('callqa_auth_token', data.token);

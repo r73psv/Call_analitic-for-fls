@@ -5,6 +5,7 @@
 
 import React, { useState } from 'react';
 import { KeyRound, Lock, ShieldCheck, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { fetchJsonSafe } from '../../services/safeFetchJson.js';
 
 interface AdminPasswordChangeProps {
   authToken?: string | null;
@@ -43,33 +44,53 @@ export function AdminPasswordChange({ authToken, adminUsername = 'admin' }: Admi
     setLoading(true);
     try {
       // 1. First verify current admin password
-      const verifyRes = await fetch('/api/auth/verify-admin-password', {
-        method: 'POST',
-        headers: getHeaders(),
-        body: JSON.stringify({ password: currentPassword }),
-      });
-      const verifyData = await verifyRes.json();
+      const { res: verifyRes, data: verifyData } = await fetchJsonSafe<{ error?: string }>(
+        '/api/auth/verify-admin-password',
+        {
+          method: 'POST',
+          headers: getHeaders(),
+          body: JSON.stringify({ password: currentPassword }),
+        },
+        {
+          retryOnTransientEmptyOrGateway: true,
+          fallbackError: 'Ошибка проверки текущего пароля',
+        }
+      );
       if (!verifyRes.ok) {
-        throw new Error(verifyData.error || 'Неверный текущий пароль');
+        throw new Error(verifyData?.error || 'Неверный текущий пароль');
       }
 
       // 2. Find admin user ID to update password
-      const usersRes = await fetch('/api/admin/users', { headers: getHeaders() });
-      if (!usersRes.ok) throw new Error('Не удалось получить список пользователей');
-      const users = await usersRes.json();
+      const { res: usersRes, data: users } = await fetchJsonSafe<any[]>(
+        '/api/admin/users',
+        { headers: getHeaders() },
+        {
+          retryOnTransientEmptyOrGateway: true,
+          fallbackError: 'Не удалось получить список пользователей',
+        }
+      );
+      if (!usersRes.ok || !Array.isArray(users)) {
+        throw new Error((users as any)?.error || 'Не удалось получить список пользователей');
+      }
       const adminUser = users.find((u: any) => u.role === 'admin' && u.username === adminUsername) ||
         users.find((u: any) => u.role === 'admin');
 
       if (!adminUser) throw new Error('Администратор не найден в системе');
 
       // 3. Update password
-      const updateRes = await fetch(`/api/admin/users/${adminUser.id}`, {
-        method: 'PUT',
-        headers: getHeaders(),
-        body: JSON.stringify({ password: newPassword }),
-      });
-      const updateData = await updateRes.json();
-      if (!updateRes.ok) throw new Error(updateData.error || 'Не удалось обновить пароль');
+      const { res: updateRes, data: updateData } = await fetchJsonSafe<{ error?: string }>(
+        `/api/admin/users/${adminUser.id}`,
+        {
+          method: 'PUT',
+          headers: getHeaders(),
+          body: JSON.stringify({ password: newPassword }),
+        },
+        {
+          retryOnTransientEmptyOrGateway: false,
+          fallbackError: 'Не удалось обновить пароль',
+        }
+      );
+      if (!updateRes.ok) throw new Error(updateData?.error || 'Не удалось обновить пароль');
 
       setSuccess('Мастер-пароль администратора успешно изменен!');
       setCurrentPassword('');

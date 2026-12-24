@@ -6,6 +6,7 @@
 import React, { useState } from 'react';
 import { Lock, KeyRound, ShieldAlert, AlertCircle, X } from 'lucide-react';
 import { DEFAULT_SALON_NAME } from '../services/salonBranding.js';
+import { fetchJsonSafe } from '../services/safeFetchJson.js';
 
 interface AdminPasswordPromptModalProps {
   isOpen: boolean;
@@ -40,15 +41,21 @@ export function AdminPasswordPromptModal({
         headers['Authorization'] = `Bearer ${authToken}`;
       }
 
-      const res = await fetch('/api/auth/verify-admin-password', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ password }),
-      });
+      const { res, data } = await fetchJsonSafe<{ success?: boolean; error?: string }>(
+        '/api/auth/verify-admin-password',
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ password }),
+        },
+        {
+          retryOnTransientEmptyOrGateway: true,
+          fallbackError: 'Ошибка проверки пароля администратора',
+        }
+      );
 
-      const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Неверный пароль администратора');
+        throw new Error(data?.error || 'Неверный пароль администратора');
       }
 
       setPassword('');

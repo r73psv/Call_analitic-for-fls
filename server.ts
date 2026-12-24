@@ -8588,6 +8588,19 @@ async function startServer() {
     res.status(404).json({ error: `API endpoint not found: ${req.method} ${req.originalUrl}` });
   });
 
+  // Always return structured JSON on unexpected /api/* middleware or body-parser errors
+  app.use('/api', (err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600
+      ? err.status
+      : (typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 500);
+    const message = err?.type === 'entity.parse.failed'
+      ? 'Некорректный формат JSON в теле запроса'
+      : (err?.message || 'Внутренняя ошибка сервера');
+    if (!res.headersSent) {
+      res.status(status).json({ error: message });
+    }
+  });
+
   // 1. Mount Vite dev server middleware (non-blocking relative to port bind) or static files (in production)
   if (process.env.NODE_ENV === 'production') {
     app.use(express.static(DIST_PATH));

@@ -26,7 +26,10 @@ export function hashPassword(password: string, existingSalt?: string): PasswordH
 export function verifyPassword(password: string, hash: string, salt: string): boolean {
   if (!password || !hash || !salt) return false;
   const computed = crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
-  return crypto.timingSafeEqual(Buffer.from(computed), Buffer.from(hash));
+  const computedBuf = Buffer.from(computed, 'utf8');
+  const hashBuf = Buffer.from(String(hash), 'utf8');
+  if (computedBuf.length !== hashBuf.length) return false;
+  return crypto.timingSafeEqual(computedBuf, hashBuf);
 }
 
 /**
