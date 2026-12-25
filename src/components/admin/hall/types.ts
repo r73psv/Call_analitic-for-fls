@@ -14,6 +14,7 @@ import type {
 } from '../../../types.js';
 import type {
   HallMonitoringSummary,
+  HallNormalizedSourceMetrics,
   HallSourceMonitorSnapshot,
   HallSourceMonitorStatus,
 } from '../../../services/hallMonitoring.js';
@@ -40,6 +41,7 @@ export interface AdminHallItem {
 export interface AdminHallSourceItem extends HallSourceRecord {
   hall_name?: string;
   monitor: HallSourceMonitorSnapshot;
+  metrics?: HallNormalizedSourceMetrics;
 }
 
 export interface AdminHallUnsortedItem extends HallUnsortedRecord {

@@ -597,7 +597,16 @@ export function validateHallSegmentManifest(
     } else {
       clientMeta = {};
       for (const [k, v] of Object.entries(rawObj.client_meta as Record<string, unknown>)) {
-        if (v !== undefined && v !== null) {
+        if (v === undefined || v === null) continue;
+        if (k === 'source' && typeof v === 'object' && !Array.isArray(v)) {
+          for (const [sk, sv] of Object.entries(v as Record<string, unknown>)) {
+            if (sv !== undefined && sv !== null && typeof sv !== 'object') {
+              clientMeta[`source.${String(sk).slice(0, 48)}`] = String(sv).slice(0, 500);
+            }
+          }
+          continue;
+        }
+        if (typeof v !== 'object') {
           clientMeta[String(k).slice(0, 64)] = String(v).slice(0, 500);
         }
       }

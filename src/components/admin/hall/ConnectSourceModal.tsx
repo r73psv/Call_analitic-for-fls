@@ -463,34 +463,84 @@ export function ConnectSourceModal({
             </div>
           </div>
 
-          {/* 4. Команда запуска (для ПК / Радио-RX) */}
+          {/* 4. Автодеплой с Планировщиком Windows и команда ручного запуска (для ПК / Радио-RX) */}
           {isPcPlatform && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <div className="font-semibold text-slate-900">
-                  1. Команда запуска в PowerShell (токен передаётся через окружение)
+            <div className="space-y-4">
+              {bundle.deployCommand && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-slate-900">
+                      1. Деплой автозапуска (Планировщик Windows: при загрузке и входе)
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy('deploy', bundle.deployCommand!)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                      >
+                        {copiedKey === 'deploy' ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            Скопировано
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            Копировать команду
+                          </>
+                        )}
+                      </button>
+                      {bundle.installerScriptContent && bundle.installerScriptFilename && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadTextFile(
+                              bundle.installerScriptFilename!,
+                              bundle.installerScriptContent!,
+                              'text/plain;charset=utf-8'
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 whitespace-nowrap"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Скачать {bundle.installerScriptFilename}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <pre className="rounded-lg border border-slate-200 bg-slate-950 p-3.5 font-mono text-[11px] text-slate-100 overflow-x-auto leading-relaxed">
+                    {bundle.deployCommand}
+                  </pre>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleCopy('launch', bundle.launchCommand)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-                >
-                  {copiedKey === 'launch' ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-emerald-600" />
-                      Скопировано
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      Копировать
-                    </>
-                  )}
-                </button>
+              )}
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-semibold text-slate-900">
+                    2. Ручной тестовый запуск в PowerShell (токен через окружение)
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy('launch', bundle.launchCommand)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                  >
+                    {copiedKey === 'launch' ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                        Скопировано
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        Копировать
+                      </>
+                    )}
+                  </button>
+                </div>
+                <pre className="rounded-lg border border-slate-200 bg-slate-950 p-3.5 font-mono text-[11px] text-slate-100 overflow-x-auto leading-relaxed">
+                  {bundle.launchCommand}
+                </pre>
               </div>
-              <pre className="rounded-lg border border-slate-200 bg-slate-950 p-3.5 font-mono text-[11px] text-slate-100 overflow-x-auto leading-relaxed">
-                {bundle.launchCommand}
-              </pre>
             </div>
           )}
 
@@ -499,7 +549,7 @@ export function ConnectSourceModal({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="font-semibold text-slate-900">
                 {isPcPlatform
-                  ? `2. Конфигурация источника (${bundle.configFilename})`
+                  ? `3. Конфигурация источника с VAD и синхронизацией часов (${bundle.configFilename})`
                   : `1. Профиль подключения клиента (${bundle.configFilename})`}
               </div>
               <div className="flex items-center gap-1.5">
@@ -546,7 +596,7 @@ export function ConnectSourceModal({
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-semibold text-slate-900">
-                  3. PowerShell-скрипт тонкого клиента ({bundle.scriptFilename})
+                  4. PowerShell-скрипт тонкого клиента ({bundle.scriptFilename})
                 </div>
                 <div className="flex items-center gap-1.5">
                   <button

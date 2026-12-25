@@ -223,6 +223,8 @@ export interface HallSourceRecord {
   last_segment_key?: string | null;
   total_segments?: number;
   device_meta?: Record<string, string>;
+  /** Нормализованные метрики источника (единая схема ingest с полем source) */
+  metrics?: import('./services/hallSourceMetrics.js').HallNormalizedSourceMetrics;
   created_at: string;
   updated_at: string;
 }

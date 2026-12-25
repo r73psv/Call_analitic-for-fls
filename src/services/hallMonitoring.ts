@@ -4,6 +4,12 @@
  */
 
 import type { HallRecord, HallSourceRecord } from '../types.js';
+import {
+  normalizeHallSourceMetrics,
+  type HallNormalizedSourceMetrics,
+} from './hallSourceMetrics.js';
+
+export type { HallNormalizedSourceMetrics };
 
 export const DEFAULT_MONITOR_HEARTBEAT_TIMEOUT_MINUTES = 10;
 
@@ -156,3 +162,35 @@ export function summarizeHallMonitoring(
 
   return summary;
 }
+
+/**
+ * Безопасно извлекает нормализованные метрики для любого типа источника (ПК-донгл / телефон).
+ * Гарантирует одинаковый набор обязательных полей и не падает при отсутствии платформенных полей.
+ */
+export function getHallSourceNormalizedMetrics(
+  source: Pick<HallSourceRecord, 'kind' | 'device_meta' | 'metrics' | 'last_seen_at'> | null | undefined
+): HallNormalizedSourceMetrics {
+  return normalizeHallSourceMetrics({
+    kind: source?.kind,
+    deviceMeta: source?.metrics ?? source?.device_meta,
+    lastSeenAt: source?.last_seen_at ?? null,
+  });
+}
+
+/**
+ * Единая точка мониторинга: возвращает и статус online/silent, и нормализованные метрики источника.
+ */
+export function getHallSourceMonitorWithMetrics(
+  hall: Pick<HallRecord, 'enabled' | 'heartbeat_timeout_minutes'> | null | undefined,
+  source: Pick<HallSourceRecord, 'enabled' | 'last_seen_at' | 'kind' | 'device_meta' | 'metrics'>,
+  now?: Date | number | string
+): {
+  monitor: HallSourceMonitorSnapshot;
+  metrics: HallNormalizedSourceMetrics;
+} {
+  return {
+    monitor: getHallSourceMonitorStatus(hall, source, now),
+    metrics: getHallSourceNormalizedMetrics(source),
+  };
+}
+

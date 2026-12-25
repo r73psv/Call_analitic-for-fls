@@ -64,6 +64,7 @@ import {
   processHallIngestRequest,
   verifyHallIngestTokenRequest,
 } from '../services/hallIngestService.js';
+import { sanitizeIncomingDeviceMeta } from '../services/hallSourceMetrics.js';
 import type { HallRegistryPersistFn } from '../services/hallRegistry.js';
 
 export interface HallRouterDeps {
@@ -2137,23 +2138,7 @@ export function createHallRouter(deps: HallRouterDeps): Router {
       const sourceId = bodyStr('source_id') || headerStr('x-source-id') || '';
       const token = extractHallIngestToken(req);
 
-      let deviceMeta: Record<string, string> | undefined;
-      if (req.body?.device_meta && typeof req.body.device_meta === 'object' && !Array.isArray(req.body.device_meta)) {
-        deviceMeta = Object.fromEntries(
-          Object.entries(req.body.device_meta).map(([k, v]) => [String(k), String(v ?? '')])
-        );
-      } else if (typeof req.body?.device_meta === 'string' && req.body.device_meta.trim()) {
-        try {
-          const parsedMeta = JSON.parse(req.body.device_meta);
-          if (parsedMeta && typeof parsedMeta === 'object' && !Array.isArray(parsedMeta)) {
-            deviceMeta = Object.fromEntries(
-              Object.entries(parsedMeta).map(([k, v]) => [String(k), String(v ?? '')])
-            );
-          }
-        } catch {
-          // ignore invalid optional device_meta string
-        }
-      }
+      const deviceMeta = sanitizeIncomingDeviceMeta(req.body?.device_meta);
 
       const rawHeartbeat = req.body?.heartbeat_only ?? headerStr('x-heartbeat-only');
       const heartbeatOnly =

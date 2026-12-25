@@ -1,6 +1,7 @@
 {
   "schema_version": "1.0",
   "ingest_url": "https://your-server.example.com/api/hall/ingest",
+  "verify_url": "https://your-server.example.com/api/hall/ingest/verify",
   "ffmpeg_path": "ffmpeg",
   "queue_dir": "C:\\HallRecorder\\queue",
   "log_dir": "C:\\HallRecorder\\logs",
@@ -8,9 +9,20 @@
   "sample_rate": 16000,
   "channels": 1,
   "heartbeat_interval_sec": 120,
+  "clock_sync_interval_sec": 900,
+  "clock_drift_warn_ms": 5000,
   "retry_base_delay_sec": 10,
   "retry_max_delay_sec": 300,
   "max_segment_mb": 50,
+  "autostart_task_name": "HallThinClientRecorder",
+  "vad": {
+    "enabled": true,
+    "threshold_db": -42,
+    "rms_threshold": 0.008,
+    "min_sound_duration_ms": 1500,
+    "frame_ms": 100,
+    "sync_from_server": true
+  },
   "sources": [
     {
       "enabled": true,

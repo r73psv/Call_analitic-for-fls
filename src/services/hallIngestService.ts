@@ -41,6 +41,11 @@ import {
   buildClientDialogueWindowSettingsWirePayload,
   buildClientVadSettingsWirePayload,
 } from './hallVadWindowConfig.js';
+import {
+  mergeSourceDeviceMeta,
+  normalizeHallSourceMetrics,
+  sanitizeIncomingDeviceMeta,
+} from './hallSourceMetrics.js';
 
 export const HALL_INGEST_DEFAULT_MAX_SEGMENT_MB = 50;
 
@@ -485,7 +490,7 @@ export interface ProcessHallIngestParams<T extends HallUnsortedDbSlice> {
   token: string;
   sourceName?: string;
   sourceKind?: string;
-  deviceMeta?: Record<string, string>;
+  deviceMeta?: Record<string, unknown>;
   heartbeatOnly?: boolean;
   startedAt?: string;
   durationSec?: number | null;
@@ -847,6 +852,10 @@ export async function processHallIngestRequest<T extends HallUnsortedDbSlice>(
 
     // Ветка А: auto_register_sources === true -> саморегистрация нового источника
     const kind = normalizeSourceKindInput(params.sourceKind);
+    const sanitizedIncomingMeta = sanitizeIncomingDeviceMeta(params.deviceMeta);
+    const mergedDeviceMeta = sanitizedIncomingMeta
+      ? mergeSourceDeviceMeta(undefined, sanitizedIncomingMeta)
+      : undefined;
     source = {
       id: sourceId,
       hall_id: hall.id,
@@ -859,7 +868,13 @@ export async function processHallIngestRequest<T extends HallUnsortedDbSlice>(
       last_segment_at: null,
       last_segment_key: null,
       total_segments: 0,
-      ...(params.deviceMeta ? { device_meta: params.deviceMeta } : {}),
+      ...(mergedDeviceMeta ? { device_meta: mergedDeviceMeta } : {}),
+      metrics: normalizeHallSourceMetrics({
+        kind,
+        deviceMeta: sanitizedIncomingMeta || mergedDeviceMeta,
+        lastSeenAt: nowIso,
+        reportedAt: nowIso,
+      }),
       created_at: nowIso,
       updated_at: nowIso,
     };
@@ -870,8 +885,17 @@ export async function processHallIngestRequest<T extends HallUnsortedDbSlice>(
       'hall',
       `[Hall Ingest] Саморегистрация нового источника "${sourceId}" в зале "${hall.id}" (kind=${kind}).`
     );
-  } else if (params.deviceMeta) {
-    source.device_meta = { ...(source.device_meta || {}), ...params.deviceMeta };
+  } else {
+    const sanitizedIncomingMeta = sanitizeIncomingDeviceMeta(params.deviceMeta);
+    if (sanitizedIncomingMeta) {
+      source.device_meta = mergeSourceDeviceMeta(source.device_meta, sanitizedIncomingMeta);
+    }
+    source.metrics = normalizeHallSourceMetrics({
+      kind: source.kind,
+      deviceMeta: source.device_meta,
+      lastSeenAt: nowIso,
+      reportedAt: sanitizedIncomingMeta ? nowIso : source.metrics?.last_reported_at ?? nowIso,
+    });
   }
 
   // 5. Heartbeat-only режим
@@ -887,6 +911,7 @@ export async function processHallIngestRequest<T extends HallUnsortedDbSlice>(
         self_registered: selfRegisteredNow,
         last_seen_at: touched?.last_seen_at || nowIso,
         server_time_utc: nowIso,
+        metrics: source.metrics,
         vad_settings: buildClientVadSettingsWirePayload(db.config),
         dialogue_window_settings: buildClientDialogueWindowSettingsWirePayload(db.config),
       },
@@ -1132,8 +1157,21 @@ export async function processHallIngestRequest<T extends HallUnsortedDbSlice>(
 
     const mergedClientMeta =
       validatedClientManifest?.client_meta || params.deviceMeta
-        ? { ...(validatedClientManifest?.client_meta || {}), ...(params.deviceMeta || {}) }
+        ? mergeSourceDeviceMeta(
+            validatedClientManifest?.client_meta,
+            sanitizeIncomingDeviceMeta(params.deviceMeta)
+          )
         : undefined;
+
+    if (mergedClientMeta && Object.keys(mergedClientMeta).length > 0) {
+      source.device_meta = mergeSourceDeviceMeta(source.device_meta, mergedClientMeta);
+      source.metrics = normalizeHallSourceMetrics({
+        kind: source.kind,
+        deviceMeta: source.device_meta,
+        lastSeenAt: nowIso,
+        reportedAt: nowIso,
+      });
+    }
 
     const manifestObj = buildHallSegmentManifest({
       hallId: hall.id,
@@ -1207,6 +1245,7 @@ export async function processHallIngestRequest<T extends HallUnsortedDbSlice>(
       stored_in_s3: storedInS3,
       last_seen_at: touched?.last_seen_at || nowIso,
       server_time_utc: nowIso,
+      metrics: source.metrics,
     },
   };
 }

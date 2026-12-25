@@ -26,6 +26,7 @@ import type {
 } from '../../types.js';
 import {
   getHallSourceMonitorStatus,
+  getHallSourceNormalizedMetrics,
   summarizeHallMonitoring,
   type HallSourceMonitorStatus,
 } from '../../services/hallMonitoring.js';
@@ -276,7 +277,7 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
 
   const hallById = useMemo(() => new Map(halls.map((h) => [h.id, h])), [halls]);
 
-  // Живой пересчёт статусов источников строго через единую функцию getHallSourceMonitorStatus
+  // Живой пересчёт статусов и нормализованных метрик источников (ПК-донглы / телефон)
   const liveSources = useMemo(() => {
     return sources.map((src) => {
       const hall = hallById.get(src.hall_id);
@@ -284,6 +285,7 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
         ...src,
         hall_name: hall?.name || src.hall_name || src.hall_id,
         monitor: getHallSourceMonitorStatus(hall, src, nowTick),
+        metrics: getHallSourceNormalizedMetrics(src),
       };
     });
   }, [sources, hallById, nowTick]);
@@ -1348,8 +1350,15 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
                               <div className="font-mono text-[11px] text-slate-500">{src.hall_id}</div>
                             </td>
 
-                            <td className="py-3.5 px-3 align-top text-slate-600 whitespace-nowrap">
-                              {SOURCE_KIND_LABELS[src.kind] || src.kind}
+                            <td className="py-3.5 px-3 align-top text-slate-600">
+                              <div className="whitespace-nowrap">
+                                {SOURCE_KIND_LABELS[src.kind] || src.kind}
+                              </div>
+                              {(src.metrics.source.host || src.metrics.source.device_model) && (
+                                <div className="mt-0.5 text-[11px] text-slate-400 truncate max-w-[180px]">
+                                  {src.metrics.source.host || src.metrics.source.device_model}
+                                </div>
+                              )}
                             </td>
 
                             <td className="py-3.5 px-3 align-top">
@@ -1357,6 +1366,31 @@ export function HallManagementTab({ authToken, onConfigUpdated }: HallManagement
                               <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
                                 {statusView.secondary}
                               </div>
+                              {(src.metrics.clock_synced || src.metrics.vad_enabled !== null || src.metrics.queue_pending > 0) && (
+                                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-slate-500 font-mono tabular-nums">
+                                  {src.metrics.clock_synced && src.metrics.clock_offset_ms !== null && (
+                                    <span
+                                      className={
+                                        Math.abs(src.metrics.clock_offset_ms) >= 5000
+                                          ? 'text-amber-700 font-semibold'
+                                          : 'text-slate-500'
+                                      }
+                                      title="Смещение часов клиента относительно сервера"
+                                    >
+                                      Δt {src.metrics.clock_offset_ms >= 0 ? '+' : ''}
+                                      {src.metrics.clock_offset_ms} мс
+                                    </span>
+                                  )}
+                                  {src.metrics.vad_enabled !== null && (
+                                    <span>VAD {src.metrics.vad_enabled ? 'on' : 'off'}</span>
+                                  )}
+                                  {src.metrics.queue_pending > 0 && (
+                                    <span className="text-amber-700">
+                                      очередь: {src.metrics.queue_pending}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                             </td>
 
                             <td className="py-3.5 px-3 align-top font-mono text-[11px] text-slate-700 tabular-nums whitespace-nowrap">

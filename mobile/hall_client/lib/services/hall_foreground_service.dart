@@ -1229,6 +1229,9 @@ class HallRecorderController extends ChangeNotifier {
     final hourly = _vadSegmenter.hourlyTracker.snapshot();
     final meta = <String, String>{
       ..._deviceMeta,
+      'schema_version': '1.0',
+      'clock_offset_ms': cfg.serverClockOffsetMs.toString(),
+      'clock_synced': cfg.lastClockSyncAtIso != null ? 'true' : 'false',
       'vad_enabled': cfg.vadConfig.enabled ? 'true' : 'false',
       'vad_speech_pct_1h': hourly.speechPercent.toString(),
     };

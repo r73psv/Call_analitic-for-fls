@@ -40,11 +40,17 @@ import {
 } from '../services/hallRegistry.js';
 import {
   getHallSourceMonitorStatus,
+  getHallSourceNormalizedMetrics,
   summarizeHallMonitoring,
   type HallMonitoringSummary,
+  type HallNormalizedSourceMetrics,
   type HallSourceMonitorSnapshot,
   type HallSourceMonitorStatus,
 } from '../services/hallMonitoring.js';
+import {
+  mergeSourceDeviceMeta,
+  sanitizeIncomingDeviceMeta,
+} from '../services/hallSourceMetrics.js';
 import {
   ensureNonOverwritingDestinationKey,
 } from '../services/hallUnsortedManager.js';
@@ -126,6 +132,7 @@ export interface SanitizedHallRecord {
 
 export interface EnrichedHallSourceRecord extends HallSourceRecord {
   monitor: HallSourceMonitorSnapshot;
+  metrics: HallNormalizedSourceMetrics;
 }
 
 export interface EnrichedHallWithSources extends SanitizedHallRecord {
@@ -224,17 +231,9 @@ export function isConfinedHallUnsortedKey(s3Key: string, inboxPrefix: string): b
 }
 
 function sanitizeDeviceMeta(raw: unknown): Record<string, string> | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const out: Record<string, string> = {};
-  const entries = Object.entries(raw as Record<string, unknown>).slice(0, 20);
-  for (const [k, v] of entries) {
-    if (v === undefined || v === null) continue;
-    const cleanKey = String(k).trim().slice(0, 64);
-    if (!cleanKey) continue;
-    out[cleanKey] = String(v).trim().slice(0, 500);
-  }
-  return out;
+  const sanitized = sanitizeIncomingDeviceMeta(raw);
+  if (!sanitized) return undefined;
+  return mergeSourceDeviceMeta(undefined, sanitized);
 }
 
 function parseHeartbeatTimeout(raw: unknown): { ok: true; value: number } | { ok: false; error: string } {
@@ -430,6 +429,7 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
           .map((src) => ({
             ...src,
             monitor: getHallSourceMonitorStatus(hall, src, now),
+            metrics: getHallSourceNormalizedMetrics(src),
           }));
         return {
           ...sanitizeHallRecord(hall),
@@ -635,6 +635,7 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
         .map((src) => ({
           ...src,
           monitor: getHallSourceMonitorStatus(hall, src, now),
+          metrics: getHallSourceNormalizedMetrics(src),
         }));
 
       return res.json({
@@ -797,6 +798,7 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
           ...src,
           hall_name: hall?.name,
           monitor: getHallSourceMonitorStatus(hall, src, now),
+          metrics: getHallSourceNormalizedMetrics(src),
         };
       });
 
@@ -912,6 +914,7 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
         source: {
           ...newSource,
           monitor: getHallSourceMonitorStatus(hall, newSource, now),
+          metrics: getHallSourceNormalizedMetrics(newSource),
         },
       });
     } catch (err: any) {
@@ -1012,6 +1015,11 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
 
       if (body.device_meta !== undefined) {
         source.device_meta = sanitizeDeviceMeta(body.device_meta);
+        source.metrics = getHallSourceNormalizedMetrics({
+          kind: source.kind,
+          device_meta: source.device_meta,
+          last_seen_at: source.last_seen_at,
+        });
         changes.push('device_meta updated');
       }
 
@@ -1038,6 +1046,7 @@ export function createAdminHallRouter(deps: AdminHallRouterDeps = {}): Router {
         source: {
           ...source,
           monitor: getHallSourceMonitorStatus(hall, source, now),
+          metrics: getHallSourceNormalizedMetrics(source),
         },
       });
     } catch (err: any) {
