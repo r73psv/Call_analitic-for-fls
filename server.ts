@@ -2436,32 +2436,37 @@ async function findRealRecordingLinkFromApi(communicationId: string, token: stri
     const dateToStr = formatDateForMegafon(dateTill);
     
     appendLog('info', 'megafon', `[Авто-Поиск] Поиск реальной ссылки записи для ID ${communicationId} (интервал: ${dateFromStr} - ${dateToStr})...`);
-    const json = await fetchMegafon('get.mgf_calls', {
-      report_id: reportId,
-      date_from: dateFromStr,
-      date_till: dateToStr,
-      limit: useNarrowWindow ? 200 : 1000,
-      fields: ["communication_id", "call_records"]
-    }, cleanToken);
-    
-    const data = json.result?.data || [];
-    const matchedCall = data.find((item: any) => String(item.communication_id) === String(communicationId));
-    if (matchedCall && matchedCall.call_records) {
-      let directLink: string | null = null;
-      if (typeof matchedCall.call_records === 'object' && matchedCall.call_records !== null) {
-        if (Array.isArray(matchedCall.call_records.links) && matchedCall.call_records.links.length > 0) {
-          directLink = matchedCall.call_records.links[0];
-        } else if (matchedCall.call_records.url || matchedCall.call_records.record_url || matchedCall.call_records.link || matchedCall.call_records.value) {
-          directLink = matchedCall.call_records.url || matchedCall.call_records.record_url || matchedCall.call_records.link || matchedCall.call_records.value;
-        }
-      } else if (Array.isArray(matchedCall.call_records) && matchedCall.call_records.length > 0) {
-        const rec = matchedCall.call_records[0];
-        if (rec) {
-          directLink = typeof rec === 'string' ? rec : (rec.url || rec.record_url || rec.link || rec.value);
-        }
-      } else if (typeof matchedCall.call_records === 'string') {
-        directLink = matchedCall.call_records;
+    let json: any = null;
+    if (reportId != null) {
+      try {
+        json = await fetchMegafon('get.mgf_calls', {
+          report_id: reportId,
+          date_from: dateFromStr,
+          date_till: dateToStr,
+          limit: useNarrowWindow ? 200 : 1000,
+          fields: ["communication_id", "call_records"]
+        }, cleanToken);
+      } catch (mgfErr: any) {
+        if (mgfErr?.isAuthError) throw mgfErr;
+        json = null;
       }
+    }
+    if (!json) {
+      json = await fetchMegafon('get.calls_report', {
+        date_from: dateFromStr,
+        date_till: dateToStr,
+        limit: useNarrowWindow ? 200 : 1000
+      }, cleanToken);
+    }
+    
+    const data = Array.isArray(json?.result?.data)
+      ? json.result.data
+      : (Array.isArray(json?.result) ? json.result : []);
+    const matchedCall = data.find((item: any) =>
+      String(item.communication_id ?? item.id ?? item.call_session_id ?? '') === String(communicationId)
+    );
+    if (matchedCall) {
+      const directLink = extractMegafonRecordUri(matchedCall);
 
       if (directLink) {
         appendLog('success', 'megafon', `[Авто-Поиск] Найдена прямая ссылка на аудиозапись: ${directLink}`);
@@ -2952,9 +2957,97 @@ function parseDurationToSeconds(durationStr: string | number): number {
   return isNaN(parsed) ? 0 : parsed;
 }
 
+type MegafonCallsStrategy = 'mgf_calls_core' | 'mgf_calls_default_fields' | 'calls_report';
+
+interface MegafonTokenRuntimeCache {
+  reportId?: number | null;
+  reportIdFetchedAt?: number;
+  preferredStrategy?: MegafonCallsStrategy;
+  strategyResolvedAt?: number;
+}
+
+const megafonTokenCache = new Map<string, MegafonTokenRuntimeCache>();
+let isMegafonBgPollingRunning = false;
+let lastMegafonBgPollAttemptAt = 0;
+let megafonBgConsecutiveErrors = 0;
+let lastMegafonBgErrorSignature = '';
+
+function getMegafonTokenFingerprint(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex').slice(0, 12);
+}
+
+function resetMegafonRuntimeState(clearTokenCache = false): void {
+  if (clearTokenCache) {
+    megafonTokenCache.clear();
+  }
+  lastMegafonBgPollAttemptAt = 0;
+  megafonBgConsecutiveErrors = 0;
+  lastMegafonBgErrorSignature = '';
+}
+
+function normalizeMegafonRecordRef(rawRef: unknown): string | null {
+  if (typeof rawRef !== 'string') return null;
+  const trimmed = rawRef.trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('//') || trimmed.startsWith('/')) {
+    return trimmed;
+  }
+  // UIS / Megafon Data API 2.0 get.calls_report often returns call_records as plain record IDs/hashes
+  return `https://data-api.cp.megafon.ru/v2.0/records/${encodeURIComponent(trimmed)}`;
+}
+
+function extractMegafonRecordUri(item: any): string | null {
+  let rawUri: string | null =
+    item?.file_link ||
+    item?.record_url ||
+    item?.link ||
+    item?.audio_url ||
+    item?.record ||
+    null;
+
+  if (item?.call_records) {
+    if (Array.isArray(item.call_records) && item.call_records.length > 0) {
+      const rec = item.call_records[0];
+      if (rec) {
+        rawUri =
+          typeof rec === 'string'
+            ? rec
+            : (rec.file_link || rec.url || rec.record_url || rec.link || rec.value || rawUri);
+      }
+    } else if (typeof item.call_records === 'object' && item.call_records !== null) {
+      if (Array.isArray(item.call_records.links) && item.call_records.links.length > 0) {
+        rawUri = item.call_records.links[0];
+      } else if (
+        item.call_records.file_link ||
+        item.call_records.url ||
+        item.call_records.record_url ||
+        item.call_records.link ||
+        item.call_records.value
+      ) {
+        rawUri =
+          item.call_records.file_link ||
+          item.call_records.url ||
+          item.call_records.record_url ||
+          item.call_records.link ||
+          item.call_records.value;
+      }
+    } else if (typeof item.call_records === 'string') {
+      rawUri = item.call_records;
+    }
+  }
+
+  return normalizeMegafonRecordRef(rawUri);
+}
+
 // Helper to query Megafon JSON-RPC 2.0 API (strictly https://data-api.cp.megafon.ru/v2.0)
-async function fetchMegafon(method: string, params: any, token: string): Promise<any> {
+async function fetchMegafon(
+  method: string,
+  params: any,
+  token: string,
+  options?: { silentLog?: boolean }
+): Promise<any> {
   const url = 'https://data-api.cp.megafon.ru/v2.0';
+  const silentLog = Boolean(options?.silentLog);
   const mergedParams = {
     access_token: token,
     ...params
@@ -2972,7 +3065,9 @@ async function fetchMegafon(method: string, params: any, token: string): Promise
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      appendLog('info', 'megafon', `Отправка JSON-RPC запроса ${method} на ${url}${attempt > 1 ? ` (повтор #${attempt})` : ''}...`);
+      if (!silentLog) {
+        appendLog('info', 'megafon', `Отправка JSON-RPC запроса ${method} на ${url}${attempt > 1 ? ` (повтор #${attempt})` : ''}...`);
+      }
       const response = await fetch(url, {
         method: 'POST',
         headers: {
@@ -3042,7 +3137,11 @@ async function fetchMegafon(method: string, params: any, token: string): Promise
         err?.code === 'ETIMEDOUT' ||
         err?.retryable === true;
 
-      appendLog('warning', 'megafon', `Запрос ${method} на ${url} не удался: ${err.message || err}`);
+      if (!silentLog) {
+        appendLog('warning', 'megafon', `Запрос ${method} на ${url} не удался: ${err.message || err}`);
+      } else {
+        console.warn(`[Megafon JSON-RPC] ${method} failed:`, err.message || err);
+      }
 
       if (isTimeoutOrNetwork && attempt < maxAttempts) {
         await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -3055,29 +3154,67 @@ async function fetchMegafon(method: string, params: any, token: string): Promise
   throw lastError || new Error(`Запрос к ${url} завершился с ошибкой`);
 }
 
-// Fetch report list dynamically from Megafon to find report ID of type 'mgf_calls'
-async function getMegafonReportId(token: string): Promise<number> {
+// Fetch report list dynamically from Megafon to find report ID of type 'mgf_calls' (cached per token, no foreign fallback ID)
+async function getMegafonReportId(token: string, options?: { silentLog?: boolean }): Promise<number | null> {
+  const silentLog = Boolean(options?.silentLog);
+  const fp = getMegafonTokenFingerprint(token);
+  const cached = megafonTokenCache.get(fp);
+  const now = Date.now();
+  const cacheTtlMs = cached?.reportId != null ? 60 * 60 * 1000 : 10 * 60 * 1000;
+  if (cached && cached.reportIdFetchedAt && now - cached.reportIdFetchedAt < cacheTtlMs) {
+    return cached.reportId ?? null;
+  }
+
   try {
-    const json = await fetchMegafon('get.reports_list', {}, token);
-    if (json.result && Array.isArray(json.result.data)) {
-      // Find report with type 'mgf_calls' or name containing 'История'/'Звонки'
-      const mgfCallsReport = json.result.data.find(
-        (r: any) =>
-          r.type === 'mgf_calls' ||
-          /истори|звонк/i.test(String(r.name || ''))
-      );
-      if (mgfCallsReport && mgfCallsReport.id) {
-        appendLog('info', 'megafon', `Найден динамический ID отчета истории звонков: ${mgfCallsReport.id}`);
-        return Number(mgfCallsReport.id);
+    const json = await fetchMegafon('get.reports_list', {}, token, { silentLog });
+    const reports = Array.isArray(json.result?.data)
+      ? json.result.data
+      : (Array.isArray(json.result) ? json.result : []);
+
+    const mgfCallsReport = reports.find(
+      (r: any) =>
+        r?.type === 'mgf_calls' ||
+        r?.report_type === 'mgf_calls' ||
+        /истори|звонк/i.test(String(r?.name || r?.title || ''))
+    );
+    const rawId = mgfCallsReport?.id ?? mgfCallsReport?.report_id;
+    const numericId = rawId !== undefined && rawId !== null ? Number(rawId) : NaN;
+    if (Number.isFinite(numericId) && numericId > 0) {
+      megafonTokenCache.set(fp, {
+        ...cached,
+        reportId: numericId,
+        reportIdFetchedAt: now,
+      });
+      if (!silentLog) {
+        appendLog('info', 'megafon', `Найден динамический ID отчета истории звонков: ${numericId}`);
       }
+      return numericId;
     }
+
+    if (reports.length > 0 && !silentLog) {
+      const sample = reports.slice(0, 8).map((r: any) => `${r?.id ?? r?.report_id ?? '?'}:${r?.type ?? r?.report_type ?? '?'}(${r?.name ?? r?.title ?? ''})`).join(', ');
+      appendLog('warning', 'megafon', `В get.reports_list не найден отчет типа mgf_calls (доступно ${reports.length}: ${sample}). Переход на метод get.calls_report.`);
+    }
+    megafonTokenCache.set(fp, {
+      ...cached,
+      reportId: null,
+      reportIdFetchedAt: now,
+    });
+    return null;
   } catch (err: any) {
     if (err?.isAuthError) {
       throw err;
     }
-    appendLog('warning', 'megafon', `Не удалось динамически получить ID отчета Мегафон: ${err.message || err}. Будет использован ID по умолчанию (133186).`);
+    megafonTokenCache.set(fp, {
+      ...cached,
+      reportId: null,
+      reportIdFetchedAt: now,
+    });
+    if (!silentLog) {
+      appendLog('warning', 'megafon', `Не удалось получить список отчетов get.reports_list (${err.message || err}). Будет использован прямой метод get.calls_report.`);
+    }
+    return null;
   }
-  return 133186;
 }
 
 const MEGAFON_CORE_CALL_FIELDS = [
@@ -3094,102 +3231,134 @@ const MEGAFON_CORE_CALL_FIELDS = [
   'call_records',
 ];
 
-// Query the real Megafon Cloud Platform VATS CRM API (backing JSON-RPC get.mgf_calls)
-async function getRealMegafonCalls(fromDate: Date, toDate: Date, token: string): Promise<any[]> {
+// Query the real Megafon Cloud Platform VATS CRM API (JSON-RPC 2.0 with automatic fallback chain)
+async function getRealMegafonCalls(
+  fromDate: Date,
+  toDate: Date,
+  token: string,
+  options?: { silentLog?: boolean }
+): Promise<any[]> {
+  const silentLog = Boolean(options?.silentLog);
   const cleanToken = token ? token.trim().replace(/^['"]|['"]$/g, '') : '';
   if (!cleanToken || cleanToken.includes('example') || cleanToken.includes('token') || cleanToken.length < 10) {
-    appendLog('warning', 'megafon', 'Загрузка демонстрационных звонков пропущена. Согласно требованиям, автоматический опрос и ручной импорт работают только для реальных звонков с действительным токеном Мегафон АТС.');
+    if (!silentLog) {
+      appendLog('warning', 'megafon', 'Загрузка демонстрационных звонков пропущена. Согласно требованиям, автоматический опрос и ручной импорт работают только для реальных звонков с действительным токеном Мегафон АТС.');
+    }
     return [];
   }
 
-  const dateFromStr = formatDateForMegafon(fromDate);
-  const dateToStr = formatDateForMegafon(toDate);
+  const safeFrom = fromDate.getTime() <= toDate.getTime() ? fromDate : toDate;
+  const safeTo = fromDate.getTime() <= toDate.getTime() ? toDate : fromDate;
+  const dateFromStr = formatDateForMegafon(safeFrom);
+  const dateToStr = formatDateForMegafon(safeTo);
 
-  appendLog('info', 'megafon', `Запрос реальных звонков из АТС Мегафон за период с ${dateFromStr} по ${dateToStr}...`);
+  if (!silentLog) {
+    appendLog('info', 'megafon', `Запрос реальных звонков из АТС Мегафон за период с ${dateFromStr} по ${dateToStr}...`);
+  }
 
   try {
-    const reportId = await getMegafonReportId(cleanToken);
+    const fp = getMegafonTokenFingerprint(cleanToken);
+    const reportId = await getMegafonReportId(cleanToken, { silentLog });
+    const cached = megafonTokenCache.get(fp);
+    const STRATEGY_TTL_MS = 6 * 60 * 60 * 1000;
+    const cachedPreferred =
+      cached?.preferredStrategy &&
+      cached.strategyResolvedAt &&
+      Date.now() - cached.strategyResolvedAt < STRATEGY_TTL_MS
+        ? cached.preferredStrategy
+        : undefined;
 
-    const fullFields = [
-      'communication_id',
-      'call_start_date',
-      'call_start_time',
-      'contact_phone_number',
-      'call_direction',
-      'call_status',
-      'call_type',
-      'virtual_phone_number',
-      'employees',
-      'call_total_duration',
-      'call_await_talk_duration',
-      'call_talk_duration',
-      'call_is_internal',
-      'call_finish_reason',
-      'employee_rating',
-      'call_records',
-      'communication_comment',
-      'communication_comment_author',
-      'received_call',
-      'first_employee_for_internal_call',
-      'second_employee_for_internal_call',
-      'call_finish_date_time',
-      'coaches',
-      'is_coach_handled_call',
-      'virtual_number_comment',
-      'is_blacklisted_phone',
-      'call_start_date_time',
-      'tags',
-      'call_processed_mark_duration',
-    ];
+    const baseStrategies: MegafonCallsStrategy[] =
+      reportId != null
+        ? ['mgf_calls_core', 'mgf_calls_default_fields', 'calls_report']
+        : ['calls_report'];
 
-    let json: any;
-    try {
-      json = await fetchMegafon('get.mgf_calls', {
-        report_id: reportId,
-        date_from: dateFromStr,
-        date_till: dateToStr,
-        limit: 1000,
-        fields: fullFields,
-      }, cleanToken);
-    } catch (callsErr: any) {
-      const isFieldError =
-        !callsErr?.isAuthError &&
-        (callsErr?.rpcField === 'fields' ||
-          /field/i.test(String(callsErr?.rpcMnemonic || '')) ||
-          /field/i.test(String(callsErr?.message || '')));
-      if (!isFieldError) {
-        throw callsErr;
+    const orderedStrategies: MegafonCallsStrategy[] = cachedPreferred && baseStrategies.includes(cachedPreferred)
+      ? [cachedPreferred, ...baseStrategies.filter((s) => s !== cachedPreferred)]
+      : baseStrategies;
+
+    let json: any = null;
+    let usedStrategy: MegafonCallsStrategy | null = null;
+    const attemptErrors: string[] = [];
+
+    for (const strategy of orderedStrategies) {
+      try {
+        if (strategy === 'mgf_calls_core' && reportId != null) {
+          json = await fetchMegafon('get.mgf_calls', {
+            report_id: reportId,
+            date_from: dateFromStr,
+            date_till: dateToStr,
+            limit: 1000,
+            fields: MEGAFON_CORE_CALL_FIELDS,
+          }, cleanToken, { silentLog });
+        } else if (strategy === 'mgf_calls_default_fields' && reportId != null) {
+          json = await fetchMegafon('get.mgf_calls', {
+            report_id: reportId,
+            date_from: dateFromStr,
+            date_till: dateToStr,
+            limit: 1000,
+          }, cleanToken, { silentLog });
+        } else {
+          json = await fetchMegafon('get.calls_report', {
+            date_from: dateFromStr,
+            date_till: dateToStr,
+            limit: 1000,
+          }, cleanToken, { silentLog });
+        }
+        usedStrategy = strategy;
+        break;
+      } catch (strategyErr: any) {
+        if (strategyErr?.isAuthError) {
+          throw strategyErr;
+        }
+        const errMsg = strategyErr?.message || String(strategyErr);
+        attemptErrors.push(`${strategy}: ${errMsg}`);
+        if (!silentLog && orderedStrategies.indexOf(strategy) < orderedStrategies.length - 1) {
+          appendLog(
+            'warning',
+            'megafon',
+            `Стратегия ${strategy} вернула ошибку (${errMsg}); пробуем альтернативный метод API Мегафон...`
+          );
+        }
       }
-      appendLog(
-        'warning',
-        'megafon',
-        `Расширенный список полей get.mgf_calls отклонен АТС (${callsErr.message}); повтор с базовым набором полей.`
-      );
-      json = await fetchMegafon('get.mgf_calls', {
-        report_id: reportId,
-        date_from: dateFromStr,
-        date_till: dateToStr,
-        limit: 1000,
-        fields: MEGAFON_CORE_CALL_FIELDS,
-      }, cleanToken);
     }
 
-    const data = json.result?.data || [];
-    appendLog('success', 'megafon', `Успешно получено ${data.length} звонков из АТС Мегафон.`);
-    if (data.length > 0) {
-      appendLog('info', 'megafon', `Пример полей первого полученного звонка: ${JSON.stringify(Object.keys(data[0]))}`);
+    if (!json || !usedStrategy) {
+      const allInternalErrors = attemptErrors.length > 0 && attemptErrors.every((m) => m.includes('-32603') || m.includes('internal_error'));
+      const summary = attemptErrors[attemptErrors.length - 1] || 'Неизвестная ошибка API Мегафон';
+      const hint = allInternalErrors
+        ? ' Сервер Мегафон Data API 2.0 вернул внутреннюю ошибку (-32603) для всех методов (get.mgf_calls и get.calls_report). Проверьте доступность отчётов в ЛК Мегафон или переключитесь на «Версия 2: REST CRM API (WCGP)».'
+        : '';
+      throw new Error(`${summary}${hint}`);
+    }
+
+    const latestCache = megafonTokenCache.get(fp) || {};
+    megafonTokenCache.set(fp, {
+      ...latestCache,
+      preferredStrategy: usedStrategy,
+      strategyResolvedAt: Date.now(),
+    });
+
+    const data = Array.isArray(json.result?.data)
+      ? json.result.data
+      : (Array.isArray(json.result) ? json.result : []);
+
+    if (!silentLog) {
+      appendLog('success', 'megafon', `Успешно получено ${data.length} звонков из АТС Мегафон (метод: ${usedStrategy}).`);
+      if (data.length > 0) {
+        appendLog('info', 'megafon', `Пример полей первого полученного звонка: ${JSON.stringify(Object.keys(data[0]))}`);
+      }
     }
 
     const mappedCalls = data.map((item: any) => {
       const direction = determineCallDirection(item);
 
-      const statusId = item.call_status?.value_id || '';
-      const talkDurationSec = parseDurationToSeconds(item.call_talk_duration);
-      const totalDurationSec = parseDurationToSeconds(item.call_total_duration);
+      const talkDurationSec = parseDurationToSeconds(
+        item.call_talk_duration ?? item.talk_duration ?? item.clean_talk_duration ?? 0
+      );
       
       // True conversation status: answered ONLY if talkDurationSec > 0
       const isAnswered = talkDurationSec > 0;
-      const isLost = !isAnswered;
 
       let status: 'запись готова' | 'пропущен' | 'не отвечен' = 'запись готова';
       if (!isAnswered) {
@@ -3205,8 +3374,14 @@ async function getRealMegafonCalls(fromDate: Date, toDate: Date, token: string):
         timestamp = parseAtsDateToIso(startTimeStr);
       }
 
-      const clientPhone = item.contact_phone_number?.value || item.contact_phone_number || 'Не определен';
-      let rawClientName = item.contact_name || item.client_name || 'Клиент';
+      const rawContactPhone =
+        item.contact_phone_number?.value ||
+        (typeof item.contact_phone_number === 'string' ? item.contact_phone_number : '') ||
+        item.caller_phone_number ||
+        item.called_phone_number ||
+        'Не определен';
+      const clientPhone = String(rawContactPhone || 'Не определен');
+      let rawClientName = String(item.contact_name || item.client_name || item.contact_full_name || 'Клиент');
       
       if (rawClientName.includes('(')) {
         rawClientName = rawClientName.split('(')[0].trim();
@@ -3222,53 +3397,43 @@ async function getRealMegafonCalls(fromDate: Date, toDate: Date, token: string):
             try {
               if (emp.startsWith('{')) {
                 const parsed = JSON.parse(emp);
-                return parsed.value || parsed.name || parsed.fullName || 'Менеджер';
+                return parsed.value || parsed.name || parsed.fullName || parsed.full_name || 'Менеджер';
               }
             } catch (e) {}
             return emp;
           }
           if (emp && typeof emp === 'object') {
-            return emp.value || emp.name || emp.employee_name || emp.fullName || emp.fullNameInDb || emp.login || JSON.stringify(emp);
+            return emp.value || emp.name || emp.employee_name || emp.full_name || emp.fullName || emp.fullNameInDb || emp.login || JSON.stringify(emp);
           }
           return 'Менеджер';
         }).filter(Boolean);
         if (names.length > 0) {
           operatorName = names.join(', ');
         }
-      } else if (item.employee_name || item.operator_name) {
-        const emp = item.employee_name || item.operator_name;
-        if (typeof emp === 'string') {
-          operatorName = emp;
-        } else if (emp && typeof emp === 'object') {
-          operatorName = emp.value || emp.name || emp.fullName || JSON.stringify(emp);
+      } else {
+        const singleEmp =
+          item.last_answered_employee_full_name ||
+          item.first_answered_employee_full_name ||
+          item.employee_full_name ||
+          item.employee_name ||
+          item.operator_name;
+        if (typeof singleEmp === 'string' && singleEmp.trim()) {
+          operatorName = singleEmp.trim();
+        } else if (singleEmp && typeof singleEmp === 'object') {
+          operatorName = singleEmp.value || singleEmp.name || singleEmp.full_name || singleEmp.fullName || JSON.stringify(singleEmp);
         }
       }
 
-      let recordPlayUri = item.record_url || item.link || item.audio_url || item.record || null;
-      if (item.call_records) {
-        if (typeof item.call_records === 'object' && item.call_records !== null) {
-          if (Array.isArray(item.call_records.links) && item.call_records.links.length > 0) {
-            recordPlayUri = item.call_records.links[0];
-          } else if (item.call_records.url || item.call_records.record_url || item.call_records.link || item.call_records.value) {
-            recordPlayUri = item.call_records.url || item.call_records.record_url || item.call_records.link || item.call_records.value;
-          }
-        } else if (Array.isArray(item.call_records) && item.call_records.length > 0) {
-          const rec = item.call_records[0];
-          if (rec) {
-            recordPlayUri = typeof rec === 'string' ? rec : (rec.url || rec.record_url || rec.link || rec.value || recordPlayUri);
-          }
-        } else if (typeof item.call_records === 'string') {
-          recordPlayUri = item.call_records;
-        }
-      }
+      const rawCommId = item.communication_id ?? item.id ?? item.call_session_id ?? item.session_id;
+      let recordPlayUri = extractMegafonRecordUri(item);
 
       // If recordPlayUri is still missing but communication_id is present, fallback to reports link
-      if (!recordPlayUri && item.communication_id) {
-        recordPlayUri = `https://vats.cp.megafon.ru/reports/mgf_calls/${item.communication_id}`;
+      if (!recordPlayUri && rawCommId) {
+        recordPlayUri = `https://vats.cp.megafon.ru/reports/mgf_calls/${rawCommId}`;
       }
 
       return {
-        call_id: `megafon-real-${item.communication_id || item.id || item.session_id || Date.now() + Math.random()}`,
+        call_id: `megafon-real-${rawCommId || Date.now() + Math.random()}`,
         timestamp,
         duration_seconds: talkDurationSec,
         type: direction,
@@ -3283,11 +3448,13 @@ async function getRealMegafonCalls(fromDate: Date, toDate: Date, token: string):
     });
 
     // Сортируем звонки строго в хронологическом порядке (сначала самые старые звонки)
-    mappedCalls.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+    mappedCalls.sort((a: any, b: any) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
 
     return mappedCalls;
   } catch (error: any) {
-    appendLog('error', 'megafon', `Ошибка при запросе звонков из АТС: ${error.message || error}`);
+    if (!silentLog) {
+      appendLog('error', 'megafon', `Ошибка при запросе звонков из АТС: ${error.message || error}`);
+    }
     throw error;
   }
 }
@@ -3681,8 +3848,12 @@ function isAtsPollingAllowedTime(): boolean {
   }
 }
 
-// Background polling interval checking
+// Background polling interval checking (with overlap guard, error backoff, and S3 anti-storm log suppression)
 setInterval(async () => {
+  if (isMegafonBgPollingRunning) {
+    return;
+  }
+  isMegafonBgPollingRunning = true;
   try {
     const db = readDb();
     const megafon = db.config?.megafon;
@@ -3694,20 +3865,28 @@ setInterval(async () => {
 
     if (activeToken && isPollingEnabled) {
       const hasCallsInDb = Array.isArray(db.calls) && db.calls.length > 0;
-      const defaultPastMs = hasCallsInDb ? 3600000 * 24 : 86400000 * 30;
+      const defaultPastMs = hasCallsInDb ? 3600000 * 24 : 86400000 * 7;
       const lastPollStr = megafon.lastPollingTime || new Date(Date.now() - defaultPastMs).toISOString();
       const lastPollDate = new Date(lastPollStr);
-      
+
       const intervalMins = Math.max(1, parseInt(String(megafon.pollingIntervalMinutes || 15), 10));
       const intervalMs = intervalMins * 60 * 1000;
-      
-      if (Date.now() - lastPollDate.getTime() < intervalMs) {
+      const nowMs = Date.now();
+
+      if (megafonBgConsecutiveErrors > 0) {
+        const backoffMs = Math.min(
+          60 * 60 * 1000,
+          intervalMs * Math.pow(2, Math.min(megafonBgConsecutiveErrors - 1, 2))
+        );
+        if (nowMs - lastMegafonBgPollAttemptAt < backoffMs) {
+          return;
+        }
+      } else if (nowMs - lastPollDate.getTime() < intervalMs) {
         return; // Not enough time has passed yet
       }
 
-      const now = new Date();
-
-      appendLog('info', 'megafon', `[Авто-Опрос АТС] Выполнение планового фонового опроса АТС Мегафон (интервал: ${intervalMins} мин)...`);
+      lastMegafonBgPollAttemptAt = nowMs;
+      const now = new Date(nowMs);
 
       // 1. Scan for calls in DB that failed due to technical errors and retry at most 1 call per cycle (max 3 auto-retries per call)
       try {
@@ -3730,8 +3909,10 @@ setInterval(async () => {
         console.error('Error scanning failed calls in polling loop:', errFailedScan);
       }
 
-      // 2. Query Megafon API for calls from lastPollDate (with 1h safety overlap) to now
-      const queryFromDate = hasCallsInDb ? new Date(lastPollDate.getTime() - 1 * 3600000) : new Date(Date.now() - 86400000 * 30);
+      // 2. Query Megafon API for calls from lastPollDate (with 1h safety overlap, capped to max 7 days per background cycle)
+      const maxWindowMs = 7 * 24 * 3600000;
+      const rawFromMs = hasCallsInDb ? lastPollDate.getTime() - 1 * 3600000 : nowMs - maxWindowMs;
+      const queryFromDate = new Date(Math.max(rawFromMs, nowMs - maxWindowMs));
       let newCalls: any[] = [];
 
       if (authCtx.apiVersion === 'rest_wcgp') {
@@ -3763,8 +3944,12 @@ setInterval(async () => {
           }
         }
       } else {
-        newCalls = await getRealMegafonCalls(queryFromDate, now, token);
+        newCalls = await getRealMegafonCalls(queryFromDate, now, token, { silentLog: true });
       }
+
+      const wasInErrorState = megafonBgConsecutiveErrors > 0;
+      megafonBgConsecutiveErrors = 0;
+      lastMegafonBgErrorSignature = '';
 
       let importedCount = 0;
       for (const extCall of newCalls) {
@@ -3782,18 +3967,33 @@ setInterval(async () => {
 
       if (importedCount > 0) {
         appendLog('success', 'megafon', `[Авто-Опрос АТС] Найдено и импортировано новых звонков: ${importedCount}. Следующий опрос через ${intervalMins} мин.`);
-      } else {
-        appendLog('info', 'megafon', `[Авто-Опрос АТС] Проверка завершена. Новых звонков не обнаружено. Следующий фоновый опрос через ${intervalMins} мин.`);
+      } else if (wasInErrorState) {
+        appendLog('success', 'megafon', `[Авто-Опрос АТС] Связь с АТС Мегафон восстановлена. Новых звонков не обнаружено. Следующий опрос через ${intervalMins} мин.`);
       }
     }
   } catch (err: any) {
-    const isTimeout = err?.message?.includes('Таймаут') || err?.message?.includes('timeout') || err?.code === 'ECONNABORTED';
-    if (isTimeout) {
-      appendLog('warning', 'megafon', `[Авто-Опрос АТС] Временное ожидание ответа АТС Мегафон (таймаут). Повторный опрос будет выполнен в следующем плановом цикле.`);
-    } else {
-      appendLog('warning', 'megafon', `[Авто-Опрос АТС] Временный сбой при связи с АТС: ${err?.message || err}.`);
+    megafonBgConsecutiveErrors += 1;
+    const errMessage = String(err?.message || err || 'Unknown error');
+    const errSignature = errMessage.slice(0, 160);
+    const shouldWriteDbLog =
+      errSignature !== lastMegafonBgErrorSignature || megafonBgConsecutiveErrors % 4 === 0;
+    lastMegafonBgErrorSignature = errSignature;
+
+    const db = readDb();
+    const intervalMins = Math.max(1, parseInt(String(db.config?.megafon?.pollingIntervalMinutes || 15), 10));
+    const nextDelayMins = Math.min(60, intervalMins * Math.pow(2, Math.min(megafonBgConsecutiveErrors - 1, 2)));
+
+    if (shouldWriteDbLog) {
+      const isTimeout = errMessage.includes('Таймаут') || errMessage.includes('timeout') || err?.code === 'ECONNABORTED';
+      if (isTimeout) {
+        appendLog('warning', 'megafon', `[Авто-Опрос АТС] Временное ожидание ответа АТС Мегафон (таймаут). Следующая попытка через ${nextDelayMins} мин.`);
+      } else {
+        appendLog('warning', 'megafon', `[Авто-Опрос АТС] Сбой опроса АТС (попытка #${megafonBgConsecutiveErrors}, следующая через ${nextDelayMins} мин): ${errMessage}`);
+      }
     }
-    console.warn('[Background Polling Warning]', err?.message || err);
+    console.warn(`[Background Polling Warning #${megafonBgConsecutiveErrors}, retry in ${nextDelayMins}m]`, errMessage);
+  } finally {
+    isMegafonBgPollingRunning = false;
   }
 }, 30000); // Check state every 30 seconds
 
@@ -4464,6 +4664,7 @@ const handleAtsPoll = async (req: express.Request, res: express.Response) => {
     updatedDb.config.megafon.lastPollingTime = toDate.toISOString();
     await syncConsentsFromCalls(updatedDb.calls);
     writeDb(updatedDb);
+    resetMegafonRuntimeState(false);
 
     return res.json({
       success: true,
@@ -7551,6 +7752,7 @@ app.post('/api/config', (req, res) => {
       db.config.credentials.megafonLkPassword = lp;
       envUpdates.MEGAFON_LK_PASSWORD = lp;
     }
+    resetMegafonRuntimeState(true);
   }
 
   if (body.vk) {
