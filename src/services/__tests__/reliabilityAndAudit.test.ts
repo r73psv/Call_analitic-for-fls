@@ -33,7 +33,7 @@ import {
   verifyFieldQuoteSpeaker,
   applyVerdicts,
 } from '../gigachat.js';
-import { isGreetingOnlyQuote } from '../quoteRoleGuard.js';
+import { isGreetingOnlyQuote, verifyPhoneCriteriaQuoteRoles } from '../quoteRoleGuard.js';
 import { findSynthesisSupportQuoteInTranscript } from '../callVerifier.js';
 import {
   isCallWithoutLiveManager,
@@ -1089,7 +1089,202 @@ describe('Full specification acceptance criteria: Classes A/B/C, Dinara ASR dist
       console.log = origLog;
     }
   });
+
+  it('Task 2 Acceptance 1 — Client negotiates and confirms date/time: fields fill cleanly with 0 false [Generator WARNING] logs', () => {
+    const transcript =
+      'Менеджер: Добрый день, салон LIQ28, администратор Анна.\n' +
+      'Клиент: Здравствуйте, хочу записаться на маникюр с покрытием.\n' +
+      'Менеджер: Вы у нас раньше были?\n' +
+      'Клиент: Нет, впервые к вам иду.\n' +
+      'Менеджер: Есть свободное окошко завтра в 16:00 или в 18:30.\n' +
+      'Клиент: Давайте завтра в 18:30, мне так удобнее.\n' +
+      'Менеджер: Отлично, записала вас к мастеру Елене на завтра в 18:30, стоимость 2800 рублей.\n' +
+      'Клиент: Спасибо, до свидания.';
+
+    const modelJson = JSON.stringify({
+      is_conversation: true,
+      booking_status: 'Запись состоялась',
+      facts: {
+        goal: { value: 'Запись на маникюр с покрытием', quote: 'хочу записаться на маникюр с покрытием' },
+        desired_service: { value: 'Маникюр с покрытием', quote: 'хочу записаться на маникюр с покрытием' },
+        master: { value: 'Елена', quote: 'записала вас к мастеру Елене' },
+        date_time_offered: { value: 'завтра в 18:30', quote: 'Давайте завтра в 18:30, мне так удобнее.' },
+        booking_markers: [{ quote: 'записала вас к мастеру Елене на завтра в 18:30' }],
+      },
+      summary: {
+        goal: 'Запись на маникюр с покрытием',
+        service: 'Маникюр с покрытием',
+        master: 'Елена',
+        price: '2800 рублей',
+        date_time: 'завтра в 18:30',
+        booking_done: 'Запись состоялась',
+        reason_if_not: 'не применимо',
+        manager_next_steps: ['Напомнить о визите за 24 часа'],
+        short_summary: 'Клиент записалась на маникюр с покрытием на завтра в 18:30 к мастеру Елене.',
+      },
+      audit: {
+        criteria: [
+          { name: 'Приветствие и представление', score: 10, applicable: true, reasoning: 'Отлично', quote: 'Добрый день, салон LIQ28, администратор Анна.' },
+          { name: 'Выявление потребности гостя', score: 9, applicable: true, reasoning: 'Потребность выявлена', quote: 'хочу записаться на маникюр с покрытием' },
+          { name: 'Закрытие на запись', score: 10, applicable: true, reasoning: 'Запись оформлена', quote: 'Давайте завтра в 18:30, мне так удобнее.' },
+        ],
+        overall_score: 9.7,
+        mistakes: [],
+      },
+      recommendations: [],
+    });
+
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: any[]) => warnings.push(args.map(String).join(' '));
+    try {
+      const parsed = parseGigaChatJson(modelJson, 'LIQ28', transcript);
+      const generatorWarnings = warnings.filter((w) => w.includes('[Generator WARNING]'));
+      assert.equal(
+        generatorWarnings.length,
+        0,
+        `Ожидалось 0 ложных [Generator WARNING], получено: ${generatorWarnings.join(' | ')}`
+      );
+      assert.equal(parsed.booking_status, 'согласие');
+      assert.equal(parsed.structured_summary?.requested_service, 'Маникюр с покрытием');
+      assert.equal(parsed.structured_summary?.offered_date_time, 'завтра в 18:30');
+      assert.equal((parsed.verification_flags || []).length, 0);
+      const c2 = (parsed.criteria_scores || []).find((c) => c.id === 'needs_identification');
+      assert.equal(c2?.is_applicable, true);
+      assert.equal(c2?.evidence_quote, 'хочу записаться на маникюр с покрытием');
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  it('Task 2 Acceptance 2 — Genuine role mismatch on requested_service or needs_identification emits [Generator WARNING], and NEVER flips interest to refusal', () => {
+    const transcript =
+      'Менеджер: Добрый день, салон LIQ28! Можем предложить спа-уход и стрижку.\n' +
+      'Клиент: Здравствуйте, а сколько стоит окрашивание корней?\n' +
+      'Менеджер: Вы у нас раньше были?\n' +
+      'Клиент: Нет, ещё не была.\n' +
+      'Менеджер: Окрашивание корней стоит 4500 рублей, могу посмотреть окошки на четверг.\n' +
+      'Клиент: Хорошо, я уточню график и перезвоню вам.';
+
+    // Routine clarification "Нет, ещё не была" must NOT trigger refusal
+    assert.equal(hasClientRefusalPhrase(transcript), false);
+
+    // Direct check on verifyPhoneCriteriaQuoteRoles: manager quote on needs_identification triggers warning
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: any[]) => warnings.push(args.map(String).join(' '));
+    try {
+      const critGuard = verifyPhoneCriteriaQuoteRoles(
+        [
+          {
+            id: 'needs_identification',
+            name: 'Выявление потребности гостя',
+            score: 8,
+            is_applicable: true,
+            explanation: 'Менеджер предложил услуги',
+            evidence_quote: 'Можем предложить спа-уход и стрижку.',
+          },
+        ],
+        transcript
+      );
+      assert.deepEqual(critGuard.flaggedCriteriaIds, ['criteria.needs_identification']);
+      assert.equal(critGuard.criteria[0].evidence_quote, undefined);
+      assert.equal(critGuard.criteria[0].is_applicable, true);
+      assert.ok(warnings.some((w) => w.includes('[Generator WARNING]') && w.includes('Выявление потребности гостя')));
+
+      // Full parse with a manager quote erroneously bound to requested_service AND model wrongly saying 'отказ'
+      const parsed = parseGigaChatJson(
+        JSON.stringify({
+          is_conversation: true,
+          booking_status: 'Отказ',
+          facts: {
+            desired_service: { value: 'Спа-уход', quote: 'Можем предложить спа-уход и стрижку.' },
+          },
+          summary: {
+            goal: 'Узнать стоимость окрашивания корней',
+            service: 'Спа-уход',
+            master: 'не озвучено',
+            price: '4500 рублей',
+            date_time: 'не озвучено',
+            booking_done: 'Отсрочка',
+            reason_if_not: 'Клиент уточнит график',
+            manager_next_steps: ['Перезвонить клиенту'],
+            short_summary: 'Клиент интересовалась окрашиванием корней и сказала, что уточнит график.',
+          },
+          audit: {
+            criteria: [
+              { name: 'Приветствие и представление', score: 9, applicable: true, reasoning: 'Ок', quote: 'Добрый день, салон LIQ28!' },
+              { name: 'Выявление потребности гостя', score: 8, applicable: true, reasoning: 'Ок', quote: 'Можем предложить спа-уход и стрижку.' },
+            ],
+            overall_score: 8.5,
+            mistakes: [],
+          },
+          recommendations: [],
+        }),
+        'LIQ28',
+        transcript
+      );
+
+      // Role warning flagged requested_service and criteria.needs_identification, but Repair MUST NOT keep 'отказ'
+      assert.equal(parsed.structured_summary?.requested_service, 'требует проверки');
+      assert.ok((parsed.verification_flags || []).includes('requested_service'));
+      assert.ok((parsed.verification_flags || []).includes('criteria.needs_identification'));
+      assert.notEqual(
+        parsed.booking_status,
+        'отказ',
+        'Без явных маркеров отказа в речи клиента Repair не должен фиксировать «отказ»'
+      );
+      const c2 = (parsed.criteria_scores || []).find((c) => c.id === 'needs_identification');
+      assert.equal(c2?.is_applicable, true);
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  it('Task 2 Acceptance 3 — Refusal IS recorded when explicit refusal markers appear in client speech', () => {
+    const refusalTranscript =
+      'Менеджер: Добрый день, салон LIQ28, звоню по поводу записи на маникюр.\n' +
+      'Клиент: Увы, сейчас нет, я передумала и не смогу прийти.\n' +
+      'Менеджер: Хорошо, всего доброго.';
+
+    assert.equal(hasClientRefusalPhrase(refusalTranscript), true);
+
+    const parsed = parseGigaChatJson(
+      JSON.stringify({
+        is_conversation: true,
+        booking_status: 'Отказ',
+        summary: {
+          goal: 'Предложение записи на маникюр',
+          service: 'Маникюр',
+          master: 'не озвучено',
+          price: 'не озвучено',
+          date_time: 'не озвучено',
+          booking_done: 'Консультация / отказ',
+          reason_if_not: 'Клиент передумала',
+          manager_next_steps: ['Запланировать повторный обзвон'],
+          short_summary: 'Администратор предложила запись, но клиент отказалась.',
+        },
+        audit: {
+          criteria: [
+            { name: 'Приветствие и представление', score: 9, applicable: true, reasoning: 'Ок', quote: 'Добрый день, салон LIQ28' },
+            { name: 'Выявление потребности гостя', score: 7, applicable: true, reasoning: 'Ок', quote: 'Увы, сейчас нет' },
+          ],
+          overall_score: 8,
+          mistakes: [],
+        },
+        recommendations: [],
+      }),
+      'LIQ28',
+      refusalTranscript
+    );
+
+    assert.equal(parsed.booking_status, 'отказ');
+    const c2 = (parsed.criteria_scores || []).find((c) => c.id === 'needs_identification');
+    assert.equal(c2?.is_applicable, false);
+    assert.equal(c2?.score, null);
+  });
 });
+
 
 
 

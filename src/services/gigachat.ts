@@ -50,6 +50,7 @@ import {
   SUMMARY_FIELD_SPEAKER_META,
   NEEDS_VERIFICATION_LABEL,
   verifyHallManagerCriteriaQuotes,
+  verifyPhoneCriteriaQuoteRoles,
 } from './quoteRoleGuard.js';
 import {
   matchMasterToYclientsList,
@@ -373,9 +374,9 @@ ASR-искажение названия салона/бренда: наприм�
 Составляется ИСКЛЮЧИТЕЛЬНО из фактов ЭТАПА 1.
 Каждое утверждение должно ссылаться на цитату из ЭТАПА 1.
 Контроль цитат по метке роли: перед формированием каждого поля резюме проверяй — если цитата привязана к конкретному говорящему («клиент сказал «X»», «менеджер ответил «Y»»), убедись, что реплика с соответствующей меткой («Клиент:» / «Менеджер:») действительно содержит этот текст; при несоответствии помечай поле как «требует проверки», а не выдавай неверную цитату.
-Проверка цитаты и говорящего для полей резюме: перед тем как привязать цитату к полю резюме, сверяй её с репликой того говорящего, которого описывает поле (для полей «цель», «желаемая услуга», «причина отказа» — реплика Клиента; для полей «предложенный мастер», «цена», «дата и время» — реплика Менеджера). Если цитата принадлежит другому участнику — помечай поле как «требует проверки», а не выдавай неверную цитату.
+Проверка цитаты и говорящего для полей резюме: перед тем как привязать цитату к полю резюме, сверяй её с репликой того говорящего, которого описывает поле (для полей «цель», «желаемая услуга», «причина отказа» и критерия 2 «Выявление потребности гостя» — только реплики Клиента; для поля «дата и время» — согласование, но финальное значение берётся из слов Клиента; для полей «предложенный мастер», «цена» — реплики Менеджера). Если цитата принадлежит другому участнику — помечай поле как «требует проверки», а не выдавай неверную цитату.
 Запрет приветствия в «Цели обращения»: цитату-приветствие («Добрый день, салон ...», «Здравствуйте, администратор ...», «Алло») КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО подставлять в поле «Цель обращения» (summary.goal). Если цель обращения не прозвучала — пиши «не озвучено» или «Не состоялся / короткий вызов» (для Класса A).
-Контроль «интерес → отказ»: если в стенограмме есть фраза отказа клиента («нет», «не могу», «не сейчас», «увы, сейчас нет», «не могу говорить») и запись не подтверждена — НЕ формируй блок «желаемая услуга / дата / время» (service, date_time, desired_service, date_time_offered) как подтверждённый факт (указывай "не озвучено") и НЕ выставляй оценку за критерий 2 «Выявление потребности гостя» (applicable: false, score: null).
+Контроль «интерес → отказ»: отказ фиксируется ТОЛЬКО при наличии в репликах клиента явных маркеров отказа («увы, сейчас нет», «не могу говорить», «не сейчас», «не подходит», «передумала», «отказываюсь») без подтверждённой записи (единичное предупреждение по роли цитаты или отсутствие подтверждённых полей НЕ является отказом). При таком явном отказе НЕ формируй блок «желаемая услуга / дата / время» как подтверждённый факт (указывай "не озвучено") и НЕ выставляй оценку за критерий 2 «Выявление потребности гостя» (applicable: false, score: null).
 Если поля не было в ЭТАПЕ 1 — пиши "не озвучено".
 ЗАПРЕЩЕНО домысливать услуги, имена, цены, причины, отсутствующие в ЭТАПЕ 1.
 Время всегда приводи к формату ЧЧ:ММ (например, «в 10 подойдёте?» -> «10:00», «15 0 0» -> «15:00»).
@@ -1767,20 +1768,45 @@ export function validateResult(result: AnalysisResult, transcript?: string): { v
       }
     }
 
-    // Авто-ремонт «интерес → отказ»: при фразе отказа клиента («нет», «не могу», «не сейчас») без подтверждённой записи
-    // не формируем «желаемая услуга / дата / время» как подтверждённый факт и не выставляем оценку за «выявление потребности».
+    // Авто-ремонт «интерес → отказ»: срабатывает ТОЛЬКО при наличии явных маркеров отказа в репликах клиента
+    // (НИКОГДА из-за одного предупреждения по роли цитаты или отсутствия подтверждённых полей).
+    const hasExplicitClientRefusal = Boolean(
+      cleanTextForRepair && hasClientRefusalPhrase(cleanTextForRepair)
+    );
     const isClientRefusalNoBooking = Boolean(
-      cleanTextForRepair &&
+      hasExplicitClientRefusal &&
         !isBookingConfirmedOverall &&
-        result.booking_status !== 'согласие' &&
-        hasClientRefusalPhrase(cleanTextForRepair)
+        result.booking_status !== 'согласие'
     );
     const isShortOutboundRefusal = Boolean(
-      cleanTextForRepair &&
+      hasExplicitClientRefusal &&
         !isBookingConfirmedOverall &&
         result.booking_status !== 'согласие' &&
         isShortOutboundRefusalCall(cleanTextForRepair)
     );
+
+    // Защита от необоснованного «отказа» в Repair: если модель выставила «отказ»,
+    // но в репликах клиента нет явных маркеров отказа (и нет отказа по недоступной услуге) —
+    // возвращаем статус к «консультация» (или «согласие», если запись подтверждена).
+    if (
+      cleanTextForRepair &&
+      result.booking_status === 'отказ' &&
+      !hasExplicitClientRefusal &&
+      !repairCtx?.isUnavailableServiceRefusal &&
+      !repairCtx?.isDeclined
+    ) {
+      const recoveredStatus = isBookingConfirmedOverall ? 'согласие' : 'консультация';
+      result.booking_status = recoveredStatus;
+      if (result.key_facts) {
+        result.key_facts.booking_status = recoveredStatus;
+        if (result.key_facts.call_outcome === 'отказ') {
+          result.key_facts.call_outcome = recoveredStatus === 'согласие' ? 'запись' : 'консультация';
+        }
+      }
+      console.warn(
+        `[GigaChat Repair] Статус «отказ» снят и восстановлен в «${recoveredStatus}»: в репликах клиента отсутствуют явные маркеры отказа.`
+      );
+    }
 
     if (isClientRefusalNoBooking) {
       let c2Disabled = false;
@@ -4494,17 +4520,25 @@ export function parseGigaChatJson(
     transcriptForQuoteRoleCheck
   );
 
+  // Проверка ролей цитат критериев телефонного аудита (в т.ч. «Выявление потребности гостя» — только реплики клиента)
+  const criteriaRoleCheck = verifyPhoneCriteriaQuoteRoles(evaluation.criteria, transcriptForQuoteRoleCheck);
+  evaluation.criteria = criteriaRoleCheck.criteria;
+  const combinedVerificationFlags = Array.from(
+    new Set([...quoteRoleCheck.flaggedFields, ...criteriaRoleCheck.flaggedCriteriaIds])
+  );
+
   // Контроль «интерес → отказ» и короткие исходящие обзвоны с отказом:
-  // при наличии фразы отказа клиента без подтверждённой записи не формируем «желаемая услуга / дата / время» как подтверждённый факт
+  // срабатывает ТОЛЬКО при наличии явных маркеров отказа в репликах клиента без подтверждённой записи
+  // (единичное предупреждение по роли цитаты или отсутствие подтверждённых полей НЕ переводит интерес в отказ)
   const isInterestToRefusalInParser = Boolean(
     bookingStatus !== 'согласие' &&
       !dialogueCtx.isConfirmedBooking &&
-      hasClientRefusalPhrase(fullTranscript)
+      hasClientRefusalPhrase(transcriptForQuoteRoleCheck || fullTranscript)
   );
   const isShortOutboundRefusalInParser = Boolean(
     bookingStatus !== 'согласие' &&
       !dialogueCtx.isConfirmedBooking &&
-      isShortOutboundRefusalCall(fullTranscript)
+      isShortOutboundRefusalCall(transcriptForQuoteRoleCheck || fullTranscript)
   );
 
   const modelStruct: Record<string, any> = {
@@ -4881,7 +4915,7 @@ export function parseGigaChatJson(
     operator_comment: comment,
     recommendations: finalAdvice,
     missed_opportunities: [],
-    ...(quoteRoleCheck.flaggedFields.length > 0 ? { verification_flags: quoteRoleCheck.flaggedFields } : {}),
+    ...(combinedVerificationFlags.length > 0 ? { verification_flags: combinedVerificationFlags } : {}),
     summary_source: summarySource,
     mistakes_source: mistakesSource,
     feedback_source: feedbackSource,

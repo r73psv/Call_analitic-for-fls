@@ -4,7 +4,7 @@
  */
 
 import { splitInlineSpeakerLabels } from './transcriptUtils.js';
-import type { HallConsultationCriterion } from '../types.js';
+import type { CallEvaluationCriterion, HallConsultationCriterion } from '../types.js';
 
 export type CanonicalSpeakerRole = 'client' | 'manager';
 
@@ -65,27 +65,47 @@ export interface FieldQuoteSpeakerCheckResult {
 
 export const NEEDS_VERIFICATION_LABEL = 'требует проверки';
 
+export type FieldQuoteSpeakerMode = 'strict' | 'negotiation_client_final';
+
 /**
  * Maps summary fields to the speaker role they describe and their Russian display label
  * used in `[Generator WARNING]` diagnostics.
+ * - `requested_service` / `service`: строго реплики клиента (`strict`).
+ * - `offered_date_time` / `date_time`: согласование, финальное значение — слова клиента (`negotiation_client_final`).
  */
 export const SUMMARY_FIELD_SPEAKER_META: Record<
   string,
-  { expectedRole: CanonicalSpeakerRole; labelRu: string }
+  { expectedRole: CanonicalSpeakerRole; labelRu: string; mode?: FieldQuoteSpeakerMode }
 > = {
-  call_purpose: { expectedRole: 'client', labelRu: 'цель' },
-  goal: { expectedRole: 'client', labelRu: 'цель' },
-  requested_service: { expectedRole: 'client', labelRu: 'желаемая услуга' },
-  service: { expectedRole: 'client', labelRu: 'желаемая услуга' },
-  unbooked_reason: { expectedRole: 'client', labelRu: 'причина отказа' },
-  reason_if_not: { expectedRole: 'client', labelRu: 'причина отказа' },
-  offered_master: { expectedRole: 'manager', labelRu: 'предложенный мастер' },
-  master: { expectedRole: 'manager', labelRu: 'предложенный мастер' },
-  offered_price: { expectedRole: 'manager', labelRu: 'цена' },
-  price: { expectedRole: 'manager', labelRu: 'цена' },
-  offered_date_time: { expectedRole: 'manager', labelRu: 'дата и время' },
-  date_time: { expectedRole: 'manager', labelRu: 'дата и время' },
+  call_purpose: { expectedRole: 'client', labelRu: 'цель', mode: 'strict' },
+  goal: { expectedRole: 'client', labelRu: 'цель', mode: 'strict' },
+  requested_service: { expectedRole: 'client', labelRu: 'желаемая услуга', mode: 'strict' },
+  service: { expectedRole: 'client', labelRu: 'желаемая услуга', mode: 'strict' },
+  unbooked_reason: { expectedRole: 'client', labelRu: 'причина отказа', mode: 'strict' },
+  reason_if_not: { expectedRole: 'client', labelRu: 'причина отказа', mode: 'strict' },
+  offered_master: { expectedRole: 'manager', labelRu: 'предложенный мастер', mode: 'strict' },
+  master: { expectedRole: 'manager', labelRu: 'предложенный мастер', mode: 'strict' },
+  offered_price: { expectedRole: 'manager', labelRu: 'цена', mode: 'strict' },
+  price: { expectedRole: 'manager', labelRu: 'цена', mode: 'strict' },
+  offered_date_time: { expectedRole: 'client', labelRu: 'дата и время', mode: 'negotiation_client_final' },
+  date_time: { expectedRole: 'client', labelRu: 'дата и время', mode: 'negotiation_client_final' },
 };
+
+function extractNormalizedTimeTokens(text: string): string[] {
+  const tokens = new Set<string>();
+  const src = String(text || '');
+  // Match HH:MM (e.g. 18:30, 9:00)
+  for (const m of src.matchAll(/\b([01]?\d|2[0-3]):([0-5]\d)\b/g)) {
+    tokens.add(`${m[1].padStart(2, '0')}:${m[2]}`);
+  }
+  // Match "в 18", "на 14", "в 10 часов", "на 16 30"
+  for (const m of src.matchAll(/(?:^|[^\p{L}\d])(?:в|на|к|с)\s+([01]?\d|2[0-3])(?:[\s:.]([0-5]\d))?(?!\s*(?:руб|₽|тыс|минут|мин\b|дн|мес|числ|апрел|ма[яй]|июн|июл|авг|сент|окт|нояб|дек|янв|фев|март))/giu)) {
+    const h = m[1].padStart(2, '0');
+    const min = m[2] ? m[2] : '00';
+    tokens.add(`${h}:${min}`);
+  }
+  return Array.from(tokens);
+}
 
 function normalizeQuoteText(text: string): string {
   return String(text || '')
@@ -333,6 +353,66 @@ export function verifyFieldQuoteSpeaker(
   }
 
   const cleanQuote = quote.trim();
+  const mode = meta.mode || 'strict';
+
+  if (mode === 'negotiation_client_final') {
+    const inClient = doesRoleUtterancesContainQuote(roleUtterances.client, cleanQuote);
+    if (inClient) {
+      return {
+        valid: true,
+        field: fieldName,
+        fieldLabelRu: meta.labelRu,
+        expectedRole: 'client',
+        actualRole: 'client',
+        quote: cleanQuote,
+      };
+    }
+
+    const inManager = doesRoleUtterancesContainQuote(roleUtterances.manager, cleanQuote);
+    if (inManager) {
+      // В режиме согласования даты/времени реплика менеджера допустима,
+      // КРОМЕ случая, когда клиент явно назвал/согласовал ДРУГОЕ финальное время, противоречащее цитате менеджера.
+      const quoteTimeTokens = extractNormalizedTimeTokens(cleanQuote);
+      const clientTimeTokens = extractNormalizedTimeTokens(roleUtterances.client.join(' '));
+      const hasConflictingClientTime =
+        quoteTimeTokens.length > 0 &&
+        clientTimeTokens.length > 0 &&
+        !quoteTimeTokens.some((qt) => clientTimeTokens.includes(qt));
+
+      if (hasConflictingClientTime) {
+        console.warn(
+          `[Generator WARNING] цитата «${cleanQuote}» привязана к полю «${meta.labelRu}», но принадлежит реплике менеджера (клиент согласовал другое время).`
+        );
+        return {
+          valid: false,
+          field: fieldName,
+          fieldLabelRu: meta.labelRu,
+          expectedRole: 'client',
+          actualRole: 'manager',
+          quote: cleanQuote,
+        };
+      }
+
+      return {
+        valid: true,
+        field: fieldName,
+        fieldLabelRu: meta.labelRu,
+        expectedRole: 'client',
+        actualRole: 'manager',
+        quote: cleanQuote,
+      };
+    }
+
+    return {
+      valid: true,
+      field: fieldName,
+      fieldLabelRu: meta.labelRu,
+      expectedRole: 'client',
+      actualRole: null,
+      quote: cleanQuote,
+    };
+  }
+
   const expectedUtterances = meta.expectedRole === 'client' ? roleUtterances.client : roleUtterances.manager;
   const oppositeRole: CanonicalSpeakerRole = meta.expectedRole === 'client' ? 'manager' : 'client';
   const oppositeUtterances = oppositeRole === 'client' ? roleUtterances.client : roleUtterances.manager;
@@ -695,5 +775,101 @@ export function verifyHallManagerCriteriaQuotes(
     mismatches,
   };
 }
+
+export interface PhoneCriterionQuoteRoleMismatch {
+  criterionId: string;
+  criterionName: string;
+  quote: string;
+  expectedRole: CanonicalSpeakerRole;
+  actualRole: CanonicalSpeakerRole;
+}
+
+export interface PhoneCriteriaQuoteRoleGuardResult {
+  criteria: CallEvaluationCriterion[];
+  flaggedCriteriaIds: string[];
+  mismatches: PhoneCriterionQuoteRoleMismatch[];
+}
+
+/**
+ * Проверяет привязку цитат критериев телефонного аудита по ролям:
+ * - критерий «Выявление потребности гостя» (`needs_identification`): цитата потребности должна
+ *   принадлежать репликам клиента (если привязана реплика менеджера, фиксируется `[Generator WARNING]`,
+ *   ошибочная цитата очищается и выставляется флаг проверки, БЕЗ перевода звонка в «отказ»).
+ */
+export function verifyPhoneCriteriaQuoteRoles(
+  criteria: CallEvaluationCriterion[],
+  transcript?: string | null
+): PhoneCriteriaQuoteRoleGuardResult {
+  if (!Array.isArray(criteria) || criteria.length === 0 || !transcript || !transcript.trim()) {
+    return {
+      criteria: Array.isArray(criteria) ? criteria.map((c) => ({ ...c })) : [],
+      flaggedCriteriaIds: [],
+      mismatches: [],
+    };
+  }
+
+  const roleUtterances = extractRoleUtterances(transcript);
+  if (!roleUtterances.hasRoleLabels || (roleUtterances.client.length === 0 && roleUtterances.manager.length === 0)) {
+    return {
+      criteria: criteria.map((c) => ({ ...c })),
+      flaggedCriteriaIds: [],
+      mismatches: [],
+    };
+  }
+
+  const flaggedCriteriaIds: string[] = [];
+  const mismatches: PhoneCriterionQuoteRoleMismatch[] = [];
+
+  const updatedCriteria = criteria.map((criterion) => {
+    if (!criterion || criterion.is_applicable !== true) {
+      return { ...criterion };
+    }
+    const isNeedsCriterion =
+      criterion.id === 'needs_identification' ||
+      /выявлени[ея]\s+потребност/i.test(String(criterion.name || ''));
+    if (!isNeedsCriterion) {
+      return { ...criterion };
+    }
+
+    const rawQuote = typeof criterion.evidence_quote === 'string' ? criterion.evidence_quote.trim() : '';
+    if (!rawQuote || /^(?:не\s+применимо|не\s+озвучено|нет|—|-|null)$/i.test(rawQuote)) {
+      return { ...criterion };
+    }
+
+    const inClient = doesRoleUtterancesContainQuote(roleUtterances.client, rawQuote);
+    if (inClient) {
+      return { ...criterion };
+    }
+
+    const inManager = doesRoleUtterancesContainQuote(roleUtterances.manager, rawQuote);
+    if (inManager) {
+      const flagId = `criteria.${criterion.id || 'needs_identification'}`;
+      flaggedCriteriaIds.push(flagId);
+      mismatches.push({
+        criterionId: criterion.id || 'needs_identification',
+        criterionName: criterion.name || 'Выявление потребности гостя',
+        quote: rawQuote,
+        expectedRole: 'client',
+        actualRole: 'manager',
+      });
+      console.warn(
+        `[Generator WARNING] цитата «${rawQuote}» привязана к критерию «Выявление потребности гостя», но принадлежит реплике менеджера.`
+      );
+      return {
+        ...criterion,
+        evidence_quote: undefined,
+      };
+    }
+
+    return { ...criterion };
+  });
+
+  return {
+    criteria: updatedCriteria,
+    flaggedCriteriaIds,
+    mismatches,
+  };
+}
+
 
 

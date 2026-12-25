@@ -9,6 +9,13 @@ import dotenv from 'dotenv';
 import type { AppDatabase } from '../store/store.js';
 import type { GigaChatModel, GigaamModelVariant } from '../types.js';
 import { hashPassword } from '../store/user-store.js';
+import {
+  DEFAULT_MEGAFON_API_URL,
+  DEFAULT_MEGAFON_REPORT_ID,
+  isForbiddenLegacyMegafonUrl,
+  normalizeMegafonApiUrl,
+  parseMegafonReportId,
+} from './megafonJsonRpc.js';
 
 export type EnvValueSource = 'deploy_env' | 'root_env_file' | 'runtime_env_file' | 'app_runtime' | 'store_migration';
 
@@ -104,6 +111,8 @@ export const MANAGED_SERVER_ENV_KEYS = new Set<string>([
 
   // Megafon VATS
   'MEGAFON_API_VERSION',
+  'MEGAFON_API_URL',
+  'MEGAFON_REPORT_ID',
   'MEGAFON_TOKEN',
   'MEGAFON_REST_DOMAIN',
   'MEGAFON_REST_TOKEN',
@@ -646,12 +655,14 @@ export function hydrateStoreFromServerEnv(
   if (!db.config.megafon) {
     db.config.megafon = {
       apiVersion: 'json_rpc',
+      apiUrl: DEFAULT_MEGAFON_API_URL,
+      reportId: DEFAULT_MEGAFON_REPORT_ID,
       token: '',
       webhookUrl: '/api/calls/webhook',
       autoImport: false,
       active: false,
       pollingEnabled: false,
-      pollingIntervalMinutes: 5,
+      pollingIntervalMinutes: 15,
     };
   }
   if (!db.config.vk) {
@@ -813,7 +824,7 @@ export function hydrateStoreFromServerEnv(
   syncField(['HALL_S3_UPLOAD_SECRET_KEY'], () => creds.hallS3UploadSecretKey, (v) => { creds.hallS3UploadSecretKey = v.trim(); });
   syncField(['HALL_INBOX_PREFIX'], () => creds.hallInboxPrefix, (v) => { creds.hallInboxPrefix = v.trim(); }, false);
 
-  // Megafon VATS
+  // Megafon VATS (preserve semantics: never wipe saved apiUrl, token, or reportId on restart)
   syncField(
     ['MEGAFON_API_VERSION'],
     () => creds.megafonApiVersion || db.config.megafon.apiVersion,
@@ -824,6 +835,51 @@ export function hydrateStoreFromServerEnv(
     },
     false
   );
+  syncField(
+    ['MEGAFON_API_URL'],
+    () => {
+      const candidate = creds.megafonApiUrl || db.config.megafon.apiUrl;
+      if (!candidate || isForbiddenLegacyMegafonUrl(candidate)) return undefined;
+      return candidate;
+    },
+    (v) => {
+      const normalized = normalizeMegafonApiUrl(v);
+      creds.megafonApiUrl = normalized;
+      db.config.megafon.apiUrl = normalized;
+    },
+    false
+  );
+  if (!db.config.megafon.apiUrl || isForbiddenLegacyMegafonUrl(db.config.megafon.apiUrl)) {
+    db.config.megafon.apiUrl = normalizeMegafonApiUrl(creds.megafonApiUrl);
+  }
+  if (!creds.megafonApiUrl || isForbiddenLegacyMegafonUrl(creds.megafonApiUrl)) {
+    creds.megafonApiUrl = db.config.megafon.apiUrl;
+  }
+
+  syncField(
+    ['MEGAFON_REPORT_ID'],
+    () => {
+      const parsed = parseMegafonReportId(creds.megafonReportId ?? db.config.megafon.reportId);
+      return parsed !== null ? String(parsed) : undefined;
+    },
+    (v) => {
+      const parsed = parseMegafonReportId(v);
+      if (parsed !== null) {
+        creds.megafonReportId = parsed;
+        db.config.megafon.reportId = parsed;
+      }
+    },
+    false
+  );
+  const existingReportId = parseMegafonReportId(db.config.megafon.reportId ?? creds.megafonReportId);
+  if (existingReportId === null) {
+    db.config.megafon.reportId = DEFAULT_MEGAFON_REPORT_ID;
+    creds.megafonReportId = DEFAULT_MEGAFON_REPORT_ID;
+  } else {
+    db.config.megafon.reportId = existingReportId;
+    creds.megafonReportId = existingReportId;
+  }
+
   syncField(
     ['MEGAFON_TOKEN'],
     () => creds.megafonToken || db.config.megafon.token,

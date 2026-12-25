@@ -42,6 +42,13 @@ import { resolveSalonName } from '../services/salonBranding.js';
 import { resolveSalonS3KeyPrefix } from '../services/salonIsolation.js';
 import { buildStaffPerformanceReport } from '../services/administratorIdentity.js';
 import { createAdminHallRouter } from './adminHall.js';
+import {
+  DEFAULT_MEGAFON_API_URL,
+  isForbiddenLegacyMegafonUrl,
+  normalizeMegafonApiUrl,
+  parseMegafonReportId,
+  resolveMegafonReportId,
+} from '../services/megafonJsonRpc.js';
 import { SystemCredentials, GigaChatModel, AutoCleanupSettings, LogEntry } from '../types.js';
 
 export const adminRouter = Router();
@@ -145,6 +152,8 @@ adminRouter.get('/credentials', async (req: Request, res: Response) => {
 
       // Мегафон ВАТС
       megafonApiVersion: getEnvValue('MEGAFON_API_VERSION') || creds.megafonApiVersion || store.config.megafon.apiVersion || 'json_rpc',
+      megafonApiUrl: normalizeMegafonApiUrl(getEnvValue('MEGAFON_API_URL') || creds.megafonApiUrl || store.config.megafon.apiUrl),
+      megafonReportId: resolveMegafonReportId(getEnvValue('MEGAFON_REPORT_ID') || creds.megafonReportId || store.config.megafon.reportId),
       megafonToken: getEnvValue('MEGAFON_TOKEN') || creds.megafonToken || store.config.megafon.token || '',
       megafonRestDomain: getEnvValue('MEGAFON_REST_DOMAIN') || creds.megafonRestDomain || store.config.megafon.restDomain || '',
       megafonRestToken: getEnvValue('MEGAFON_REST_TOKEN') || creds.megafonRestToken || store.config.megafon.restToken || '',
@@ -156,6 +165,11 @@ adminRouter.get('/credentials', async (req: Request, res: Response) => {
       megafonAutoImport: store.config.megafon.autoImport !== false,
       megafonPollingEnabled: !!store.config.megafon.pollingEnabled,
       megafonPollingIntervalMinutes: store.config.megafon.pollingIntervalMinutes || 15,
+      megafonLastPollingTime: store.config.megafon.lastPollingTime || '',
+      megafonLastCommunicationId: store.config.megafon.lastCommunicationId || '',
+      megafonLastPollingError: store.config.megafon.lastPollingError || '',
+      megafonLastPollingErrorClass: store.config.megafon.lastPollingErrorClass || '',
+      megafonLastPollingErrorAt: store.config.megafon.lastPollingErrorAt || '',
 
       // VK
       vkToken: getEnvValue('VK_TOKEN') || creds.vkToken || store.config.vk.token || '',
@@ -480,6 +494,29 @@ adminRouter.post('/credentials', async (req: Request, res: Response) => {
       store.config.megafon.apiVersion = v;
       creds.megafonApiVersion = v;
       envUpdates.MEGAFON_API_VERSION = v;
+    }
+    if (body.megafonApiUrl !== undefined) {
+      const rawUrl = String(body.megafonApiUrl).trim();
+      if (isForbiddenLegacyMegafonUrl(rawUrl)) {
+        return res.status(400).json({
+          error: `Устаревший адрес ${rawUrl} не поддерживается. Используйте ${DEFAULT_MEGAFON_API_URL}.`,
+        });
+      }
+      const normalizedUrl = normalizeMegafonApiUrl(rawUrl);
+      store.config.megafon.apiUrl = normalizedUrl;
+      creds.megafonApiUrl = normalizedUrl;
+      envUpdates.MEGAFON_API_URL = normalizedUrl;
+    }
+    if (body.megafonReportId !== undefined && body.megafonReportId !== '') {
+      const parsedReportId = parseMegafonReportId(body.megafonReportId);
+      if (parsedReportId === null) {
+        return res.status(400).json({
+          error: 'report_id МегаФон должен быть положительным целым числом (например, 133186).',
+        });
+      }
+      store.config.megafon.reportId = parsedReportId;
+      creds.megafonReportId = parsedReportId;
+      envUpdates.MEGAFON_REPORT_ID = String(parsedReportId);
     }
     if (body.megafonToken !== undefined) {
       creds.megafonToken = String(body.megafonToken).trim();

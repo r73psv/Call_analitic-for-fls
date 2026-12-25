@@ -75,6 +75,20 @@ import { classifyCallContext } from './src/services/summaryUtils.js';
 import { anonymizeTranscript, maskPhone } from './src/services/anonymize.js';
 import { readStoreSync, writeStore, writeStoreSyncAtomic, flushStoreWrite, getDefaultConfig } from './src/store/store.js';
 import { loadServerEnvironment, persistServerEnvVars, hydrateStoreFromServerEnv, getEnvValue } from './src/services/serverEnv.js';
+import {
+  DEFAULT_MEGAFON_API_URL,
+  DEFAULT_MEGAFON_REPORT_ID,
+  MEGAFON_MGF_CALLS_FIELDS,
+  MegafonApiError,
+  isForbiddenLegacyMegafonUrl,
+  normalizeMegafonApiUrl,
+  parseMegafonReportId,
+  resolveMegafonReportId,
+  sanitizeMegafonLogText,
+  validateMegafonCallsRequestParams,
+  classifyMegafonJsonRpcError,
+  computeMaxCommunicationId,
+} from './src/services/megafonJsonRpc.js';
 import { readConsentStoreSync, writeConsentStore } from './src/store/consent-store.js';
 import { ensureAutoConsent, getConsentForPhone, registerConsent, syncConsentsFromCalls } from './src/store/consents.js';
 import { initCleanupScheduler, runCleanupNow } from './src/store/cleanup.js';
@@ -2406,15 +2420,19 @@ const getPhoneLastFour = getPhoneLastSix;
 async function findRealRecordingLinkFromApi(communicationId: string, token: string): Promise<string | null> {
   try {
     const cleanToken = token.trim().replace(/^['"]|['"]$/g, '');
-    const reportId = await getMegafonReportId(cleanToken);
+    const dbSnapshot = readDb();
+    const authCtx = getMegafonAuthContext(dbSnapshot);
+    const reportId = await getMegafonReportId(cleanToken, {
+      apiUrl: authCtx.apiUrl,
+      configuredReportId: authCtx.reportId,
+    });
     
     let dateTill = new Date();
     let dateFrom = new Date(Date.now() - 14 * 24 * 3600 * 1000); // Standard 14 days search window
     let useNarrowWindow = false;
 
     try {
-      const db = readDb();
-      const existingCall = db.calls.find((c: any) => 
+      const existingCall = dbSnapshot.calls.find((c: any) => 
         c.call_id === `megafon-real-${communicationId}` || 
         c.call_id === communicationId ||
         (c.call_id && c.call_id.includes(String(communicationId)))
@@ -2433,31 +2451,26 @@ async function findRealRecordingLinkFromApi(communicationId: string, token: stri
     }
 
     const dateFromStr = formatDateForMegafon(dateFrom);
-    const dateToStr = formatDateForMegafon(dateTill);
-    
-    appendLog('info', 'megafon', `[Авто-Поиск] Поиск реальной ссылки записи для ID ${communicationId} (интервал: ${dateFromStr} - ${dateToStr})...`);
-    let json: any = null;
-    if (reportId != null) {
-      try {
-        json = await fetchMegafon('get.mgf_calls', {
-          report_id: reportId,
-          date_from: dateFromStr,
-          date_till: dateToStr,
-          limit: useNarrowWindow ? 200 : 1000,
-          fields: ["communication_id", "call_records"]
-        }, cleanToken);
-      } catch (mgfErr: any) {
-        if (mgfErr?.isAuthError) throw mgfErr;
-        json = null;
-      }
-    }
-    if (!json) {
-      json = await fetchMegafon('get.calls_report', {
-        date_from: dateFromStr,
-        date_till: dateToStr,
-        limit: useNarrowWindow ? 200 : 1000
-      }, cleanToken);
-    }
+    const dateTillStr = formatDateForMegafon(dateTill);
+    const validated = validateMegafonCallsRequestParams({
+      url: authCtx.apiUrl,
+      token: cleanToken,
+      reportId,
+      dateFrom: dateFromStr,
+      dateTill: dateTillStr,
+      fields: ['communication_id', 'call_records'],
+      limit: useNarrowWindow ? 200 : 1000,
+      method: 'get.mgf_calls',
+    });
+
+    appendLog('info', 'megafon', `[Авто-Поиск] Поиск прямой ссылки записи для ID ${communicationId} (метод get.mgf_calls, ${validated.url}, report_id=${validated.report_id}, интервал: ${validated.date_from} — ${validated.date_till})...`);
+    const json = await fetchMegafon('get.mgf_calls', {
+      report_id: validated.report_id,
+      date_from: validated.date_from,
+      date_till: validated.date_till,
+      limit: validated.limit,
+      fields: validated.fields,
+    }, validated.token, { apiUrl: validated.url });
     
     const data = Array.isArray(json?.result?.data)
       ? json.result.data
@@ -2492,7 +2505,7 @@ async function findRealRecordingLinkFromApi(communicationId: string, token: stri
       }
     }
   } catch (err: any) {
-    console.error(`Error in findRealRecordingLinkFromApi for ID ${communicationId}:`, err);
+    console.error(`Error in findRealRecordingLinkFromApi for ID ${communicationId}:`, sanitizeMegafonLogText(err?.message || String(err), token));
   }
   return null;
 }
@@ -2505,6 +2518,12 @@ function getMegafonAuthContext(db: any) {
   const envApiVersion = getEnvValue('MEGAFON_API_VERSION');
   const apiVersion = (envApiVersion || megafon.apiVersion) === 'rest_wcgp' ? 'rest_wcgp' : 'json_rpc';
   const clean = (v: any) => (typeof v === 'string' ? v.trim().replace(/^['"]|['"]$/g, '') : '');
+  const apiUrl = normalizeMegafonApiUrl(
+    getEnvValue('MEGAFON_API_URL') || megafon.apiUrl || creds.megafonApiUrl || DEFAULT_MEGAFON_API_URL
+  );
+  const reportId = resolveMegafonReportId(
+    getEnvValue('MEGAFON_REPORT_ID') || megafon.reportId || creds.megafonReportId || DEFAULT_MEGAFON_REPORT_ID
+  );
   const restDomain = normalizeWcgpDomain(
     getEnvValue('MEGAFON_REST_DOMAIN') || megafon.restDomain || creds.megafonRestDomain || ''
   );
@@ -2522,7 +2541,7 @@ function getMegafonAuthContext(db: any) {
     getEnvValue('MEGAFON_LK_LOGIN') || megafon.lkLogin || creds.megafonLkLogin || ''
   );
   const activeToken = apiVersion === 'rest_wcgp' ? restToken : jsonRpcToken;
-  return { apiVersion, restDomain, jsonRpcToken, restToken, crmToken, lkLogin, activeToken };
+  return { apiVersion, apiUrl, reportId, restDomain, jsonRpcToken, restToken, crmToken, lkLogin, activeToken };
 }
 
 function getSalonIsolationContext(db: any): SalonIsolationContext {
@@ -2957,13 +2976,9 @@ function parseDurationToSeconds(durationStr: string | number): number {
   return isNaN(parsed) ? 0 : parsed;
 }
 
-type MegafonCallsStrategy = 'mgf_calls_core' | 'mgf_calls_default_fields' | 'calls_report';
-
 interface MegafonTokenRuntimeCache {
   reportId?: number | null;
   reportIdFetchedAt?: number;
-  preferredStrategy?: MegafonCallsStrategy;
-  strategyResolvedAt?: number;
 }
 
 const megafonTokenCache = new Map<string, MegafonTokenRuntimeCache>();
@@ -2985,6 +3000,16 @@ function resetMegafonRuntimeState(clearTokenCache = false): void {
   lastMegafonBgErrorSignature = '';
 }
 
+function getMegafonHttpStatusForError(err: any): number {
+  const errorClass = err?.errorClass;
+  if (errorClass === 'validation_error' || errorClass === 'params_error') return 400;
+  if (errorClass === 'auth_error' || err?.isAuthError) return 401;
+  if (errorClass === 'rate_limit') return 429;
+  if (errorClass === 'network_timeout') return 504;
+  if (errorClass === 'method_or_endpoint_error' || errorClass === 'server_error') return 502;
+  return 500;
+}
+
 function normalizeMegafonRecordRef(rawRef: unknown): string | null {
   if (typeof rawRef !== 'string') return null;
   const trimmed = rawRef.trim();
@@ -2992,8 +3017,8 @@ function normalizeMegafonRecordRef(rawRef: unknown): string | null {
   if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('//') || trimmed.startsWith('/')) {
     return trimmed;
   }
-  // UIS / Megafon Data API 2.0 get.calls_report often returns call_records as plain record IDs/hashes
-  return `https://data-api.cp.megafon.ru/v2.0/records/${encodeURIComponent(trimmed)}`;
+  // Megafon Data API 2.0 get.mgf_calls can return call_records as plain record IDs/hashes
+  return `${DEFAULT_MEGAFON_API_URL}/records/${encodeURIComponent(trimmed)}`;
 }
 
 function extractMegafonRecordUri(item: any): string | null {
@@ -3039,25 +3064,36 @@ function extractMegafonRecordUri(item: any): string | null {
   return normalizeMegafonRecordRef(rawUri);
 }
 
-// Helper to query Megafon JSON-RPC 2.0 API (strictly https://data-api.cp.megafon.ru/v2.0)
+// Helper to query Megafon JSON-RPC 2.0 API (strictly https://data-api.cp.megafon.ru/v2.0, never legacy simple-api)
 async function fetchMegafon(
   method: string,
   params: any,
   token: string,
-  options?: { silentLog?: boolean }
+  options?: { silentLog?: boolean; apiUrl?: string }
 ): Promise<any> {
-  const url = 'https://data-api.cp.megafon.ru/v2.0';
+  const rawUrl = String(options?.apiUrl || DEFAULT_MEGAFON_API_URL).trim();
+  if (isForbiddenLegacyMegafonUrl(rawUrl)) {
+    throw new MegafonApiError({
+      errorClass: 'validation_error',
+      retryable: false,
+      isAuthError: false,
+      url: rawUrl,
+      method,
+      userMessage: `Устаревший адрес ${rawUrl} запрещён. Используйте ${DEFAULT_MEGAFON_API_URL}.`,
+    });
+  }
+  const url = normalizeMegafonApiUrl(rawUrl);
   const silentLog = Boolean(options?.silentLog);
   const mergedParams = {
     access_token: token,
-    ...params
+    ...params,
   };
 
   const payload = {
     jsonrpc: '2.0',
     id: String(Date.now()),
     method,
-    params: mergedParams
+    params: mergedParams,
   };
 
   const maxAttempts = 2;
@@ -3066,16 +3102,28 @@ async function fetchMegafon(
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       if (!silentLog) {
-        appendLog('info', 'megafon', `Отправка JSON-RPC запроса ${method} на ${url}${attempt > 1 ? ` (повтор #${attempt})` : ''}...`);
+        const metaParts: string[] = [];
+        if (params?.report_id !== undefined) metaParts.push(`report_id=${params.report_id}`);
+        if (Array.isArray(params?.fields)) metaParts.push(`fields=${params.fields.length}`);
+        const metaSuffix = metaParts.length > 0 ? ` (${metaParts.join(', ')})` : '';
+        appendLog(
+          'info',
+          'megafon',
+          sanitizeMegafonLogText(
+            `JSON-RPC запрос: метод ${method}, URL ${url}${metaSuffix}${attempt > 1 ? ` [повтор #${attempt}]` : ''}`,
+            token
+          )
+        );
       }
+
       const response = await fetch(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json; charset=UTF-8',
-          'Authorization': token
+          'Authorization': token,
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(30000)
+        signal: AbortSignal.timeout(30000),
       });
 
       const text = await response.text();
@@ -3083,90 +3131,109 @@ async function fetchMegafon(
       try {
         json = text && text.trim() ? JSON.parse(text) : null;
       } catch {
-        const parseErr: any = new Error(
-          `Ответ сервера Мегафон (${url}) не является JSON (HTTP ${response.status}): ${text ? text.slice(0, 150) : 'пустое тело'}`
-        );
-        parseErr.retryable = response.status >= 500 || response.status === 429;
-        throw parseErr;
+        throw classifyMegafonJsonRpcError({
+          url,
+          method,
+          httpStatus: response.status,
+          httpStatusText: response.statusText,
+          rawBodySnippet: sanitizeMegafonLogText(text, token),
+        });
       }
 
       if (!response.ok) {
-        const errMsg = json?.error?.message || json?.message || json?.error || `HTTP status ${response.status} ${response.statusText}`;
-        const httpErr: any = new Error(`Ошибка АТС Мегафон (${url}, HTTP ${response.status}): ${errMsg}`);
-        httpErr.retryable = response.status >= 500 || response.status === 429;
-        throw httpErr;
+        if (json?.error) {
+          throw classifyMegafonJsonRpcError({
+            url,
+            method,
+            httpStatus: response.status,
+            httpStatusText: response.statusText,
+            rpcCode: json.error.code,
+            rpcMessage: sanitizeMegafonLogText(String(json.error.message || JSON.stringify(json.error)), token),
+            rpcMnemonic: json.error.data?.mnemonic ? String(json.error.data.mnemonic) : undefined,
+            rpcField: json.error.data?.field ? String(json.error.data.field) : undefined,
+          });
+        }
+        throw classifyMegafonJsonRpcError({
+          url,
+          method,
+          httpStatus: response.status,
+          httpStatusText: response.statusText,
+        });
       }
 
       if (!json) {
-        const emptyErr: any = new Error(`Сервер Мегафон (${url}) вернул пустой ответ (HTTP ${response.status})`);
-        emptyErr.retryable = true;
-        throw emptyErr;
+        throw classifyMegafonJsonRpcError({
+          url,
+          method,
+          httpStatus: response.status,
+          httpStatusText: response.statusText,
+          rawBodySnippet: '',
+        });
       }
 
       if (json.error) {
-        const rpcCode = json.error.code;
-        const rpcMessage = json.error.message || JSON.stringify(json.error);
-        const rpcMnemonic = json.error.data?.mnemonic ? String(json.error.data.mnemonic) : '';
-        const rpcField = json.error.data?.field ? String(json.error.data.field) : '';
-
-        const isAuthError =
-          rpcCode === -32001 ||
-          rpcMnemonic === 'access_token_invalid' ||
-          /access token/i.test(String(rpcMessage));
-
-        const formattedMsg = isAuthError
-          ? `Токен АТС Мегафон (JSON-RPC 2.0 / ${url}) недействителен или истёк (code ${rpcCode}: ${rpcMessage}). Проверьте MEGAFON_TOKEN в разделе «Токены и ключи» либо переключите версию API на «Версия 2: REST CRM API (WCGP)», если используется токен megapbx.ru.`
-          : `Megafon JSON-RPC ошибка (${method}, code ${rpcCode ?? '?'}): ${rpcMessage}${rpcMnemonic ? ` [${rpcMnemonic}]` : ''}${rpcField ? ` (поле: ${rpcField})` : ''}`;
-
-        const rpcErr: any = new Error(formattedMsg);
-        rpcErr.isAuthError = isAuthError;
-        rpcErr.rpcCode = rpcCode;
-        rpcErr.rpcMnemonic = rpcMnemonic;
-        rpcErr.rpcField = rpcField;
-        rpcErr.retryable = false;
-        throw rpcErr;
+        throw classifyMegafonJsonRpcError({
+          url,
+          method,
+          httpStatus: response.status,
+          rpcCode: json.error.code,
+          rpcMessage: sanitizeMegafonLogText(String(json.error.message || JSON.stringify(json.error)), token),
+          rpcMnemonic: json.error.data?.mnemonic ? String(json.error.data.mnemonic) : undefined,
+          rpcField: json.error.data?.field ? String(json.error.data.field) : undefined,
+        });
       }
 
       return json;
     } catch (err: any) {
-      lastError = err;
-      const isTimeoutOrNetwork =
-        err?.name === 'TimeoutError' ||
-        err?.name === 'AbortError' ||
-        err?.code === 'ECONNRESET' ||
-        err?.code === 'ETIMEDOUT' ||
-        err?.retryable === true;
+      const classified =
+        err instanceof MegafonApiError
+          ? err
+          : classifyMegafonJsonRpcError({
+              url,
+              method,
+              networkError: err,
+            });
+      lastError = classified;
 
+      const safeErrMessage = sanitizeMegafonLogText(classified.message, token);
       if (!silentLog) {
-        appendLog('warning', 'megafon', `Запрос ${method} на ${url} не удался: ${err.message || err}`);
+        appendLog('warning', 'megafon', `Запрос ${method} на ${url} завершился ошибкой [${classified.errorClass}]: ${safeErrMessage}`);
       } else {
-        console.warn(`[Megafon JSON-RPC] ${method} failed:`, err.message || err);
+        console.warn(`[Megafon JSON-RPC] ${method} (${url}) [${classified.errorClass}]:`, safeErrMessage);
       }
 
-      if (isTimeoutOrNetwork && attempt < maxAttempts) {
+      if (classified.retryable && attempt < maxAttempts) {
         await new Promise((resolve) => setTimeout(resolve, 1000));
         continue;
       }
-      throw err;
+      throw classified;
     }
   }
 
-  throw lastError || new Error(`Запрос к ${url} завершился с ошибкой`);
+  throw lastError || classifyMegafonJsonRpcError({ url, method });
 }
 
-// Fetch report list dynamically from Megafon to find report ID of type 'mgf_calls' (cached per token, no foreign fallback ID)
-async function getMegafonReportId(token: string, options?: { silentLog?: boolean }): Promise<number | null> {
+// Resolve report_id: configured salon report_id first -> cached/discovered get.reports_list -> default 133186
+async function getMegafonReportId(
+  token: string,
+  options?: { silentLog?: boolean; apiUrl?: string; configuredReportId?: number | null }
+): Promise<number> {
+  const configured = parseMegafonReportId(options?.configuredReportId);
+  if (configured !== null) {
+    return configured;
+  }
+
   const silentLog = Boolean(options?.silentLog);
   const fp = getMegafonTokenFingerprint(token);
   const cached = megafonTokenCache.get(fp);
   const now = Date.now();
-  const cacheTtlMs = cached?.reportId != null ? 60 * 60 * 1000 : 10 * 60 * 1000;
-  if (cached && cached.reportIdFetchedAt && now - cached.reportIdFetchedAt < cacheTtlMs) {
-    return cached.reportId ?? null;
+  const cacheTtlMs = 60 * 60 * 1000;
+  if (cached?.reportId && cached.reportIdFetchedAt && now - cached.reportIdFetchedAt < cacheTtlMs) {
+    return cached.reportId;
   }
 
   try {
-    const json = await fetchMegafon('get.reports_list', {}, token, { silentLog });
+    const json = await fetchMegafon('get.reports_list', {}, token, { silentLog, apiUrl: options?.apiUrl });
     const reports = Array.isArray(json.result?.data)
       ? json.result.data
       : (Array.isArray(json.result) ? json.result : []);
@@ -3177,176 +3244,106 @@ async function getMegafonReportId(token: string, options?: { silentLog?: boolean
         r?.report_type === 'mgf_calls' ||
         /истори|звонк/i.test(String(r?.name || r?.title || ''))
     );
-    const rawId = mgfCallsReport?.id ?? mgfCallsReport?.report_id;
-    const numericId = rawId !== undefined && rawId !== null ? Number(rawId) : NaN;
-    if (Number.isFinite(numericId) && numericId > 0) {
+    const numericId = parseMegafonReportId(mgfCallsReport?.id ?? mgfCallsReport?.report_id);
+    if (numericId !== null) {
       megafonTokenCache.set(fp, {
         ...cached,
         reportId: numericId,
         reportIdFetchedAt: now,
       });
       if (!silentLog) {
-        appendLog('info', 'megafon', `Найден динамический ID отчета истории звонков: ${numericId}`);
+        appendLog('info', 'megafon', `Определён ID отчёта истории звонков через get.reports_list: ${numericId}`);
       }
       return numericId;
     }
-
-    if (reports.length > 0 && !silentLog) {
-      const sample = reports.slice(0, 8).map((r: any) => `${r?.id ?? r?.report_id ?? '?'}:${r?.type ?? r?.report_type ?? '?'}(${r?.name ?? r?.title ?? ''})`).join(', ');
-      appendLog('warning', 'megafon', `В get.reports_list не найден отчет типа mgf_calls (доступно ${reports.length}: ${sample}). Переход на метод get.calls_report.`);
-    }
-    megafonTokenCache.set(fp, {
-      ...cached,
-      reportId: null,
-      reportIdFetchedAt: now,
-    });
-    return null;
   } catch (err: any) {
     if (err?.isAuthError) {
       throw err;
     }
-    megafonTokenCache.set(fp, {
-      ...cached,
-      reportId: null,
-      reportIdFetchedAt: now,
-    });
     if (!silentLog) {
-      appendLog('warning', 'megafon', `Не удалось получить список отчетов get.reports_list (${err.message || err}). Будет использован прямой метод get.calls_report.`);
+      appendLog(
+        'warning',
+        'megafon',
+        `Не удалось получить report_id из get.reports_list (${sanitizeMegafonLogText(err?.message || String(err), token)}). Используется report_id по умолчанию: ${DEFAULT_MEGAFON_REPORT_ID}.`
+      );
     }
-    return null;
   }
+
+  return DEFAULT_MEGAFON_REPORT_ID;
 }
 
-const MEGAFON_CORE_CALL_FIELDS = [
-  'communication_id',
-  'call_start_date_time',
-  'call_start_date',
-  'call_start_time',
-  'contact_phone_number',
-  'call_direction',
-  'call_status',
-  'call_total_duration',
-  'call_talk_duration',
-  'employees',
-  'call_records',
-];
-
-// Query the real Megafon Cloud Platform VATS CRM API (JSON-RPC 2.0 with automatic fallback chain)
+// Query the real Megafon Cloud Platform VATS Data API 2.0 (strictly get.mgf_calls with validated required params and fields)
 async function getRealMegafonCalls(
   fromDate: Date,
   toDate: Date,
   token: string,
-  options?: { silentLog?: boolean }
+  options?: { silentLog?: boolean; apiUrl?: string; reportId?: number | null }
 ): Promise<any[]> {
   const silentLog = Boolean(options?.silentLog);
-  const cleanToken = token ? token.trim().replace(/^['"]|['"]$/g, '') : '';
-  if (!cleanToken || cleanToken.includes('example') || cleanToken.includes('token') || cleanToken.length < 10) {
-    if (!silentLog) {
-      appendLog('warning', 'megafon', 'Загрузка демонстрационных звонков пропущена. Согласно требованиям, автоматический опрос и ручной импорт работают только для реальных звонков с действительным токеном Мегафон АТС.');
-    }
-    return [];
+  const rawApiUrl = options?.apiUrl || DEFAULT_MEGAFON_API_URL;
+  const effectiveReportId =
+    parseMegafonReportId(options?.reportId) ??
+    (await getMegafonReportId(token, { silentLog, apiUrl: rawApiUrl }));
+
+  if (!(fromDate instanceof Date) || isNaN(fromDate.getTime()) || !(toDate instanceof Date) || isNaN(toDate.getTime())) {
+    throw new MegafonApiError({
+      errorClass: 'validation_error',
+      retryable: false,
+      isAuthError: false,
+      url: rawApiUrl,
+      method: 'get.mgf_calls',
+      userMessage: 'Ошибка параметров get.mgf_calls: некорректные значения дат периода опроса.',
+    });
   }
 
-  const safeFrom = fromDate.getTime() <= toDate.getTime() ? fromDate : toDate;
-  const safeTo = fromDate.getTime() <= toDate.getTime() ? toDate : fromDate;
-  const dateFromStr = formatDateForMegafon(safeFrom);
-  const dateToStr = formatDateForMegafon(safeTo);
+  const dateFromStr = formatDateForMegafon(fromDate);
+  const dateTillStr = formatDateForMegafon(toDate);
+
+  const validated = validateMegafonCallsRequestParams({
+    url: rawApiUrl,
+    token,
+    reportId: effectiveReportId,
+    dateFrom: dateFromStr,
+    dateTill: dateTillStr,
+    fields: MEGAFON_MGF_CALLS_FIELDS,
+    limit: 1000,
+    method: 'get.mgf_calls',
+  });
 
   if (!silentLog) {
-    appendLog('info', 'megafon', `Запрос реальных звонков из АТС Мегафон за период с ${dateFromStr} по ${dateToStr}...`);
+    appendLog(
+      'info',
+      'megafon',
+      `Запрос звонков АТС МегаФон: метод get.mgf_calls, URL ${validated.url}, report_id=${validated.report_id}, период ${validated.date_from} — ${validated.date_till}, полей: ${validated.fields.length}`
+    );
   }
 
   try {
-    const fp = getMegafonTokenFingerprint(cleanToken);
-    const reportId = await getMegafonReportId(cleanToken, { silentLog });
-    const cached = megafonTokenCache.get(fp);
-    const STRATEGY_TTL_MS = 6 * 60 * 60 * 1000;
-    const cachedPreferred =
-      cached?.preferredStrategy &&
-      cached.strategyResolvedAt &&
-      Date.now() - cached.strategyResolvedAt < STRATEGY_TTL_MS
-        ? cached.preferredStrategy
-        : undefined;
-
-    const baseStrategies: MegafonCallsStrategy[] =
-      reportId != null
-        ? ['mgf_calls_core', 'mgf_calls_default_fields', 'calls_report']
-        : ['calls_report'];
-
-    const orderedStrategies: MegafonCallsStrategy[] = cachedPreferred && baseStrategies.includes(cachedPreferred)
-      ? [cachedPreferred, ...baseStrategies.filter((s) => s !== cachedPreferred)]
-      : baseStrategies;
-
-    let json: any = null;
-    let usedStrategy: MegafonCallsStrategy | null = null;
-    const attemptErrors: string[] = [];
-
-    for (const strategy of orderedStrategies) {
-      try {
-        if (strategy === 'mgf_calls_core' && reportId != null) {
-          json = await fetchMegafon('get.mgf_calls', {
-            report_id: reportId,
-            date_from: dateFromStr,
-            date_till: dateToStr,
-            limit: 1000,
-            fields: MEGAFON_CORE_CALL_FIELDS,
-          }, cleanToken, { silentLog });
-        } else if (strategy === 'mgf_calls_default_fields' && reportId != null) {
-          json = await fetchMegafon('get.mgf_calls', {
-            report_id: reportId,
-            date_from: dateFromStr,
-            date_till: dateToStr,
-            limit: 1000,
-          }, cleanToken, { silentLog });
-        } else {
-          json = await fetchMegafon('get.calls_report', {
-            date_from: dateFromStr,
-            date_till: dateToStr,
-            limit: 1000,
-          }, cleanToken, { silentLog });
-        }
-        usedStrategy = strategy;
-        break;
-      } catch (strategyErr: any) {
-        if (strategyErr?.isAuthError) {
-          throw strategyErr;
-        }
-        const errMsg = strategyErr?.message || String(strategyErr);
-        attemptErrors.push(`${strategy}: ${errMsg}`);
-        if (!silentLog && orderedStrategies.indexOf(strategy) < orderedStrategies.length - 1) {
-          appendLog(
-            'warning',
-            'megafon',
-            `Стратегия ${strategy} вернула ошибку (${errMsg}); пробуем альтернативный метод API Мегафон...`
-          );
-        }
-      }
-    }
-
-    if (!json || !usedStrategy) {
-      const allInternalErrors = attemptErrors.length > 0 && attemptErrors.every((m) => m.includes('-32603') || m.includes('internal_error'));
-      const summary = attemptErrors[attemptErrors.length - 1] || 'Неизвестная ошибка API Мегафон';
-      const hint = allInternalErrors
-        ? ' Сервер Мегафон Data API 2.0 вернул внутреннюю ошибку (-32603) для всех методов (get.mgf_calls и get.calls_report). Проверьте доступность отчётов в ЛК Мегафон или переключитесь на «Версия 2: REST CRM API (WCGP)».'
-        : '';
-      throw new Error(`${summary}${hint}`);
-    }
-
-    const latestCache = megafonTokenCache.get(fp) || {};
-    megafonTokenCache.set(fp, {
-      ...latestCache,
-      preferredStrategy: usedStrategy,
-      strategyResolvedAt: Date.now(),
-    });
+    const json = await fetchMegafon(
+      'get.mgf_calls',
+      {
+        report_id: validated.report_id,
+        date_from: validated.date_from,
+        date_till: validated.date_till,
+        limit: validated.limit,
+        fields: validated.fields,
+      },
+      validated.token,
+      { silentLog, apiUrl: validated.url }
+    );
 
     const data = Array.isArray(json.result?.data)
       ? json.result.data
       : (Array.isArray(json.result) ? json.result : []);
 
     if (!silentLog) {
-      appendLog('success', 'megafon', `Успешно получено ${data.length} звонков из АТС Мегафон (метод: ${usedStrategy}).`);
+      appendLog(
+        'success',
+        'megafon',
+        `Успешно получено ${data.length} звонков из АТС МегаФон (метод get.mgf_calls, URL ${validated.url}, report_id=${validated.report_id}).`
+      );
       if (data.length > 0) {
-        appendLog('info', 'megafon', `Пример полей первого полученного звонка: ${JSON.stringify(Object.keys(data[0]))}`);
+        appendLog('info', 'megafon', `Поля полученного звонка: ${JSON.stringify(Object.keys(data[0]))}`);
       }
     }
 
@@ -3434,6 +3431,7 @@ async function getRealMegafonCalls(
 
       return {
         call_id: `megafon-real-${rawCommId || Date.now() + Math.random()}`,
+        communication_id: rawCommId !== undefined && rawCommId !== null ? String(rawCommId) : undefined,
         timestamp,
         duration_seconds: talkDurationSec,
         type: direction,
@@ -3443,7 +3441,7 @@ async function getRealMegafonCalls(
         operator_name: operatorName,
         transcript: isAnswered ? 'Загрузка аудиозаписи...' : '',
         status,
-        record_play_uri: isAnswered ? recordPlayUri : null
+        record_play_uri: isAnswered ? recordPlayUri : null,
       };
     });
 
@@ -3453,7 +3451,11 @@ async function getRealMegafonCalls(
     return mappedCalls;
   } catch (error: any) {
     if (!silentLog) {
-      appendLog('error', 'megafon', `Ошибка при запросе звонков из АТС: ${error.message || error}`);
+      appendLog(
+        'error',
+        'megafon',
+        sanitizeMegafonLogText(`Ошибка при запросе звонков из АТС: ${error?.message || error}`, token)
+      );
     }
     throw error;
   }
@@ -3944,7 +3946,11 @@ setInterval(async () => {
           }
         }
       } else {
-        newCalls = await getRealMegafonCalls(queryFromDate, now, token, { silentLog: true });
+        newCalls = await getRealMegafonCalls(queryFromDate, now, token, {
+          silentLog: true,
+          apiUrl: authCtx.apiUrl,
+          reportId: authCtx.reportId,
+        });
       }
 
       const wasInErrorState = megafonBgConsecutiveErrors > 0;
@@ -3959,9 +3965,20 @@ setInterval(async () => {
         }
       }
 
-      // Update lastPollingTime in DB to now and reconcile consents
+      // Update lastPollingTime, lastCommunicationId watermark, and clear last polling error
       const updatedDb = readDb();
       updatedDb.config.megafon.lastPollingTime = now.toISOString();
+      const nextMaxCommId = computeMaxCommunicationId(newCalls, updatedDb.config.megafon.lastCommunicationId);
+      if (nextMaxCommId) {
+        updatedDb.config.megafon.lastCommunicationId = nextMaxCommId;
+      }
+      updatedDb.config.megafon.lastPollingMethod = authCtx.apiVersion === 'rest_wcgp' ? 'rest_wcgp.history' : 'get.mgf_calls';
+      updatedDb.config.megafon.lastPollingUrl = authCtx.apiVersion === 'rest_wcgp'
+        ? (authCtx.restDomain ? `https://${authCtx.restDomain}/sys/crm_api.wcgp` : '')
+        : authCtx.apiUrl;
+      updatedDb.config.megafon.lastPollingError = undefined;
+      updatedDb.config.megafon.lastPollingErrorClass = undefined;
+      updatedDb.config.megafon.lastPollingErrorAt = undefined;
       await syncConsentsFromCalls(updatedDb.calls);
       writeDb(updatedDb);
 
@@ -3973,25 +3990,36 @@ setInterval(async () => {
     }
   } catch (err: any) {
     megafonBgConsecutiveErrors += 1;
-    const errMessage = String(err?.message || err || 'Unknown error');
-    const errSignature = errMessage.slice(0, 160);
+    const db = readDb();
+    const authCtx = getMegafonAuthContext(db);
+    const errMessage = sanitizeMegafonLogText(String(err?.message || err || 'Unknown error'), authCtx.activeToken);
+    const errClass = err?.errorClass || 'server_error';
+    const errSignature = `${errClass}:${errMessage.slice(0, 160)}`;
     const shouldWriteDbLog =
       errSignature !== lastMegafonBgErrorSignature || megafonBgConsecutiveErrors % 4 === 0;
     lastMegafonBgErrorSignature = errSignature;
 
-    const db = readDb();
     const intervalMins = Math.max(1, parseInt(String(db.config?.megafon?.pollingIntervalMinutes || 15), 10));
     const nextDelayMins = Math.min(60, intervalMins * Math.pow(2, Math.min(megafonBgConsecutiveErrors - 1, 2)));
 
     if (shouldWriteDbLog) {
-      const isTimeout = errMessage.includes('Таймаут') || errMessage.includes('timeout') || err?.code === 'ECONNABORTED';
+      db.config.megafon.lastPollingError = errMessage;
+      db.config.megafon.lastPollingErrorClass = errClass;
+      db.config.megafon.lastPollingErrorAt = new Date().toISOString();
+      db.config.megafon.lastPollingMethod = authCtx.apiVersion === 'rest_wcgp' ? 'rest_wcgp.history' : 'get.mgf_calls';
+      db.config.megafon.lastPollingUrl = authCtx.apiVersion === 'rest_wcgp'
+        ? (authCtx.restDomain ? `https://${authCtx.restDomain}/sys/crm_api.wcgp` : '')
+        : authCtx.apiUrl;
+      writeDb(db);
+
+      const isTimeout = errClass === 'network_timeout' || errMessage.includes('Таймаут') || errMessage.includes('timeout') || err?.code === 'ECONNABORTED';
       if (isTimeout) {
-        appendLog('warning', 'megafon', `[Авто-Опрос АТС] Временное ожидание ответа АТС Мегафон (таймаут). Следующая попытка через ${nextDelayMins} мин.`);
+        appendLog('warning', 'megafon', `[Авто-Опрос АТС] Временное ожидание ответа АТС МегаФон (${errClass}). Следующая попытка через ${nextDelayMins} мин: ${errMessage}`);
       } else {
-        appendLog('warning', 'megafon', `[Авто-Опрос АТС] Сбой опроса АТС (попытка #${megafonBgConsecutiveErrors}, следующая через ${nextDelayMins} мин): ${errMessage}`);
+        appendLog('warning', 'megafon', `[Авто-Опрос АТС] Сбой опроса АТС [${errClass}] (попытка #${megafonBgConsecutiveErrors}, следующая через ${nextDelayMins} мин): ${errMessage}`);
       }
     }
-    console.warn(`[Background Polling Warning #${megafonBgConsecutiveErrors}, retry in ${nextDelayMins}m]`, errMessage);
+    console.warn(`[Background Polling Warning #${megafonBgConsecutiveErrors}, ${errClass}, retry in ${nextDelayMins}m]`, errMessage);
   } finally {
     isMegafonBgPollingRunning = false;
   }
@@ -4494,13 +4522,21 @@ app.get('/api/megafon-ats/calls', async (req, res) => {
   const toDate = req.query.to ? new Date(req.query.to as string) : new Date();
   
   const db = readDb();
-  const token = db.config.megafon.token;
+  const authCtx = getMegafonAuthContext(db);
 
   try {
-    const calls = await getRealMegafonCalls(fromDate, toDate, token);
+    const calls = await getRealMegafonCalls(fromDate, toDate, authCtx.jsonRpcToken, {
+      apiUrl: authCtx.apiUrl,
+      reportId: authCtx.reportId,
+    });
     res.json(calls);
   } catch (err: any) {
-    res.status(500).json({ error: 'Ошибка получения списка звонков из АТС', details: err.message });
+    const safeMsg = sanitizeMegafonLogText(err?.message || String(err), authCtx.jsonRpcToken);
+    res.status(getMegafonHttpStatusForError(err)).json({
+      error: 'Ошибка получения списка звонков из АТС',
+      errorClass: err?.errorClass || 'server_error',
+      details: safeMsg,
+    });
   }
 });
 
@@ -4515,29 +4551,34 @@ app.post('/api/calls/fetch-period', async (req, res) => {
   const to = req.body?.to || req.body?.end;
   
   if (!from || !to) {
-    return res.status(400).json({ success: false, error: 'Параметры периода ("from" / "to") обязательны' });
+    return res.status(400).json({ success: false, errorClass: 'validation_error', error: 'Параметры периода ("from" / "to") обязательны' });
   }
 
   const fromDate = new Date(from);
   const toDate = new Date(to);
   
   const db = readDb();
-  const token = getEffectiveMegafonToken(db);
+  const authCtx = getMegafonAuthContext(db);
+  const token = authCtx.jsonRpcToken;
 
-  if (!token || token.includes('example') || token.includes('token') || token.length < 10) {
-    appendLog('warning', 'megafon', 'Ручной импорт звонков: токен Мегафон не настроен или содержит шаблонное значение.');
+  if (!token || token.includes('example') || token.includes('placeholder') || token.length < 10) {
+    appendLog('warning', 'megafon', 'Ручной импорт звонков: токен МегаФон не настроен или содержит шаблонное значение.');
     return res.status(400).json({ 
       success: false, 
-      error: 'Токен АТС Мегафон не настроен. Пожалуйста, укажите действующий токен в панели администратора (вкладка «Токены и ключи»).',
+      errorClass: 'validation_error',
+      error: 'Токен АТС МегаФон не настроен. Пожалуйста, укажите действующий токен в панели администратора (вкладка «Токены и ключи»).',
       imported: 0,
       importedCount: 0
     });
   }
 
-  appendLog('info', 'megafon', `Запущен ручной импорт звонков за период с ${fromDate.toLocaleString()} по ${toDate.toLocaleString()}.`);
+  appendLog('info', 'megafon', `Запущен ручной импорт звонков (метод get.mgf_calls, URL ${authCtx.apiUrl}, report_id=${authCtx.reportId}) за период с ${fromDate.toLocaleString()} по ${toDate.toLocaleString()}.`);
 
   try {
-    const periodCalls = await getRealMegafonCalls(fromDate, toDate, token);
+    const periodCalls = await getRealMegafonCalls(fromDate, toDate, token, {
+      apiUrl: authCtx.apiUrl,
+      reportId: authCtx.reportId,
+    });
 
     let importedCount = 0;
     for (const extCall of periodCalls) {
@@ -4548,6 +4589,15 @@ app.post('/api/calls/fetch-period', async (req, res) => {
     }
 
     const updatedDb = readDb();
+    const nextMaxCommId = computeMaxCommunicationId(periodCalls, updatedDb.config.megafon.lastCommunicationId);
+    if (nextMaxCommId) {
+      updatedDb.config.megafon.lastCommunicationId = nextMaxCommId;
+    }
+    updatedDb.config.megafon.lastPollingMethod = 'get.mgf_calls';
+    updatedDb.config.megafon.lastPollingUrl = authCtx.apiUrl;
+    updatedDb.config.megafon.lastPollingError = undefined;
+    updatedDb.config.megafon.lastPollingErrorClass = undefined;
+    updatedDb.config.megafon.lastPollingErrorAt = undefined;
     await syncConsentsFromCalls(updatedDb.calls);
     writeDb(updatedDb);
 
@@ -4556,14 +4606,26 @@ app.post('/api/calls/fetch-period', async (req, res) => {
       found: periodCalls.length,
       imported: importedCount,
       importedCount: importedCount,
+      lastCommunicationId: updatedDb.config.megafon.lastCommunicationId,
       message: `Импорт завершен. Добавлено новых звонков: ${importedCount} из ${periodCalls.length} найденных.`
     });
   } catch (err: any) {
-    appendLog('error', 'megafon', `Ошибка импорта звонков: ${err.message || err}`);
-    return res.status(500).json({ 
+    const safeMsg = sanitizeMegafonLogText(err?.message || String(err), token);
+    const errClass = err?.errorClass || 'server_error';
+    const errDb = readDb();
+    errDb.config.megafon.lastPollingError = safeMsg;
+    errDb.config.megafon.lastPollingErrorClass = errClass;
+    errDb.config.megafon.lastPollingErrorAt = new Date().toISOString();
+    errDb.config.megafon.lastPollingMethod = 'get.mgf_calls';
+    errDb.config.megafon.lastPollingUrl = authCtx.apiUrl;
+    writeDb(errDb);
+
+    appendLog('error', 'megafon', `Ошибка импорта звонков [${errClass}]: ${safeMsg}`);
+    return res.status(getMegafonHttpStatusForError(err)).json({ 
       success: false, 
-      error: `Ошибка ручного импорта звонков: ${err.message || err}`, 
-      details: err.message 
+      errorClass: errClass,
+      error: `Ошибка ручного импорта звонков: ${safeMsg}`, 
+      details: safeMsg 
     });
   }
 });
@@ -4582,17 +4644,19 @@ const handleAtsPoll = async (req: express.Request, res: express.Response) => {
       appendLog('warning', 'megafon', 'Попытка опроса ВАТС REST: не настроен домен или токен ВАТС.');
       return res.status(400).json({
         success: false,
-        error: 'В режиме REST API Мегафон необходимо указать домен ВАТС (например: vatsXXXXX.megapbx.ru) и токен.',
+        errorClass: 'validation_error',
+        error: 'В режиме REST API МегаФон необходимо указать домен ВАТС (например: vatsXXXXX.megapbx.ru) и токен.',
         imported: 0,
         importedCount: 0
       });
     }
   } else {
-    if (!token || token.includes('example') || token.includes('token') || token.length < 10) {
-      appendLog('warning', 'megafon', 'Попытка опроса АТС: токен Мегафон не настроен или содержит шаблонное значение.');
+    if (!token || token.includes('example') || token.includes('placeholder') || token.length < 10) {
+      appendLog('warning', 'megafon', 'Попытка опроса АТС: токен МегаФон не настроен или содержит шаблонное значение.');
       return res.status(400).json({
         success: false,
-        error: 'Токен АТС Мегафон не настроен. Пожалуйста, укажите действующий токен в панели администратора (вкладка «Токены и ключи»).',
+        errorClass: 'validation_error',
+        error: 'Токен АТС МегаФон не настроен. Пожалуйста, укажите действующий токен в панели администратора (вкладка «Токены и ключи»).',
         imported: 0,
         importedCount: 0
       });
@@ -4615,7 +4679,11 @@ const handleAtsPoll = async (req: express.Request, res: express.Response) => {
     toDate = new Date();
   }
 
-  appendLog('info', 'megafon', `Ручной запуск опроса АТС (${isRestMode ? 'REST WCGP' : 'JSON-RPC'}) с ${fromDate.toLocaleString()} по ${toDate.toLocaleString()}`);
+  appendLog(
+    'info',
+    'megafon',
+    `Ручной запуск опроса АТС (${isRestMode ? 'REST WCGP' : `JSON-RPC get.mgf_calls, ${authCtx.apiUrl}, report_id=${authCtx.reportId}`}) с ${fromDate.toLocaleString()} по ${toDate.toLocaleString()}`
+  );
 
   try {
     let newCalls: any[] = [];
@@ -4649,7 +4717,10 @@ const handleAtsPoll = async (req: express.Request, res: express.Response) => {
         });
       }
     } else {
-      newCalls = await getRealMegafonCalls(fromDate, toDate, token);
+      newCalls = await getRealMegafonCalls(fromDate, toDate, token, {
+        apiUrl: authCtx.apiUrl,
+        reportId: authCtx.reportId,
+      });
     }
 
     let importedCount = 0;
@@ -4662,6 +4733,17 @@ const handleAtsPoll = async (req: express.Request, res: express.Response) => {
 
     const updatedDb = readDb();
     updatedDb.config.megafon.lastPollingTime = toDate.toISOString();
+    const nextMaxCommId = computeMaxCommunicationId(newCalls, updatedDb.config.megafon.lastCommunicationId);
+    if (nextMaxCommId) {
+      updatedDb.config.megafon.lastCommunicationId = nextMaxCommId;
+    }
+    updatedDb.config.megafon.lastPollingMethod = isRestMode ? 'rest_wcgp.history' : 'get.mgf_calls';
+    updatedDb.config.megafon.lastPollingUrl = isRestMode
+      ? `https://${effectiveRestDomain}/sys/crm_api.wcgp`
+      : authCtx.apiUrl;
+    updatedDb.config.megafon.lastPollingError = undefined;
+    updatedDb.config.megafon.lastPollingErrorClass = undefined;
+    updatedDb.config.megafon.lastPollingErrorAt = undefined;
     await syncConsentsFromCalls(updatedDb.calls);
     writeDb(updatedDb);
     resetMegafonRuntimeState(false);
@@ -4672,14 +4754,28 @@ const handleAtsPoll = async (req: express.Request, res: express.Response) => {
       importedCount: importedCount,
       found: newCalls.length,
       lastPollingTime: updatedDb.config.megafon.lastPollingTime,
+      lastCommunicationId: updatedDb.config.megafon.lastCommunicationId,
       message: `Опрос завершен: добавлено новых звонков: ${importedCount} из ${newCalls.length} найденных.`
     });
   } catch (err: any) {
-    appendLog('error', 'megafon', `Ошибка опроса АТС: ${err.message || err}`);
-    return res.status(500).json({ 
+    const safeMsg = sanitizeMegafonLogText(err?.message || String(err), authCtx.activeToken);
+    const errClass = err?.errorClass || 'server_error';
+    const errDb = readDb();
+    errDb.config.megafon.lastPollingError = safeMsg;
+    errDb.config.megafon.lastPollingErrorClass = errClass;
+    errDb.config.megafon.lastPollingErrorAt = new Date().toISOString();
+    errDb.config.megafon.lastPollingMethod = isRestMode ? 'rest_wcgp.history' : 'get.mgf_calls';
+    errDb.config.megafon.lastPollingUrl = isRestMode
+      ? (effectiveRestDomain ? `https://${effectiveRestDomain}/sys/crm_api.wcgp` : '')
+      : authCtx.apiUrl;
+    writeDb(errDb);
+
+    appendLog('error', 'megafon', `Ошибка опроса АТС [${errClass}]: ${safeMsg}`);
+    return res.status(getMegafonHttpStatusForError(err)).json({ 
       success: false, 
-      error: `Ошибка опроса АТС Мегафон: ${err.message || err}`, 
-      details: err.message 
+      errorClass: errClass,
+      error: `Ошибка опроса АТС МегаФон: ${safeMsg}`, 
+      details: safeMsg 
     });
   }
 };
@@ -7721,6 +7817,29 @@ app.post('/api/config', (req, res) => {
       const v = body.megafon.apiVersion === 'rest_wcgp' ? 'rest_wcgp' : 'json_rpc';
       db.config.credentials.megafonApiVersion = v;
       envUpdates.MEGAFON_API_VERSION = v;
+    }
+    if (body.megafon.apiUrl !== undefined) {
+      const rawApiUrl = String(body.megafon.apiUrl).trim();
+      if (rawApiUrl && isForbiddenLegacyMegafonUrl(rawApiUrl)) {
+        return res.status(400).json({
+          error: `Устаревший адрес ${rawApiUrl} запрещён. Используйте ${DEFAULT_MEGAFON_API_URL}.`,
+        });
+      }
+      const normalizedUrl = normalizeMegafonApiUrl(rawApiUrl);
+      db.config.megafon.apiUrl = normalizedUrl;
+      db.config.credentials.megafonApiUrl = normalizedUrl;
+      envUpdates.MEGAFON_API_URL = normalizedUrl;
+    }
+    if (body.megafon.reportId !== undefined && body.megafon.reportId !== '') {
+      const parsedReportId = parseMegafonReportId(body.megafon.reportId);
+      if (parsedReportId === null) {
+        return res.status(400).json({
+          error: 'report_id МегаФон должен быть положительным целым числом.',
+        });
+      }
+      db.config.megafon.reportId = parsedReportId;
+      db.config.credentials.megafonReportId = parsedReportId;
+      envUpdates.MEGAFON_REPORT_ID = String(parsedReportId);
     }
     if (body.megafon.token !== undefined && body.megafon.token !== '••••••••') {
       const t = String(body.megafon.token).trim();

@@ -415,6 +415,8 @@ export interface SystemCredentials {
   salonName?: string;
   megafonToken?: string;
   megafonApiVersion?: MegafonApiVersion;
+  megafonApiUrl?: string;
+  megafonReportId?: number;
   megafonRestDomain?: string;
   megafonRestToken?: string;
   megafonCrmToken?: string;
@@ -754,6 +756,8 @@ export type MegafonApiVersion = 'json_rpc' | 'rest_wcgp';
 
 export interface MegafonConfig {
   apiVersion?: MegafonApiVersion;
+  apiUrl?: string;
+  reportId?: number;
   token: string;
   webhookUrl: string;
   autoImport: boolean;
@@ -761,6 +765,12 @@ export interface MegafonConfig {
   pollingEnabled?: boolean;
   pollingIntervalMinutes?: number;
   lastPollingTime?: string;
+  lastCommunicationId?: string;
+  lastPollingError?: string;
+  lastPollingErrorClass?: string;
+  lastPollingErrorAt?: string;
+  lastPollingMethod?: string;
+  lastPollingUrl?: string;
   lkLogin?: string;
   lkPassword?: string;
 

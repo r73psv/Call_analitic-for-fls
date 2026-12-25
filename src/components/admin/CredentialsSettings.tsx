@@ -132,6 +132,12 @@ export function CredentialsSettings({ authToken, onConfigUpdated }: CredentialsS
 
   // Мегафон ВАТС
   const [megafonApiVersion, setMegafonApiVersion] = useState<MegafonApiVersion>('json_rpc');
+  const [megafonApiUrl, setMegafonApiUrl] = useState('https://data-api.cp.megafon.ru/v2.0');
+  const [megafonReportId, setMegafonReportId] = useState('133186');
+  const [megafonLastCommunicationId, setMegafonLastCommunicationId] = useState('');
+  const [megafonLastPollingError, setMegafonLastPollingError] = useState('');
+  const [megafonLastPollingErrorClass, setMegafonLastPollingErrorClass] = useState('');
+  const [megafonLastPollingErrorAt, setMegafonLastPollingErrorAt] = useState('');
   const [megafonToken, setMegafonToken] = useState('');
   const [megafonRestDomain, setMegafonRestDomain] = useState('');
   const [megafonRestToken, setMegafonRestToken] = useState('');
@@ -165,7 +171,7 @@ export function CredentialsSettings({ authToken, onConfigUpdated }: CredentialsS
     return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   });
   const [syncingPeriod, setSyncingPeriod] = useState(false);
-  const [syncPeriodResult, setSyncPeriodResult] = useState<string | null>(null);
+  const [syncPeriodResult, setSyncPeriodResult] = useState<{ ok: boolean; text: string; errorClass?: string } | null>(null);
 
   // VK
   const [vkToken, setVkToken] = useState('');
@@ -265,6 +271,12 @@ export function CredentialsSettings({ authToken, onConfigUpdated }: CredentialsS
       setS3Region(data.s3Region || 'ru-1');
 
       setMegafonApiVersion(data.megafonApiVersion || 'json_rpc');
+      setMegafonApiUrl(data.megafonApiUrl || 'https://data-api.cp.megafon.ru/v2.0');
+      setMegafonReportId(data.megafonReportId ? String(data.megafonReportId) : '133186');
+      setMegafonLastCommunicationId(data.megafonLastCommunicationId || '');
+      setMegafonLastPollingError(data.megafonLastPollingError || '');
+      setMegafonLastPollingErrorClass(data.megafonLastPollingErrorClass || '');
+      setMegafonLastPollingErrorAt(data.megafonLastPollingErrorAt || '');
       setMegafonToken(data.megafonToken || '');
       setMegafonRestDomain(data.megafonRestDomain || '');
       setMegafonRestToken(data.megafonRestToken || '');
@@ -360,6 +372,8 @@ export function CredentialsSettings({ authToken, onConfigUpdated }: CredentialsS
         s3KeyPrefix,
         s3Region,
         megafonApiVersion,
+        megafonApiUrl: megafonApiUrl.trim(),
+        megafonReportId: megafonReportId.trim() ? Number(megafonReportId.trim()) : undefined,
         megafonToken,
         megafonRestDomain,
         megafonRestToken,
@@ -1019,6 +1033,27 @@ export function CredentialsSettings({ authToken, onConfigUpdated }: CredentialsS
     }
   };
 
+  const formatMegafonErrorClassLabel = (errClass?: string): string => {
+    switch (errClass) {
+      case 'validation_error':
+        return 'Ошибка конфигурации / параметров';
+      case 'auth_error':
+        return 'Ошибка авторизации (токен)';
+      case 'params_error':
+        return 'Некорректные параметры запроса';
+      case 'method_or_endpoint_error':
+        return 'Неверный метод или URL API';
+      case 'rate_limit':
+        return 'Превышен лимит запросов (429)';
+      case 'network_timeout':
+        return 'Сетевая ошибка / таймаут';
+      case 'server_error':
+        return 'Внутренняя ошибка сервера АТС';
+      default:
+        return errClass ? `Ошибка (${errClass})` : 'Ошибка опроса АТС';
+    }
+  };
+
   const handleManualPeriodSync = async () => {
     setSyncingPeriod(true);
     setSyncPeriodResult(null);
@@ -1039,12 +1074,34 @@ export function CredentialsSettings({ authToken, onConfigUpdated }: CredentialsS
       }
 
       if (res.ok && data.success) {
-        setSyncPeriodResult(`Успешно! Добавлено звонков: ${data.importedCount ?? data.imported ?? 0}`);
+        setSyncPeriodResult({
+          ok: true,
+          text: `Успешно! Добавлено звонков: ${data.importedCount ?? data.imported ?? 0} из ${data.found ?? 0} найденных.`,
+        });
+        if (data.lastCommunicationId) {
+          setMegafonLastCommunicationId(String(data.lastCommunicationId));
+        }
+        setMegafonLastPollingError('');
+        setMegafonLastPollingErrorClass('');
+        setMegafonLastPollingErrorAt('');
       } else {
-        setSyncPeriodResult(`Ошибка: ${data.error || 'Не удалось выполнить опрос АТС'}`);
+        const errText = data.error || 'Не удалось выполнить опрос АТС';
+        const errClass = data.errorClass || 'server_error';
+        setSyncPeriodResult({
+          ok: false,
+          text: errText,
+          errorClass: errClass,
+        });
+        setMegafonLastPollingError(errText);
+        setMegafonLastPollingErrorClass(errClass);
+        setMegafonLastPollingErrorAt(new Date().toISOString());
       }
     } catch (err: any) {
-      setSyncPeriodResult(`Ошибка: ${err.message}`);
+      setSyncPeriodResult({
+        ok: false,
+        text: err.message || 'Сетевая ошибка при опросе АТС',
+        errorClass: 'network_timeout',
+      });
     } finally {
       setSyncingPeriod(false);
     }
@@ -2431,21 +2488,70 @@ export function CredentialsSettings({ authToken, onConfigUpdated }: CredentialsS
             <div className="p-4 bg-slate-50/80 rounded-xl border border-slate-200 space-y-3">
               <div className="flex items-center justify-between font-bold text-slate-800 pb-2 border-b border-slate-200">
                 <span>Параметры подключения JSON-RPC 2.0:</span>
-                <span className="text-[10px] font-mono text-slate-500">https://data-api.cp.megafon.ru/v2.0</span>
+                <span className="text-[10px] font-mono text-slate-500">{megafonApiUrl || 'https://data-api.cp.megafon.ru/v2.0'}</span>
+              </div>
+
+              {megafonLastPollingError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 space-y-1">
+                  <div className="flex items-center justify-between gap-2 font-bold">
+                    <span>{formatMegafonErrorClassLabel(megafonLastPollingErrorClass)}</span>
+                    {megafonLastPollingErrorAt && (
+                      <span className="text-[10px] font-normal text-rose-600">
+                        {new Date(megafonLastPollingErrorAt).toLocaleString('ru-RU')}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] leading-snug break-words">{megafonLastPollingError}</p>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="md:col-span-2">
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Адрес Data API 2.0 (MEGAFON_API_URL)
+                  </label>
+                  <input
+                    type="text"
+                    value={megafonApiUrl}
+                    onChange={(e) => setMegafonApiUrl(e.target.value)}
+                    placeholder="https://data-api.cp.megafon.ru/v2.0"
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    ID отчёта (report_id)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={megafonReportId}
+                    onChange={(e) => setMegafonReportId(e.target.value)}
+                    placeholder="133186"
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-mono"
+                  />
+                </div>
               </div>
 
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Токен авторизации вебхуков Мегафон (MEGAFON_TOKEN)
+                  Токен авторизации МегаФон Data API (MEGAFON_TOKEN)
                 </label>
                 <input
                   type={showKeys ? 'text' : 'password'}
                   value={megafonToken}
                   onChange={(e) => setMegafonToken(e.target.value)}
-                  placeholder="Токен из раздела интеграции АТС Мегафон"
+                  placeholder="Токен из раздела интеграции АТС МегаФон"
                   className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-mono"
                 />
               </div>
+
+              {megafonLastCommunicationId && (
+                <div className="text-[11px] text-slate-600 flex items-center justify-between bg-white px-3 py-1.5 rounded-lg border border-slate-200">
+                  <span>Последняя метка опроса (max communication_id):</span>
+                  <span className="font-mono font-semibold text-slate-800">{megafonLastCommunicationId}</span>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -2473,7 +2579,7 @@ export function CredentialsSettings({ authToken, onConfigUpdated }: CredentialsS
               {/* Ручной опрос за период */}
               <div className="bg-white p-3 rounded-xl border border-slate-200 space-y-2">
                 <span className="text-[11px] font-bold text-slate-700 block">
-                  Импорт звонков Мегафон за диапазон дат (JSON-RPC):
+                  Импорт звонков МегаФон за диапазон дат (get.mgf_calls):
                 </span>
                 <div className="grid grid-cols-2 gap-2 text-xs">
                   <div>
@@ -2505,7 +2611,16 @@ export function CredentialsSettings({ authToken, onConfigUpdated }: CredentialsS
                   {syncingPeriod ? 'Загрузка звонков...' : 'Запустить импорт за период'}
                 </button>
                 {syncPeriodResult && (
-                  <p className="text-[11px] text-center font-medium text-emerald-700">{syncPeriodResult}</p>
+                  <p
+                    className={`text-[11px] text-center font-medium ${
+                      syncPeriodResult.ok ? 'text-emerald-700' : 'text-rose-700'
+                    }`}
+                  >
+                    {!syncPeriodResult.ok && syncPeriodResult.errorClass
+                      ? `[${formatMegafonErrorClassLabel(syncPeriodResult.errorClass)}] `
+                      : ''}
+                    {syncPeriodResult.text}
+                  </p>
                 )}
               </div>
             </div>

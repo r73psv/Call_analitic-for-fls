@@ -27,6 +27,10 @@ import { getInitialUsers } from './user-store.js';
 import { readConsentStoreSync, setConsentStoreDirect } from './consent-store.js';
 import { deduplicateCalls } from '../services/callUtils.js';
 import { hydrateStoreFromServerEnv, getEnvValue } from '../services/serverEnv.js';
+import {
+  normalizeMegafonApiUrl,
+  resolveMegafonReportId,
+} from '../services/megafonJsonRpc.js';
 import { DEFAULT_VK_CALL_TEMPLATE } from '../services/vkMessageFormatter.js';
 import { resolveSalonName } from '../services/salonBranding.js';
 import { ensureHallRegistryInitialized, flushHallSegmentStoreSave } from '../services/hallRegistry.js';
@@ -55,6 +59,8 @@ export interface AppDatabase {
 export function getDefaultConfig(): SystemConfig {
   const megafonToken = getEnvValue('MEGAFON_TOKEN');
   const megafonApiVersion = ((process.env.MEGAFON_API_VERSION as any) === 'rest_wcgp' ? 'rest_wcgp' : 'json_rpc');
+  const megafonApiUrl = normalizeMegafonApiUrl(getEnvValue('MEGAFON_API_URL'));
+  const megafonReportId = resolveMegafonReportId(getEnvValue('MEGAFON_REPORT_ID'));
   const megafonRestDomain = getEnvValue('MEGAFON_REST_DOMAIN');
   const megafonRestToken = getEnvValue('MEGAFON_REST_TOKEN');
   const megafonCrmToken = getEnvValue('MEGAFON_CRM_TOKEN');
@@ -83,12 +89,14 @@ export function getDefaultConfig(): SystemConfig {
     salonName,
     megafon: {
       apiVersion: megafonApiVersion,
+      apiUrl: megafonApiUrl,
+      reportId: megafonReportId,
       token: megafonToken,
       webhookUrl: '/api/calls/webhook',
       autoImport: Boolean(megafonToken || megafonRestToken),
       active: Boolean(megafonToken || megafonRestToken),
       pollingEnabled: Boolean(megafonToken || megafonRestToken),
-      pollingIntervalMinutes: 5,
+      pollingIntervalMinutes: 15,
       lastPollingTime: new Date().toISOString(),
       restDomain: megafonRestDomain,
       restToken: megafonRestToken,
@@ -147,6 +155,8 @@ export function getDefaultConfig(): SystemConfig {
       ...(getEnvValue('HALL_S3_UPLOAD_SECRET_KEY') ? { hallS3UploadSecretKey: getEnvValue('HALL_S3_UPLOAD_SECRET_KEY') } : {}),
       ...(getEnvValue('HALL_INBOX_PREFIX') ? { hallInboxPrefix: getEnvValue('HALL_INBOX_PREFIX') } : {}),
       megafonApiVersion,
+      megafonApiUrl,
+      megafonReportId,
       ...(megafonToken ? { megafonToken } : {}),
       ...(megafonRestDomain ? { megafonRestDomain } : {}),
       ...(megafonRestToken ? { megafonRestToken } : {}),

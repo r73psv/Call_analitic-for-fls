@@ -232,25 +232,121 @@ export function splitSpeakerLines(transcript: string): DialogueUtterances {
 }
 
 /**
- * Контроль «интерес → отказ»: проверяет наличие в репликах клиента явной фразы отказа
- * («нет», «увы, сейчас нет», «не могу», «не могу говорить», «не сейчас», «не надо», «не подходит» и т. п.).
+ * Контроль «интерес → отказ»: проверяет наличие в репликах КЛИЕНТА явной фразы отказа от записи/услуги
+ * («увы, сейчас нет», «не могу говорить», «не сейчас», «не подходит», «передумала», «отказываюсь» и т. п.).
+ * Исключает ложные срабатывания:
+ * - реплики менеджера («мест нет», «окошек нет»);
+ * - бытовые отрицательные ответы клиента на уточняющие вопросы менеджера
+ *   («Вы у нас раньше были? — Нет.», «Есть предпочтения по мастеру? — Нет, без разницы.»);
+ * - согласование другого слота, если клиент тут же предлагает/соглашается на другое время.
  */
 export function hasClientRefusalPhrase(transcript?: string | null): boolean {
   if (!transcript || typeof transcript !== 'string') return false;
-  const { clientText, fullText } = splitSpeakerLines(transcript);
-  const target = (clientText || fullText || '').trim();
-  if (!target) return false;
+  const clean = stripIvrFromTranscript(transcript);
+  if (!clean) return false;
 
-  const EXPLICIT_REFUSAL_RE =
-    /(?:^|[\s,!.?«»"—\-])(?:увы[,\s]+сейчас\s+нет|сейчас\s+нет|пока\s+нет|не\s+могу(?:\s+(?:говорить|разговаривать|прийти|подойти|сейчас|записаться))?|не\s+сейчас|неудобно\s+(?:говорить|разговаривать)|не\s+удобно\s+(?:говорить|разговаривать)|нет[,\s]+спасибо|нет[,\s]+не\s+(?:надо|нужно|буду|смогу|сейчас)|тогда\s+не\s+надо|не\s+надо|не\s+нужно|не\s+подходит|не\s+смогу|не\s+получится|не\s+получается|передумал[аи]?|отказываюсь|отмените\s+запись|отменить\s+запись|пока\s+не\s+планиру[юе]|не\s+актуально)(?:$|[\s,!.?«»"—\-])/iu;
-  if (EXPLICIT_REFUSAL_RE.test(target)) {
-    return true;
+  const lines = clean.split('\n').map((l) => l.trim()).filter(Boolean);
+  const turns: Array<{ role: 'client' | 'manager' | 'unknown'; text: string }> = [];
+  let hasRoleLabels = false;
+
+  for (const line of lines) {
+    if (/^(?:менеджер|администратор|оператор)\s*:/i.test(line)) {
+      hasRoleLabels = true;
+      const body = line.replace(/^(?:менеджер|администратор|оператор)\s*:/i, '').trim();
+      if (body) turns.push({ role: 'manager', text: body });
+    } else if (/^(?:клиент|гость)\s*:/i.test(line)) {
+      hasRoleLabels = true;
+      const body = line.replace(/^(?:клиент|гость)\s*:\s*/i, '').trim();
+      if (body) turns.push({ role: 'client', text: body });
+    } else {
+      turns.push({ role: 'unknown', text: line });
+    }
   }
 
-  // Короткое или самостоятельное «нет» в реплике клиента (не внутри слова)
+  // Явные маркеры отказа от записи/общения (сильные)
+  const HARD_REFUSAL_RE =
+    /(?:^|[\s,!.?«»"—\-])(?:увы[,\s]+сейчас\s+нет|сейчас\s+нет|не\s+могу(?:\s+(?:говорить|разговаривать|прийти|подойти|сейчас|записаться))?|не\s+сейчас|неудобно\s+(?:говорить|разговаривать)|не\s+удобно\s+(?:говорить|разговаривать)|передумал[аи]?|отказываюсь|отмените\s+запись|отменить\s+запись|пока\s+не\s+планиру[юе]|не\s+актуально|тогда\s+не\s+надо)(?:$|[\s,!.?«»"—\-])/iu;
+
+  // Маркеры отказа, которые в согласовании времени могут относиться только к одному слоту («не подходит, давайте в 18:30»)
+  const SLOT_OR_GENERAL_REFUSAL_RE =
+    /(?:^|[\s,!.?«»"—\-])(?:не\s+подходит|не\s+смогу(?:\s+(?:прийти|подойти|записаться|быть))?|не\s+получится|не\s+получается)(?:$|[\s,!.?«»"—\-])/iu;
+
+  // Мягкие маркеры отказа (не срабатывают, если клиент отвечает на бытовой уточняющий вопрос менеджера)
+  const SOFT_REFUSAL_RE =
+    /(?:^|[\s,!.?«»"—\-])(?:пока\s+нет|нет[,\s]+спасибо|нет[,\s]+не\s+(?:надо|нужно|буду|смогу|сейчас)|не\s+надо|не\s+нужно)(?:$|[\s,!.?«»"—\-])/iu;
+
+  // Короткое самостоятельное «нет» в реплике клиента
   const STANDALONE_NO_RE =
     /(?:^|[.!?\n]\s*)(?:увы[,\s]+|ой[,\s]+|ну[,\s]+|к\s+сожалению[,\s]+)?нет(?:\s*[.,!?]|\s+(?:сейчас|пока|спасибо|увы|не\s+|до\s+свидания|всего\s+доброго)|$)/iu;
-  return STANDALONE_NO_RE.test(target);
+
+  // Бытовые уточняющие вопросы менеджера, отрицательный ответ на которые НЕ является отказом от визита
+  const ROUTINE_CLARIFICATION_Q_RE =
+    /(?:были\s+у\s+нас|у\s+нас\s+(?:уже\s+|раньше\s+|ранее\s+|когда-нибудь\s+)?были|к\s+нам\s+(?:уже\s+|раньше\s+|ранее\s+)?(?:ходили|обращались|приходили)|впервые\s+у\s+нас|первый\s+раз|посещали\s+нас|предпочтени[яей]\s+по\s+мастер|конкретн\w+\s+мастер|определ[её]нн\w+\s+мастер|к\s+какому\s+мастер|аллерги|противопоказани|ещ[её]\s+что(?:-то|-нибудь|\s+нибудь)|дополнительн\w+\s+услуг|дизайн|снятие\s+покрытия|напомнить\s+адрес|адрес\s+(?:знаете|напомнить)|вопросы\s+(?:есть|остались)|подсказать\s+ещ[её]|что-то\s+ещ[её]|нужно\s+ли\s+снятие)/iu;
+
+  // Фразы продолжения согласования/подтверждения записи со стороны клиента
+  const CLIENT_SLOT_PIVOT_OR_AGREEMENT_RE =
+    /(?:давайте\s+(?:на|в|завтра|сегодня|позже|раньше|вечером|утром|\d)|а\s+(?:в\s+\d|на\s+\d|завтра|послезавтра|попозже|пораньше)|лучше\s+(?:в\s+\d|на\s+\d|завтра|вечером|утром)|запишите|записывайте|подойду|подойд[её]т|буду\s+в\s+\d|согласн[аы]|договорились|подтверждаю)/iu;
+
+  if (!hasRoleLabels) {
+    // Без меток ролей исключаем фразы менеджера об отсутствии окошек/мест
+    const sanitized = clean
+      .replace(/(?:свободных\s+)?(?:мест|окошек|окон|слотов|записи|мастера)\s+нет/giu, ' ')
+      .trim();
+    if (!sanitized) return false;
+    if (HARD_REFUSAL_RE.test(sanitized)) return true;
+    if (SLOT_OR_GENERAL_REFUSAL_RE.test(sanitized) && !CLIENT_SLOT_PIVOT_OR_AGREEMENT_RE.test(sanitized)) {
+      return true;
+    }
+    return SOFT_REFUSAL_RE.test(sanitized) && !CLIENT_SLOT_PIVOT_OR_AGREEMENT_RE.test(sanitized);
+  }
+
+  // С метками ролей анализируем СТРОГО реплики клиента
+  const clientTurns = turns
+    .map((t, idx) => ({ ...t, idx }))
+    .filter((t) => t.role === 'client');
+  if (clientTurns.length === 0) return false;
+
+  for (let ci = 0; ci < clientTurns.length; ci++) {
+    const turn = clientTurns[ci];
+    const text = turn.text;
+
+    // Находим ближайшую предшествующую реплику менеджера
+    let prevManagerText = '';
+    for (let j = turn.idx - 1; j >= 0; j--) {
+      if (turns[j].role === 'manager') {
+        prevManagerText = turns[j].text;
+        break;
+      }
+    }
+    const isAnsweringRoutineClarification = Boolean(prevManagerText && ROUTINE_CLARIFICATION_Q_RE.test(prevManagerText));
+    const laterClientText = clientTurns
+      .slice(ci)
+      .map((t) => t.text)
+      .join(' ');
+    const clientPivotedToBookingOrSlot = CLIENT_SLOT_PIVOT_OR_AGREEMENT_RE.test(laterClientText);
+
+    if (HARD_REFUSAL_RE.test(text)) {
+      // Даже сильный маркер вроде «сейчас нет» может быть в диалоге до согласования, но если клиент
+      // затем подтвердил слот/запись — это не отказ от услуги
+      if (!clientPivotedToBookingOrSlot) {
+        return true;
+      }
+    }
+
+    if (SLOT_OR_GENERAL_REFUSAL_RE.test(text)) {
+      if (!clientPivotedToBookingOrSlot) {
+        return true;
+      }
+    }
+
+    if (!isAnsweringRoutineClarification && !clientPivotedToBookingOrSlot) {
+      if (SOFT_REFUSAL_RE.test(text) || STANDALONE_NO_RE.test(text)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 /**
